@@ -138,11 +138,10 @@ laws then prove the implementation computes it. Read the fine print:
   separate records, so the epochs it ends on are the §7.1 application secrets
   after `n` §7.2 `"traffic upd"` steps (`n = 0` when no KeyUpdate followed), and
   the law is stated for a feed that does not itself accept the ServerHello —
-  `acceptServerHello_keySchedule` is the law for that step. There is no single
-  theorem joining those two client statements. The server has no `feed`-level
-  analogue because its establishment transition also moves the *read* epoch
-  from `c hs traffic` to `c ap traffic` when the client Finished arrives, which
-  does not fit the same "rolled forward" shape.
+  `acceptServerHello_keySchedule` is the law for that step.
+  `Tls.Authentication.Session` connects complete executable runs to their
+  handshake sources and receiving-key derivations, including subsequent
+  KeyUpdate generations, for both roles.
 - The **empirical** anchor is separate and complementary: `hacl_kat_test` checks
   the schedule against RFC 8448's published values (`33ad0a1c…`, `6f2615a1…`)
   and the `HkdfLabel` layout against a hand-written encoding. A proof cannot say
@@ -155,11 +154,11 @@ laws then prove the implementation computes it. Read the fine print:
   does not compute them, so there is nothing to refine — see
   [Protocol scope](#protocol-scope).
 
-What is **not** claimed: no security proof of the handshake or state machines,
-no cryptographic correctness of HKDF, the AEAD, the hashes, or the signature
-primitives (they are opaque FFI bindings, trusted from HACL\*), no timing
-analysis of Lean control code, and nothing about the C shims beyond their length
-preconditions.
+`//Tls:authentication` provides conditional peer-authentication and
+application-delivery proofs over executable runs. [Authentication proofs](AUTHENTICATION.md)
+describes their finite cryptographic assumptions, credential and session
+registries, and policy scope. Cryptographic primitive correctness, C-shim
+verification, and timing analysis of Lean control code are outside these proofs.
 
 ## Layout
 
@@ -533,10 +532,10 @@ test binary is built, so a violation is a red target, not a stale README:
 | Target | What it certifies |
 | --- | --- |
 | `//HaclStar:haclstar_assurance` | The trusted C boundary: the 16 `@[extern] opaque` bindings are accounted for and no proof hole exists in the FFI package |
-| `//TLS13:tls13_assurance` | 23 principal theorems — the RFC 8446 §7.1 derivation tree as data (`Derived.tree_rfc8446`, `Label.text_rfc8446`), the `HkdfLabel` wire image byte for byte, and the refinement of `expandLabel`/`deriveSecret`/Early/Handshake/Main (compatibility theorem identifier `masterSecret_spec`)/`Derive-Secret`; plus DER exact-slice retention, decoder injectivity/idempotence/trailing-data rejection, `Certificate.decode_tbs_encoded`, `Chain.checkIssuer_verifies`, and `Chain.validate_leaf_keyUsage` |
-| `//Tls:tls_assurance` | 88 principal theorems — finite write traces (`WriteRun.nodup`, `AeadWriteRun.nodup`, both `run_nonce_nodup`/`feed_nonce_nodup`, the schedule-refined `run_nonce_trace_spec`/`start_run_nonce_trace_spec`, `run_epochs`, and nonce/sequence injectivity), record conservation, the exact `TLSInnerPlaintext` bound, and seal/open inversion; ClientHello canonicity and body injectivity; the §7.3/§7.2/§4.4.4 record-layer and Finished derivations and the engines' §7.1 epoch installations (including `Tls.Client.feed_keySchedule`, the linkage stated at the `feed` boundary); and the state-machine transition and invariant laws, including KeyUpdate limit/error behavior, no output after local closure, directional peer closure, both directions of the connected-only application-data rule, and both engines' no-epoch-before-the-first-flight clauses |
+| `//TLS13:tls13_assurance` | Key-schedule refinement, DER retention and canonical decoding, selected certificate-path validity, issuer signatures, purpose and key usage, and hostname identity evidence |
+| `//Tls:tls_assurance` | Record framing and protection, finite nonce traces, handshake codecs, state-machine invariants, key-schedule refinement, and conditional complete-run peer authentication and application origin |
 
-Each target also scans every constant of the full 28-module first-party closure
+Each target also scans every constant of its first-party import closure
 (`HaclStar`, `TLS13`, `Tls`): nothing may reach
 `sorryAx`, no axiom may be declared outside the allowed set, and **no
 `@[extern]` constant may live outside the `HaclStar` modules**. That last check
@@ -548,7 +547,7 @@ reaching a principal theorem fails the audit.
 
 ## Tests
 
-`bazel test //...` runs ten hermetic, offline suites plus the three assurance
+`bazel test //...` runs eleven hermetic, offline suites plus the three assurance
 audits above:
 
 | Target | Coverage |
@@ -557,6 +556,7 @@ audits above:
 | `tls_handshake_test` | Wire codecs against a GREASE-laden, fragmented, reordered ClientHello; record reassembly across TCP boundaries; missing-extension and duplicate-extension alerts; the full HelloRetryRequest flow |
 | `tls_record_test` | RFC 9846's exact `TLSInnerPlaintext` boundary for both seal and open, plus rejection one byte above it |
 | `tls_server_interop_test` | Authenticated handshake between this repo's client and server engines (no sockets): negotiation, sender-side leaf policy, three-record server flight, application data both ways, 50-certificate fragmentation, KeyUpdate ordering/limits/errors (including crossing requests after local close), unsupported-ticket handling, alert classification, and directional closure behavior |
+| `workload_identity_test` | Workload-identity policy and mutual-TLS client authentication |
 | `x509_der_test`, `x509_certificate_test`, `x509_chain_test`, `x509_signature_test`, `x509_hostname_test`, `x509_channel_binding_test` | DER/PEM strictness corpus; OpenSSL-generated RSA/P-256/Ed25519 fixtures; chain validation success and eleven exercised failure classes (including leaf `digitalSignature` KeyUsage); RSA/ECDSA/PSS signature vectors and boundary rejections; hostname and channel-binding rules |
 
 Honest interop note: the hermetic "interop" test pairs this repo's own
@@ -564,7 +564,7 @@ client and server. Interop against *independent* clients is a separate,
 scripted gate — `bazel test //Test:external_interop_test
 --test_output=streamed` — which starts the one-shot loopback harness
 (`bazel run //Test:tls_external_server -- 8443` runs it manually) and
-drives six externally implemented handshakes, asserting completion and the
+drives seven externally implemented handshakes, asserting completion and the
 HTTP/1.1 200 body:
 
 - OpenSSL `s_client` with default groups (tolerating its X25519MLKEM768
@@ -576,7 +576,8 @@ HTTP/1.1 200 body:
   TCP boundaries);
 - Go `crypto/tls` with its default configuration, and a forced
   HelloRetryRequest run (CurvePreferences restricted to
-  {X25519MLKEM768, P-256}, so the server must retry to P-256).
+  {X25519MLKEM768, P-256}, so the server must retry to P-256);
+- OpenSSL mutual TLS with an explicit client-authentication extended key usage.
 
 The gate is tagged `manual`/`local` — it binds loopback ports and shells
 out to host `openssl` and `curl` (the Go cases skip gracefully without a
@@ -615,16 +616,12 @@ handshake codecs for both roles, sans-I/O client and server state machines,
 X.509 validation, and mainstream-client server interoperability. The protocol
 scope above identifies unsupported algorithms and handshake modes.
 
-The proof surface covers record framing and protection, X.509 DER retention and
-signature boundaries, handshake wire codecs, state-machine invariants and
-transitions, and key-schedule refinement through
-`Tls.Client.feed_keySchedule`. The detailed claims and theorem names appear in
-[Layout](#layout) and [Proof assurance](#proof-assurance).
+The proof surface covers record framing and protection, X.509 path and identity
+validation, handshake codecs, state-machine invariants, key-schedule refinement,
+and conditional authenticated delivery across complete executable runs.
+See [Proof assurance](#proof-assurance) and [Authentication proofs](AUTHENTICATION.md).
 
-The proof boundary excludes a server `feed`-level key-schedule statement and a
-single client whole-handshake law joining
-`acceptServerHello_keySchedule` with `feed_keySchedule`. The §7.1 branches
-without executable support (PSK binders, early data, exporter and resumption
-secrets) have a specification but no refinement. No security argument is
-claimed for confidentiality, authentication, or the handshake as a
-cryptographic protocol.
+The §7.1 branches without executable support (PSK binders, early data, exporter
+and resumption secrets) have a specification but no refinement. The authentication
+model is symbolic and conditional; it supplies no computational probability
+bound, general confidentiality theorem, C-shim proof, or timing guarantee.

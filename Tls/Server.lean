@@ -28,17 +28,14 @@ TLS_CHACHA20_POLY1305_SHA256. The server negotiates that suite from the
 client's offered set and chooses X25519 (or P-256 when configured) from
 supported_groups. When the preferred mutual group has no first-flight share,
 the server performs one HelloRetryRequest with the RFC 8446 synthetic
-message_hash transcript. Authentication is Ed25519; PSK and client
-authentication are unsupported. ALPN is negotiated and the selected
+message_hash transcript. Server and client certificate authentication use
+Ed25519; client authentication is optional or required by policy. PSK is
+unsupported. ALPN is negotiated and the selected
 protocol is surfaced in `State.alpnSelected` so the caller can route h2 (gRPC)
 versus http/1.1 (REST).
 -/
 
-/-- Server certificate, key, and policy. Under RFC 9846 §4.3.8, each
-ephemeral private scalar must be generated independently and must never be
-reused across connections. This pure API cannot obtain entropy, so freshness is
-a caller obligation. `signingKey` is the 32-byte Ed25519 private scalar for the
-leaf. -/
+/-- Trust and resource limits for optional or required client authentication. -/
 structure ClientAuthPolicy where
   trustStore : TLS13.X509.Chain.TrustStore
   /-- Current Unix time captured for this handshake, not process startup. -/
@@ -49,6 +46,8 @@ structure ClientAuthPolicy where
   maximumCertificates : Nat := 10
   deriving Inhabited
 
+/-- Server certificate, key, and policy. The caller supplies independently
+generated ephemeral scalars that are never reused across connections. -/
 structure Config where
   serverRandom : ByteArray
   x25519Private : ByteArray
@@ -777,6 +776,62 @@ def acceptClientFinished (state : State) (message : Handshake.Message) :
 
 /-! ## Post-handshake and alerts (role-symmetric). -/
 
+private def acceptClientCertificate (state : State) (policy : ClientAuthPolicy)
+    (message : Handshake.Message) (transcript expected : ByteArray) :
+    Except Error State := do
+  unless message.msgType == Handshake.certificateType do
+    throw (.unexpectedHandshake state.phase message.msgType)
+  unless message.body.size ≤ policy.maximumCertificateBytes do
+    throw .badClientCertificate
+  let entries ← liftHandshake (Handshake.parseClientCertificate message)
+  unless entries.size ≤ policy.maximumCertificates do
+    throw .badClientCertificate
+  if entries.isEmpty then
+    if policy.required then throw .clientCertificateRequired
+    pure { state with
+      transcript
+      expectedClientFinished? := some expected
+      clientCertificateReceived := true
+      clientCertificateVerified := true }
+  else
+    let certificates ← match entries.mapM (fun entry => TLS13.X509.Certificate.decode entry.der) with
+      | .ok certificates => pure certificates
+      | .error _ => throw .badClientCertificate
+    let leaf := certificates[0]!
+    unless TLS13.X509.Signature.certificateVerifySchemeCompatible .ed25519
+        leaf.tbsCertificate.subjectPublicKeyInfo do
+      throw .badClientCertificate
+    let _ ← match TLS13.X509.Chain.validate policy.now leaf
+        (certificates.extract 1 certificates.size) policy.trustStore
+        10 128 .clientAuth policy.requireExplicitPurpose with
+      | .ok verified => pure verified
+      | .error _ => throw .badClientCertificate
+    pure { state with
+      transcript
+      expectedClientFinished? := some expected
+      clientCertificateReceived := true
+      pendingClientCertificates := certificates }
+
+private def acceptClientCertificateVerify (state : State) (message : Handshake.Message)
+    (transcript expected : ByteArray) : Except Error State := do
+  unless !state.clientCertificateVerified &&
+      message.msgType == Handshake.certificateVerifyType do
+    throw (.unexpectedHandshake state.phase message.msgType)
+  let verify ← liftHandshake (Handshake.parseCertificateVerify message)
+  let some leaf := state.pendingClientCertificates[0]?
+    | throw .badClientCertificate
+  unless verify.algorithm == Handshake.ed25519 &&
+      TLS13.X509.Signature.verifyClientCertificateVerify
+        leaf.tbsCertificate.subjectPublicKeyInfo (HaclStar.sha256 state.transcript)
+        verify.signature do
+    throw .clientCertificateVerifyFailed
+  pure { state with
+    transcript
+    expectedClientFinished? := some expected
+    clientCertificateVerified := true
+    peerCertificates := state.pendingClientCertificates
+    pendingClientCertificates := #[] }
+
 /-- Strict two-message client authentication; no certificate identity becomes
 observable until both path validation and proof of possession succeed. -/
 private def acceptClientAuthentication (state : State) (message : Handshake.Message) :
@@ -788,56 +843,9 @@ private def acceptClientAuthentication (state : State) (message : Handshake.Mess
   let transcript := state.transcript ++ message.encoded
   let expected := finishedVerifyData secret (HaclStar.sha256 transcript)
   if !state.clientCertificateReceived then
-    unless message.msgType == Handshake.certificateType do
-      throw (.unexpectedHandshake state.phase message.msgType)
-    unless message.body.size ≤ policy.maximumCertificateBytes do
-      throw .badClientCertificate
-    let entries ← liftHandshake (Handshake.parseClientCertificate message)
-    unless entries.size ≤ policy.maximumCertificates do
-      throw .badClientCertificate
-    if entries.isEmpty then
-      if policy.required then throw .clientCertificateRequired
-      pure { state with
-        transcript
-        expectedClientFinished? := some expected
-        clientCertificateReceived := true
-        clientCertificateVerified := true }
-    else
-      let certificates ← match entries.mapM (fun entry => TLS13.X509.Certificate.decode entry.der) with
-        | .ok certificates => pure certificates
-        | .error _ => throw .badClientCertificate
-      let leaf := certificates[0]!
-      unless TLS13.X509.Signature.certificateVerifySchemeCompatible .ed25519
-          leaf.tbsCertificate.subjectPublicKeyInfo do
-        throw .badClientCertificate
-      let _ ← match TLS13.X509.Chain.validate policy.now leaf
-          (certificates.extract 1 certificates.size) policy.trustStore
-          10 128 .clientAuth policy.requireExplicitPurpose with
-        | .ok verified => pure verified
-        | .error _ => throw .badClientCertificate
-      pure { state with
-        transcript
-        expectedClientFinished? := some expected
-        clientCertificateReceived := true
-        pendingClientCertificates := certificates }
+    acceptClientCertificate state policy message transcript expected
   else
-    unless !state.clientCertificateVerified &&
-        message.msgType == Handshake.certificateVerifyType do
-      throw (.unexpectedHandshake state.phase message.msgType)
-    let verify ← liftHandshake (Handshake.parseCertificateVerify message)
-    let some leaf := state.pendingClientCertificates[0]?
-      | throw .badClientCertificate
-    unless verify.algorithm == Handshake.ed25519 &&
-        TLS13.X509.Signature.verifyClientCertificateVerify
-          leaf.tbsCertificate.subjectPublicKeyInfo (HaclStar.sha256 state.transcript)
-          verify.signature do
-      throw .clientCertificateVerifyFailed
-    pure { state with
-      transcript
-      expectedClientFinished? := some expected
-      clientCertificateVerified := true
-      peerCertificates := state.pendingClientCertificates
-      pendingClientCertificates := #[] }
+    acceptClientCertificateVerify state message transcript expected
 
 /-- Consume coalesced or fragmented client-auth messages using the same strict
 framer as the main engine. Recursion consumes at least one handshake header. -/

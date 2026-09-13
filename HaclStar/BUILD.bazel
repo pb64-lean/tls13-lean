@@ -43,6 +43,12 @@ lean_library(
     deps = [":hacl_shim"],
 )
 
+lean_library(
+    name = "model",
+    srcs = ["Model.lean"],
+    deps = [":haclstar"],
+)
+
 # The trusted C boundary, audited exactly. These modules are the *only* place
 # in the repo where Lean constants are backed by native code, and this target
 # is the sole auditor of the `HaclStar` prefix: the sixteen `@[extern] opaque`
@@ -50,15 +56,16 @@ lean_library(
 # vanishing, or changing its C symbol is a build failure. The sibling audits
 # (//TLS13:tls13_assurance, //Tls:tls_assurance) declare `HaclStar` as
 # unaudited-there because this target owns it; together the three targets
-# partition the whole first-party import closure. No principal theorems: there
-# is nothing to prove about an opaque FFI import — the point is the boundary.
+# partition the whole first-party import closure.
 lean_assurance_test(
     name = "haclstar_assurance",
     allowed_axioms = TLS13_LEAN_ALLOWED_AXIOMS,
     module_prefixes = ["HaclStar"],
     policy_mode = "exact",
-    principal_theorems = [],
-    principal_theorem_types = {},
+    principal_theorems = ["HaclStar.Model.native_corresponds"],
+    principal_theorem_types = {
+        "HaclStar.Model.native_corresponds": "HaclStar.Model.native.Corresponds",
+    },
     expected_unsafe_constants = [],
     expected_partial_definitions = [],
     expected_opaque_constants = [
@@ -103,5 +110,5 @@ lean_assurance_test(
         "//HaclStar:lean_runtime_headers",
         "@+_repo_rules+hacl//:hacl",
     ],
-    deps = [":haclstar"],
+    deps = [":haclstar", ":model"],
 )

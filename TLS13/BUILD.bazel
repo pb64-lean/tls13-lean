@@ -28,6 +28,15 @@ lean_library(
     deps = ["//HaclStar:haclstar"],
 )
 
+lean_library(
+    name = "x509_laws",
+    srcs = [
+        "X509/Chain/Laws.lean",
+        "X509/Hostname/Laws.lean",
+    ],
+    deps = [":tls13"],
+)
+
 # Compile-time audit of the key-schedule and X.509 / DER tiers. The principal
 # theorems are (a) the RFC 8446 §7.1 refinement chain — the derivation tree
 # transcribed as data, the `HkdfLabel` wire image byte for byte, and each
@@ -52,6 +61,10 @@ lean_assurance_test(
     policy_mode = "exact",
     unaudited_module_prefixes = ["HaclStar"],
     principal_theorems = [
+        "TLS13.X509.Chain.validate_authenticated_path",
+        "TLS13.X509.Chain.ValidationEvidence.path_endpoints",
+        "TLS13.X509.Chain.ValidationEvidence.all_valid",
+        "TLS13.X509.Hostname.verifyHostname_identity",
         # Key schedule: the RFC 8446 §7.1 derivation tree, as data.
         "TLS13.KeySchedule.Spec.Label.text_rfc8446",
         "TLS13.KeySchedule.Spec.Derived.tree_rfc8446",
@@ -93,5 +106,5 @@ lean_assurance_test(
         "//HaclStar:lean_runtime_headers",
         "@+_repo_rules+hacl//:hacl",
     ],
-    deps = [":tls13"],
+    deps = [":tls13", ":x509_laws"],
 )
