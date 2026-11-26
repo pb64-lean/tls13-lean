@@ -6,6 +6,8 @@ public import TLS13.KeySchedule.Refinement
 import all Tls.Server
 import all Tls.Record
 
+set_option backward.do.legacy true
+
 public section
 
 namespace Tls

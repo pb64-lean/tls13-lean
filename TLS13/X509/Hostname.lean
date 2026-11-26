@@ -3,6 +3,8 @@ module
 public import Std.Net.Addr
 public import TLS13.X509.Certificate
 
+set_option backward.do.legacy true
+
 public section
 
 /-!

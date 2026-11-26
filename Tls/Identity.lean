@@ -4,6 +4,8 @@ public import HaclStar.Signature
 public import TLS13.X509
 public import Std.Sync.Mutex
 
+set_option backward.do.legacy true
+
 public section
 
 namespace Tls

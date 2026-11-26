@@ -1,5 +1,7 @@
 module
 
+set_option backward.do.legacy true
+
 public section
 
 namespace Tls

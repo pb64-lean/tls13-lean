@@ -3,6 +3,8 @@ module
 public import HaclStar.Signature
 public import TLS13.X509.RSA
 
+set_option backward.do.legacy true
+
 public section
 
 /-!

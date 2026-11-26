@@ -3,6 +3,8 @@ module
 import HaclStar.Aead
 import TLS13.KeySchedule
 
+set_option backward.do.legacy true
+
 public section
 
 namespace Tls

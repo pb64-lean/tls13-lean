@@ -10,6 +10,8 @@ public import Tls.Record
 public import TLS13.KeySchedule
 public import TLS13.X509
 
+set_option backward.do.legacy true
+
 public section
 
 namespace Tls

@@ -4,6 +4,8 @@ public import TLS13.X509.DER
 public import TLS13.X509.PEM
 public import TLS13.X509.Time
 
+set_option backward.do.legacy true
+
 public section
 
 /-!

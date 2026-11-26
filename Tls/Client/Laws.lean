@@ -5,6 +5,8 @@ public import Tls.Record.Laws
 import all Tls.Client
 import all Tls.Record
 
+set_option backward.do.legacy true
+
 public section
 
 namespace Tls

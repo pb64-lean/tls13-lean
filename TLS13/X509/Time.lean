@@ -2,6 +2,8 @@ module
 
 public import TLS13.X509.DER
 
+set_option backward.do.legacy true
+
 public section
 
 /-!
