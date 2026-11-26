@@ -1,4 +1,11 @@
 {
+  "nixpkgs": {
+    "owner": "NixOS",
+    "repo": "nixpkgs",
+    "branch": "nixos-24.11",
+    "rev": "50ab793786d9de88ee30ec4e4c24fb4236fc2674",
+    "sha256": "1s2gr5rcyqvpr58vxdcb095mdhblij9bfzaximrva2243aal3dgx"
+  },
   "lean": {
     "version": "4.35.0",
     "rev": "eb6cafb7290e8bd5f2937522d8d804f58f02bafc",
@@ -24,10 +31,5 @@
         "sha256": "07ixm800y2w5xh25qws9bkhbafgyhfi31qwnc3ifvfj8cvaayx7f"
       }
     }
-  },
-  "rules_lean": {
-    "rev": "ac0ad9a76428a9aa05f885a53bab6eb302682649",
-    "url": "https://github.com/pb64-lean/rules_lean/archive/ac0ad9a76428a9aa05f885a53bab6eb302682649.tar.gz",
-    "sha256": "1jfk60bda1cn33dh6afc1qz1xky2nlb7mf9y1fqav5g18nw8wxia"
   }
 }

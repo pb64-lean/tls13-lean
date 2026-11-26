@@ -12,7 +12,7 @@ bazel_dep(name = "rules_lean", version = "0.1.0")
 bazel_dep(name = "rules_cc", version = "0.2.17")
 git_override(
     module_name = "rules_lean",
-    commit = "745d47536de57720ed4e3e92a908bce94dcacbeb",
+    commit = "5843c89c6b7c66f363bc91ead3eff03a7c214915",
     remote = "https://github.com/pb64-lean/rules_lean-priv.git",
 )
 

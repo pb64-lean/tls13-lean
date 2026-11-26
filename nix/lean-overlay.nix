@@ -1,5 +1,6 @@
 # Lean, Std, Lake, and the native runtime headers share this exact source.
-# Apply after rules_lean's overlay so compiler selection is local to this repo.
+# `lean4_upstream_std` is nixpkgs' Lean package rebuilt from the pinned
+# upstream revision, so compiler selection is local to this repository.
 final: prev:
 let
   sources = builtins.fromJSON (builtins.readFile ./sources.json);
@@ -16,7 +17,7 @@ let
     install -Dm755 "$src/leantar" "$out/bin/leantar"
   '';
 in {
-  lean4_upstream_std = prev.lean4_upstream_std.overrideAttrs (old: {
+  lean4_upstream_std = prev.lean4.overrideAttrs (old: {
     inherit (source) version;
     src = prev.fetchFromGitHub {
       owner = "leanprover";
@@ -24,25 +25,28 @@ in {
       inherit (source) rev sha256;
     };
 
-    # The inherited postPatch embeds the previous compiler's revision.
+    # nixpkgs' postPatch embeds its own compiler's revision.
     postPatch = ''
       substituteInPlace src/CMakeLists.txt \
         --replace-fail 'set(GIT_SHA1 "")' 'set(GIT_SHA1 "${source.rev}")'
       rm -rf src/lake/examples/git/
     '';
 
-    # Keep the pinned C/C++ compiler, libuv, GMP, and CaDiCaL. Lean 4.35 uses
-    # leantar 0.1.20; replace the old helper rather than leaving both on PATH.
-    # CMake also needs git when declaring its optional independent checkers.
-    nativeBuildInputs = builtins.filter
-      (input: !(prev.lib.hasPrefix "leantar-" (input.name or "")))
-      old.nativeBuildInputs ++ [ leantar prev.gitMinimal ];
-    # Lean 4.35's native runtime links OpenSSL 3.
-    buildInputs = old.buildInputs ++ [ prev.openssl ];
-    cmakeFlags = builtins.filter
-      (flag: !(prev.lib.hasPrefix "-DLEANTAR=" flag))
-      old.cmakeFlags ++ [ "-DLEANTAR=${leantar}/bin/leantar" ];
-    # The inherited version check expects the obsolete "v" output prefix.
+    # Lean 4.35 packs its outputs with leantar 0.1.20, and CMake needs git
+    # when declaring its optional independent checkers.
+    nativeBuildInputs =
+      old.nativeBuildInputs
+      ++ [ prev.pkg-config ]
+      ++ prev.lib.optionals prev.stdenv.isDarwin [ prev.darwin.cctools ]
+      ++ [ leantar prev.gitMinimal ];
+    # Std's async runtime uses libuv, the bundled SAT checker uses CaDiCaL,
+    # and Lean 4.35's native runtime links OpenSSL 3.
+    buildInputs = old.buildInputs ++ [ prev.libuv prev.cadical prev.openssl ];
+    cmakeFlags = old.cmakeFlags ++ [
+      "-DUSE_MIMALLOC=OFF"
+      "-DLEANTAR=${leantar}/bin/leantar"
+    ];
+    # nixpkgs' version check expects the obsolete "v" output prefix.
     passthru = old.passthru // {
       tests = old.passthru.tests // {
         version = prev.testers.testVersion {

@@ -1,11 +1,17 @@
-# The package-set snapshot is independent of the Bazel rules revision.
-# Select the project's Lean + Std compiler after importing its base overlay.
+# The nixpkgs snapshot and the Lean compiler built from it are pinned here, by
+# hash, to their upstream sources; nothing is read from another repository of
+# this organization. `config` is fixed so user-level nixpkgs configuration
+# cannot change the result.
 { system ? builtins.currentSystem }:
 let
-  source = (builtins.fromJSON (builtins.readFile ./sources.json)).rules_lean;
-  rulesLean = builtins.fetchTarball {
-    inherit (source) url sha256;
+  source = (builtins.fromJSON (builtins.readFile ./sources.json)).nixpkgs;
+  nixpkgs = builtins.fetchTarball {
+    url = "https://github.com/${source.owner}/${source.repo}/archive/${source.rev}.tar.gz";
+    inherit (source) sha256;
   };
-  pkgs = import (rulesLean + "/nixpkgs.nix") { inherit system; };
 in
-pkgs.extend (import ./lean-overlay.nix)
+import nixpkgs {
+  inherit system;
+  config = {};
+  overlays = [ (import ./lean-overlay.nix) ];
+}
