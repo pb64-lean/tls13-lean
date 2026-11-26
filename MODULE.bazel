@@ -4,44 +4,27 @@ module(
     compatibility_level = 1,
 )
 
-# Base Lean build rules. Overrides are honored only in the root module, so pin
-# standalone tls13-lean builds to the current public rules_lean main revision.
-# Downstream consumers select their own override or registry version.
+# Base Lean build rules. Overrides are honored only in the root module, so this
+# pins standalone tls13-lean builds; downstream consumers select their own
+# override or registry version. The repository is private and fetched with the
+# local git credentials.
 bazel_dep(name = "rules_lean", version = "0.1.0")
 bazel_dep(name = "rules_cc", version = "0.2.17")
-archive_override(
+git_override(
     module_name = "rules_lean",
-    integrity = "sha256-R04+5hNuca2KRdLDQDnQ68hZYjpKcw6p6kz/aU/fmAc=",
-    strip_prefix = "rules_lean-fbc2dd0626da1dee86348ff4841798ea8c8cbb34",
-    urls = [
-        "https://github.com/pb64-lean/rules_lean/archive/fbc2dd0626da1dee86348ff4841798ea8c8cbb34.tar.gz",
-    ],
+    commit = "767cb45fdfd7019193caf726be619c13299fcf58",
+    remote = "https://github.com/pb64-lean/rules_lean-priv.git",
 )
 
-# The lean4_upstream_std nix overlay (pinned lean + upstream Std) lives in the
-# grpc_lean_protobuf module; depend on it (dev-only) purely for those nix files.
-bazel_dep(name = "grpc_lean_protobuf", version = "0.1.0", dev_dependency = True)
-local_path_override(
-    module_name = "grpc_lean_protobuf",
-    path = "../grpc-lean/third_party/Lean-zh/protobuf",
-)
-
-# Transitive dep of grpc_lean_protobuf; its own local_path_override is ignored
-# when it is not the root module, so supply it here.
-local_path_override(
-    module_name = "grpc_lean_protobuf_binary",
-    path = "../grpc-lean/third_party/Lean-zh/binary",
-)
-
-# Lean toolchain for tls13-lean's OWN builds/tests only (dev_dependency,
-# so it is not forced on consumers). Reuses the pinned nixpkgs + lean overlay
-# from grpc_lean_protobuf, matching the grpc-lean setup.
+# Lean 4.35.0 compiler and standard library, built by Nix from the pin under
+# //nix. The toolchain serves tls13-lean's own builds and tests only
+# (dev_dependency), so it is not forced on consumers.
 lean = use_extension("@rules_lean//lean:extensions.bzl", "lean", dev_dependency = True)
 lean.nix_toolchain(
     name = "lean4",
     attr = "lean4_upstream_std",
-    nix_file = "@grpc_lean_protobuf//:nixpkgs.nix",
-    nix_file_deps = ["@grpc_lean_protobuf//:nixpkgs.json"],
+    nix_file = "//nix:toolchain.nix",
+    nix_file_deps = ["//nix:default.nix", "//nix:lean-overlay.nix", "//nix:sources.json"],
 )
 use_repo(lean, "lean4_toolchain")
 

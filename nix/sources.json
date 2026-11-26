@@ -1,0 +1,33 @@
+{
+  "lean": {
+    "version": "4.35.0",
+    "rev": "eb6cafb7290e8bd5f2937522d8d804f58f02bafc",
+    "sha256": "19fi389i88glh4n94a59idlrbkjdly2gkssxmg6zkgc1im38hg2s"
+  },
+  "leantar": {
+    "version": "0.1.20",
+    "platforms": {
+      "x86_64-linux": {
+        "target": "x86_64-unknown-linux-musl",
+        "sha256": "07wr49pfxmk78g6krqpkflbp5qcw9a4f3d6839jsma1vbl7b6gng"
+      },
+      "aarch64-linux": {
+        "target": "aarch64-unknown-linux-musl",
+        "sha256": "0wf3673nqc5vlch5vzp41aaarbvb6hnww0hjshgyg7gqg3p7bni0"
+      },
+      "x86_64-darwin": {
+        "target": "x86_64-apple-darwin",
+        "sha256": "1vf9jc9n0yiwa30vh4ssvk95qjdf7q5v7x3b3573yvhzxza1j3a5"
+      },
+      "aarch64-darwin": {
+        "target": "aarch64-apple-darwin",
+        "sha256": "07ixm800y2w5xh25qws9bkhbafgyhfi31qwnc3ifvfj8cvaayx7f"
+      }
+    }
+  },
+  "rules_lean": {
+    "rev": "ac0ad9a76428a9aa05f885a53bab6eb302682649",
+    "url": "https://github.com/pb64-lean/rules_lean/archive/ac0ad9a76428a9aa05f885a53bab6eb302682649.tar.gz",
+    "sha256": "1jfk60bda1cn33dh6afc1qz1xky2nlb7mf9y1fqav5g18nw8wxia"
+  }
+}

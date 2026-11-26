@@ -2,7 +2,8 @@ name: ci
 
 # Hermetic Bazel tests on the self-hosted NixOS runners.
 # NEVER add pull_request here: these jobs run on self-hosted runners.
-# grpc-lean is needed only for its third_party nix toolchain pin files.
+# rules_lean is fetched from a private repository, so the runner needs git
+# credentials that can read it.
 
 on:
   push:
@@ -18,5 +19,3 @@ concurrency:
 jobs:
   test:
     uses: pb64-lean/.github/.github/workflows/bazel-ci.yml@main
-    with:
-      siblings: rules_lean grpc-lean

@@ -588,26 +588,19 @@ OpenSSL 3.6.1, curl 8.18.0, and Go 1.25.6.
 ## Building
 
 Part of the [pb64-lean](https://github.com/pb64-lean) ecosystem: Bazel 8.5
-(`.bazelversion`), a sibling checkout of `../grpc-lean` for the shared
-Nix-pinned Lean toolchain files, and **Nix** to build the pinned Lean
-4.31.0-pre toolchain. `rules_lean` is fetched from the checksummed GitHub
-archive pinned in `MODULE.bazel`:
+(`.bazelversion`) and **Nix**, which builds the Lean 4.35.0 toolchain pinned
+under `nix/`. `rules_lean` is fetched with Git from the private
+`pb64-lean/rules_lean-priv` repository at the commit pinned in `MODULE.bazel`,
+so the build needs GitHub credentials for the organization. No sibling
+checkout is required:
 
 ```sh
-for r in grpc-lean tls13-lean; do
-  git clone "https://github.com/pb64-lean/$r"
-done
-cd tls13-lean
 bazel test //...
 ```
 
 `lakefile.lean` is an IDE/LSP project model only; Bazel is the authoritative
 build because it compiles and links the HACL\* C shim. The checked-in
-`lean-toolchain` selects `nightly-2026-04-25`, whose upstream commit
-(`24bef91f9a20a45f074729e869461d374687de1c`) matches the Nix Lean toolchain
-registered by Bazel. Install that Elan toolchain before opening the project in
-an editor. The `lean4-nightly` selector spelling is intentional because
-Lean4IJ maps it directly to Elan's on-disk nightly directory.
+`lean-toolchain` names the same 4.35.0 release for Lake and editors.
 
 ## Coverage summary
 
