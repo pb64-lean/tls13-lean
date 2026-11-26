@@ -1,6 +1,9 @@
 name: assurance
 
-# Static assurance scan on GitHub-hosted runners (safe for pull_request).
+# Static assurance scan: proof holes fail it; axioms, unsafe, FFI surface,
+# handwritten C, vendored trees and pins are reported. Pure grep, no Lean
+# toolchain and no private dependencies, so it runs on a GitHub-hosted runner
+# and is safe for pull_request events.
 
 on:
   push:
@@ -11,6 +14,27 @@ concurrency:
   group: assurance-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   scan:
-    uses: pb64-lean/.github/.github/workflows/assurance.yml@main
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out ${{ github.repository }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Assurance scan
+        run: .github/scripts/assurance-scan.sh .
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: assurance-report
+          path: assurance-report.md
+          if-no-files-found: ignore
+          retention-days: 30

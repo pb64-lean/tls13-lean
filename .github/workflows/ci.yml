@@ -2,8 +2,8 @@ name: ci
 
 # Hermetic Bazel tests on the self-hosted NixOS runners.
 # NEVER add pull_request here: these jobs run on self-hosted runners.
-# rules_lean is fetched from a private repository, so the runner needs git
-# credentials that can read it.
+# rules_lean is fetched from a private repository with the PB64_READ_TOKEN
+# secret, which must be able to read it.
 
 on:
   push:
@@ -16,6 +16,11 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   test:
-    uses: pb64-lean/.github/.github/workflows/bazel-ci.yml@main
+    uses: ./.github/workflows/hermetic-bazel.yml
+    secrets:
+      PB64_READ_TOKEN: ${{ secrets.PB64_READ_TOKEN }}
