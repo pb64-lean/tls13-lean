@@ -589,10 +589,9 @@ OpenSSL 3.6.1, curl 8.18.0, and Go 1.25.6.
 
 Part of the [pb64-lean](https://github.com/pb64-lean) ecosystem: Bazel 8.5
 (`.bazelversion`) and **Nix**, which builds the Lean 4.35.0 toolchain pinned
-under `nix/`. `rules_lean` is fetched with Git from the private
-`pb64-lean/rules_lean-priv` repository at the commit pinned in `MODULE.bazel`,
-so the build needs GitHub credentials for the organization. No sibling
-checkout is required:
+under `nix/`. Bazel fetches `rules_lean` from a public `pb64-lean/rules_lean`
+archive pinned by commit and verified against the SHA-256 integrity hash in
+`MODULE.bazel`. No sibling checkout is required.
 
 ```sh
 bazel test //...

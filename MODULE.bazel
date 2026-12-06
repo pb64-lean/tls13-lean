@@ -4,16 +4,16 @@ module(
     compatibility_level = 1,
 )
 
-# Base Lean build rules. Overrides are honored only in the root module, so this
-# pins standalone tls13-lean builds; downstream consumers select their own
-# override or registry version. The repository is private and fetched with the
-# local git credentials.
+# Base Lean build rules from a public archive pinned by commit and SHA-256.
+# Bazel applies overrides in the root module, so downstream consumers select
+# their own override or registry version.
 bazel_dep(name = "rules_lean", version = "0.1.0")
 bazel_dep(name = "rules_cc", version = "0.2.17")
-git_override(
+archive_override(
     module_name = "rules_lean",
-    commit = "5843c89c6b7c66f363bc91ead3eff03a7c214915",
-    remote = "https://github.com/pb64-lean/rules_lean-priv.git",
+    integrity = "sha256-aWkbWWh5F12JWogs5HSCC0Catl7gcH3ffzSDAX4Q3mg=",
+    strip_prefix = "rules_lean-8747b217e8a5b1f161cded119b3c337eab5c3527",
+    urls = ["https://github.com/pb64-lean/rules_lean/archive/8747b217e8a5b1f161cded119b3c337eab5c3527.tar.gz"],
 )
 
 # Lean 4.35.0 compiler and standard library, built by Nix from the pin under
