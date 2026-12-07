@@ -37,8 +37,9 @@ machine-checked, and it matters which is which:
   derived-key distinctness condition across epochs, plus handshake state
   invariants and transition laws), the
   **key schedule** (structural refinement against RFC 8446 §7.1's derivation
-  tree — see below), and the DER decoder (exact-slice retention carried through
-  to the bytes certificate signatures are verified over). These are proofs
+  tree — see below), and the DER decoder (single-TLV framing canonicity and
+  exact-slice retention carried through to the bytes certificate signatures are
+  verified over). These are proofs
   about the executable definitions, not a parallel model.
 
 **AEAD write-trace distinctness, stated exactly.**
@@ -186,8 +187,10 @@ Four Bazel packages:
   binding. `TLS13.X509.DER` ends with kernel-checked laws about the decoder
   as implemented: exact-slice retention (a parsed TLV's `encoded` field is
   byte-identical to the input slice it consumed), the re-decode identity,
-  encoding uniqueness, trailing-data rejection, and canonical
-  length/identifier form lemmas. `Certificate.decode_tbs_encoded` and
+  single-TLV framing canonicity (`Reader.readTLV_canonical`,
+  `decode_canonical_encoding`, `decode_canonical` — an accepted TLV's tag and
+  contents uniquely determine its header and full wire bytes), trailing-data
+  rejection, and canonical length/identifier form lemmas. `Certificate.decode_tbs_encoded` and
   `Chain.checkIssuer_verifies` carry retention to the trust boundary: the
   bytes handed to certificate signature verification are exactly the
   TBSCertificate slice parsed out of the presented DER.

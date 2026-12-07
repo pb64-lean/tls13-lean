@@ -87,6 +87,9 @@ lean_assurance_test(
         "TLS13.X509.DER.decode_append_ne_ok",
         "TLS13.X509.DER.Reader.readTLV_encoded",
         "TLS13.X509.DER.Reader.readLength_minimal",
+        "TLS13.X509.DER.Reader.readTLV_canonical",
+        "TLS13.X509.DER.decode_canonical_encoding",
+        "TLS13.X509.DER.decode_canonical",
         # Certificate: the retained TBS bytes are the signed bytes.
         "TLS13.X509.Certificate.decode_encoded",
         "TLS13.X509.Certificate.decode_tbs_encoded",

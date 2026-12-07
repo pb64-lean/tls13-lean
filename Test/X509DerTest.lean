@@ -278,8 +278,11 @@ private def testCanonical : IO Unit := do
   let cases : Array (String × String) := #[
     ("short length", "020105"),
     ("empty contents", "0500"),
+    ("short length max (127)", "047f" ++ String.join (List.replicate 127 "aa")),
+    ("long length min (128)", "048180" ++ String.join (List.replicate 128 "bb")),
     ("long length", "0481c8" ++ String.join (List.replicate 200 "ab")),
     ("two-octet long length", "0482012c" ++ String.join (List.replicate 300 "cd")),
+    ("high tag number min (31)", "1f1f01aa"),
     ("high tag number", "9f810003010203"),
     ("constructed context tag", "a1030201ff")
   ]

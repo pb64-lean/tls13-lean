@@ -93,6 +93,7 @@ sh_test(
 lean_test(
     name = "x509_der_test",
     srcs = ["X509DerTest.lean"],
+    data = glob(["Fixtures/X509/*.pem"]),
     deps = ["//TLS13:tls13"],
 )
 

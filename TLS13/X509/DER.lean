@@ -313,11 +313,11 @@ for byte, exactly the input slice it consumed. Certificate signature
 verification and issuer/subject Name comparison rely on `TBSCertificate.encoded`
 and `Name.encoded` being byte-identical to the parsed input, and those fields
 are `TLV.encoded` slices. On top of retention sit the **re-decode identity**
-(`readTLV_encoded_decode`, `decode_idem`), **encoding uniqueness**
-(`decode_inj`), **trailing-data rejection** (`decode_append_ne_ok`), and
-canonical-form laws for the length and identifier octets
-(`Reader.readLength_minimal`, `Reader.readNumber_low`, and the BER rejection
-lemmas). -/
+(`readTLV_encoded_decode`, `decode_idem`), **trailing-data rejection**
+(`decode_append_ne_ok`), canonical-form laws for the length and identifier
+octets (`Reader.readLength_minimal`, `Reader.readNumber_low`, and the BER
+rejection lemmas), and single-TLV **framing canonicity**
+(`Reader.readTLV_canonical`, `decode_canonical_encoding`, `decode_canonical`). -/
 
 /-! ### `ByteArray.get!` bridges
 
@@ -1142,8 +1142,9 @@ theorem decode_encoded {bytes : ByteArray} {tlv : TLV}
     rfl
   rw [hsz, ByteArray.extract_zero_size]
 
-/-- **Encoding uniqueness**: each `TLV` value has exactly one accepted
-encoding — DER canonicity as seen through the strict parser. -/
+/-- Equal decoded `TLV` values come from equal inputs — an immediate corollary
+of `decode_encoded` because `TLV` retains its `encoded` slice. For header
+canonicity independent of `encoded`, see `decode_canonical`. -/
 theorem decode_inj {b₁ b₂ : ByteArray} {tlv : TLV}
     (h₁ : decode b₁ = .ok tlv) (h₂ : decode b₂ = .ok tlv) : b₁ = b₂ := by
   rw [← decode_encoded h₁, ← decode_encoded h₂]
@@ -1270,13 +1271,16 @@ theorem decode_append_ne_ok {bytes extra : ByteArray} {tlv : TLV}
   omega
 
 
-/-! ### Canonical encoding
+/-! ### Canonical framing
 
 `decode_inj` above holds because a `TLV` keeps its own bytes. The laws below
-say more: the bytes `decode` accepts are a function of the tag and the contents
-alone. Every accepted header is exactly `encodeHeader tag length`
-(`readTLV_canonical`), so two byte strings that decode to the same tag and
-contents are the same byte string (`decode_canonical`). -/
+establish single-TLV framing canonicity: the bytes `decode` accepts are a
+function of the tag and the contents alone. Every accepted header is exactly
+`encodeHeader tag length` (`readTLV_canonical`), so two byte strings that
+decode to the same tag and contents are the same byte string
+(`decode_canonical`). Value-level DER constraints inside `contents` (such as
+minimal `INTEGER`, `BOOLEAN`, or `SET OF` ordering) are enforced by the typed
+parsers layered on top of `DER`. -/
 
 /-- Digits of `m` in base `base`, most significant first, each written as
 `add + digit`, none for `0`; `fuel` bounds the recursion (`m` steps suffice). -/
@@ -1307,7 +1311,7 @@ private theorem digitsF_fuel {base add : Nat} (hb : 2 ≤ base) :
       | zero => omega
       | succ g =>
         have hlt : m / base < m := Nat.div_lt_self (by omega) (by omega)
-        simp only [digitsF, h, if_false]
+        simp only [digitsF, h, ite_false]
         rw [ih g (m / base) (by omega) (by omega)]
 
 private theorem digitsF_pos {base add : Nat} (hb : 2 ≤ base) {m : Nat} (hm : m ≠ 0) (f : Nat)
@@ -1315,7 +1319,7 @@ private theorem digitsF_pos {base add : Nat} (hb : 2 ≤ base) {m : Nat} (hm : m
     digitsF base add f m = digitsF base add (m / base) (m / base) ++ [add + m % base] := by
   obtain ⟨f', rfl⟩ : ∃ f', f = f' + 1 := ⟨f - 1, by omega⟩
   have hlt : m / base < m := Nat.div_lt_self (by omega) (by omega)
-  simp only [digitsF, hm, if_false]
+  simp only [digitsF, hm, ite_false]
   rw [digitsF_fuel hb f' (m / base) (m / base) (by omega) (Nat.le_refl _)]
 
 private theorem digitsVal_append (base add : Nat) (l : List Nat) (x : Nat) :
@@ -1377,30 +1381,37 @@ private theorem digitsF_digitsVal {base add : Nat} (hb : 2 ≤ base) :
       congr 2; omega
 
 /-- The two class bits of an identifier octet. -/
-def TagClass.bits : TagClass → Nat
+private def TagClass.bits : TagClass → Nat
   | .universal => 0
   | .application => 1
   | .contextSpecific => 2
   | .private_ => 3
 
 /-- The length octets DER writes for `n`: the short form below 128, otherwise
-`0x80 + k` followed by the `k` big-endian octets of `n` with no leading zero. -/
-def lengthOctets (n : Nat) : List Nat :=
-  if n < 128 then [n] else (0x80 + (digitsF 256 0 n n).length) :: digitsF 256 0 n n
+`0x80 + k` followed by the `k` big-endian octets of `n` with no leading zero.
+Assumes `n` is DER-representable (`k ≤ 126`). -/
+private def lengthOctets (n : Nat) : List Nat :=
+  if n < 128 then [n]
+  else
+    let ds := digitsF 256 0 n n
+    (0x80 + ds.length) :: ds
 
-/-- The base-128 groups of a high tag number: every group but the last has its
-top bit set, and the first is never `0x80`. -/
-def tagNumberOctets (n : Nat) : List Nat :=
+/-- The base-128 groups of a high tag number (`n ≥ 31`): every group but the
+last has its top bit set, and the first is never `0x80`. -/
+private def tagNumberOctets (n : Nat) : List Nat :=
   digitsF 128 0x80 (n / 128) (n / 128) ++ [n % 128]
 
 /-- The identifier octets DER writes for `tag`: one octet for numbers below 31,
 otherwise `0x1f` in the low bits followed by the number's base-128 groups. -/
-def identifierOctets (tag : Tag) : List Nat :=
+private def identifierOctets (tag : Tag) : List Nat :=
   let lead := tag.tagClass.bits * 64 + (if tag.constructed then 0x20 else 0)
   if tag.number < 31 then [lead + tag.number] else (lead + 0x1f) :: tagNumberOctets tag.number
 
-/-- The DER header (identifier and length octets) of a value with this tag and
-this many content bytes. -/
+/-- The canonical DER header (identifier and length octets) for a TLV with
+`tag` and `length` content bytes. This is the specification formula used by
+`Reader.readTLV_canonical` and `decode_canonical_encoding` for DER-representable
+headers (i.e. lengths whose big-endian representation uses at most 126 octets);
+it does not enforce DER length or tag-number resource limits. -/
 def encodeHeader (tag : Tag) (length : Nat) : ByteArray :=
   ⟨((identifierOctets tag ++ lengthOctets length).map UInt8.ofNat).toArray⟩
 
@@ -1550,7 +1561,9 @@ private theorem readLength_octets {r : Reader} {len : Nat} {r' : Reader}
     have hbig : ¬ digitsVal 256 0 (encodedLength.data.toList.map UInt8.toNat) < 128 := by
       rw [← lengthValue_eq]; simpa using hmin
     unfold lengthOctets
-    rw [if_neg hbig, hcanon, hElen]
+    rw [ite_eq_right hbig]
+    dsimp only
+    rw [hcanon, hElen]
     simp; omega
   · rename_i hlt128
     simp only [Except.ok.injEq, Prod.mk.injEq] at h
@@ -1560,7 +1573,7 @@ private theorem readLength_octets {r : Reader} {len : Nat} {r' : Reader}
       have := UInt8.lt_iff_toNat_lt.mp (UInt8.not_le.mp hlt128); simpa using this
     rw [hao, octets_single hfl, ← hfirst, ← hlen]
     unfold lengthOctets
-    rw [if_pos hlt']
+    rw [ite_eq_left hlt']
 
 private theorem shift7_or {a x : Nat} (hx : x < 128) : (a <<< 7) ||| x = a * 128 + x := by
   rw [← Nat.shiftLeft_add_eq_or_of_lt (by simpa using hx), Nat.shiftLeft_eq]
@@ -1693,7 +1706,7 @@ private theorem readNumber_octets {first : UInt8} {r : Reader} {i m : Nat} {r' :
     obtain ⟨hb, -, hlt, -⟩ := readTagNumber_ok_state heq
     obtain ⟨hi, last, hoc, hhi, hlast, hhead, hnum⟩ := readTagNumber_octets heq
     refine ⟨hb, by omega, ?_⟩
-    rw [if_pos hhigh']
+    rw [ite_eq_left hhigh']
     refine ⟨by omega, ?_⟩
     rw [hoc, hnum]
     exact groups_canonical hhi hlast (hhead rfl)
@@ -1702,7 +1715,7 @@ private theorem readNumber_octets {first : UInt8} {r : Reader} {i m : Nat} {r' :
     simp only [Except.ok.injEq, Prod.mk.injEq] at h
     obtain ⟨hm, hr'⟩ := h
     subst hm hr'
-    exact ⟨rfl, Nat.le_refl _, by rw [if_neg hlow']; exact ⟨rfl, rfl⟩⟩
+    exact ⟨rfl, Nat.le_refl _, by rw [ite_eq_right hlow']; exact ⟨rfl, rfl⟩⟩
 
 private theorem octets_self (b : ByteArray) (i : Nat) : octets b i i = [] := by
   simp [octets]
@@ -1725,18 +1738,18 @@ private theorem identifier_octets {first : UInt8} {r : Reader} {i m : Nat} {r' :
   split at hform
   · rename_i hhigh
     obtain ⟨h31, hoc⟩ := hform
-    rw [if_pos hhigh] at hlead
-    simp only [Nat.not_lt.mpr h31, if_false]
+    rw [ite_eq_left hhigh] at hlead
+    simp only [Nat.not_lt.mpr h31, ite_false]
     rw [hoc]
     simp only [List.singleton_append, List.cons.injEq, and_true]
     omega
   · rename_i hlow
     obtain ⟨hm, hoff⟩ := hform
-    rw [if_neg hlow] at hlead
+    rw [ite_eq_right hlow] at hlead
     have hm31 : m < 31 := by
       have : first.toNat &&& 0x1f ≤ 0x1f := Nat.and_le_right
       omega
-    simp only [hm31, if_true]
+    simp only [hm31, ite_true]
     rw [hoff, octets_self]
     simp only [List.append_nil, List.cons.injEq, and_true]
     omega
@@ -1823,9 +1836,9 @@ theorem decode_canonical_encoding {bytes : ByteArray} {tlv : TLV}
   subst h
   exact Reader.readTLV_canonical heq
 
-/-- **DER canonicity**: two byte strings that `decode` to values with the same
-tag and the same contents are the same byte string. Unlike `decode_inj`, this
-does not rest on the retained `encoded` field. -/
+/-- **DER framing canonicity**: two byte strings that `decode` to values with
+the same tag and the same contents are the same byte string. Unlike
+`decode_inj`, this does not rest on the retained `encoded` field. -/
 theorem decode_canonical {b₁ b₂ : ByteArray} {t₁ t₂ : TLV}
     (h₁ : decode b₁ = .ok t₁) (h₂ : decode b₂ = .ok t₂)
     (htag : t₁.tag = t₂.tag) (hcontents : t₁.contents = t₂.contents) : b₁ = b₂ := by
