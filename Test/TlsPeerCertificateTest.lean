@@ -1,0 +1,183 @@
+import Tls.PeerCertificate
+import HaclStar.Hex
+
+open Tls TLS13.X509
+
+@[nospecialize] private def same [BEq α] (left right : α) : Bool := BEq.beq left right
+local infix:50 (priority := high) " == " => same
+
+private def check (condition : Bool) (message : String) : IO Unit :=
+  unless condition do throw (IO.userError message)
+
+@[nospecialize] private def get (result : Except String α) : IO α :=
+  match result with
+  | .ok value => pure value
+  | .error error => throw (IO.userError error)
+
+private def tlv (tag : UInt8) (body : ByteArray) : ByteArray :=
+  let n := body.size
+  let length := if n < 128 then ByteArray.mk #[UInt8.ofNat n]
+    else if n < 256 then ByteArray.mk #[0x81,UInt8.ofNat n]
+    else ByteArray.mk #[0x82, UInt8.ofNat (n / 256), UInt8.ofNat n]
+  ByteArray.mk #[tag] ++ length ++ body
+
+private def hex := HaclStar.Hex.decode!
+private def edAlgorithm := hex "300506032b6570"
+private def edSPKI := tlv 0x30 (edAlgorithm ++ tlv 3 (ByteArray.mk (Array.replicate 33 0)))
+private def unknownSPKI := tlv 0x30 (hex "300506032b657f" ++ tlv 3 (ByteArray.mk #[0]))
+private def name (value : String) := tlv 0x30 (tlv 0x31 (tlv 0x30 (hex "0603550403" ++ tlv 12 value.toUTF8)))
+private def synthetic (spki : ByteArray := edSPKI) (subject : ByteArray := name "") : ByteArray :=
+  let validity := tlv 0x30 (tlv 23 "000101000000Z".toUTF8 ++ tlv 23 "010101000000Z".toUTF8)
+  let tbs := tlv 0x30 (hex "020100" ++ edAlgorithm ++ name "" ++ validity ++ subject ++ spki)
+  tlv 0x30 (tbs ++ edAlgorithm ++ hex "030100")
+
+private def rsaSPKI (modulus exponent : ByteArray) : ByteArray :=
+  tlv 0x30 (hex "300d06092a864886f70d0101010500" ++
+    tlv 3 (ByteArray.mk #[0] ++ tlv 0x30 (tlv 2 modulus ++ tlv 2 exponent)))
+
+private def admissionBad (identity : PeerCertificate.Identity) (maximum : Nat := 8192) : Bool :=
+  match PeerCertificate.admit identity maximum with
+  | .error (.badCertificate _) => true
+  | _ => false
+
+private def wireTests : IO Unit := do
+  let first := ByteArray.mk #[7,8,9]
+  let second := ByteArray.mk #[10]
+  let identity : PeerCertificate.Identity := {
+    certificates := #[first,second]
+    ocspResponse := ByteArray.mk #[3,4]
+    signedCertificateTimestamps := #[ByteArray.mk #[1], ByteArray.mk #[2,3]] }
+  let encoded ← get (PeerCertificate.encodeListTLS13 identity)
+  check ((← get (PeerCertificate.decodeListTLS13 encoded)) == identity) "ticket certificate list roundtrip"
+  let tls13 ← get (Handshake.frame Handshake.certificateType (ByteArray.mk #[0] ++ encoded))
+  check ((← get (PeerCertificate.decodeTLS13 tls13)) == identity) "TLS13 metadata retained"
+  let tls12List ← get (Handshake.encodeVector24
+    ((← get (Handshake.encodeVector24 first)) ++ (← get (Handshake.encodeVector24 second))))
+  let tls12 ← get (Handshake.frame Handshake.certificateType tls12List)
+  check ((← get (PeerCertificate.decodeTLS12 tls12)).certificates == #[first,second]) "TLS12 raw DER retained"
+  for body in [ByteArray.empty,hex "0100",hex "0100000000"] do
+    check (!(PeerCertificate.decodeTLS13 (← get (Handshake.frame 11 body))).isOk) "bad TLS13 context accepted"
+  let huge := ByteArray.mk (Array.replicate (PeerCertificate.maxCertificateBody+1) 0)
+  let hugeMessage ← get (Handshake.frame 11 huge)
+  check (!(PeerCertificate.decodeTLS12 hugeMessage).isOk && !(PeerCertificate.decodeTLS13 hugeMessage).isOk)
+    "certificate body bound bypass"
+  let ocsp1 := hex "000500050100000101"
+  let ocsp2 := hex "000500050100000102"
+  let sct1 := hex "001200050003000104"
+  let sct2 := hex "001200050003000105"
+  let unknown := hex "12340001ff"
+  let leafExt := ocsp1 ++ sct1 ++ unknown ++ ocsp2 ++ sct2
+  let leafEntry := (← get (Handshake.encodeVector24 first)) ++ (← get (Handshake.encodeVector16 leafExt))
+  let malformedKnownNonleaf := hex "00050001ff00120000"
+  let restEntry := (← get (Handshake.encodeVector24 second)) ++
+    (← get (Handshake.encodeVector16 malformedKnownNonleaf))
+  let decoded ← get (PeerCertificate.decodeListTLS13 (← get (Handshake.encodeVector24 (leafEntry ++ restEntry))))
+  check (decoded.ocspResponse == hex "02" && decoded.signedCertificateTimestamps == #[hex "04",hex "05"])
+    "duplicate OCSP/SCT or nonleaf extension semantics"
+  for extensions in [hex "000500050000000101",hex "0005000401000000",hex "001200020000",
+      hex "0012000400020000",hex "000500060100000101ff",hex "000500"] do
+    let entry := (← get (Handshake.encodeVector24 first)) ++ (← get (Handshake.encodeVector16 extensions))
+    check (!(PeerCertificate.decodeListTLS13 (← get (Handshake.encodeVector24 entry))).isOk)
+      "malformed leaf extension accepted"
+  check (!(PeerCertificate.encodeListTLS13 {ocspResponse := first}).isOk &&
+    !(PeerCertificate.encodeListTLS13 {certificates := #[first], signedCertificateTimestamps := #[.empty]}).isOk)
+    "unrepresentable metadata encoded"
+  let emptyVerify ← get (Handshake.frame 15 (hex "08070000"))
+  check ((← get (PeerCertificate.decodeCertificateVerify emptyVerify)).signature.isEmpty &&
+    !(Handshake.parseCertificateVerify emptyVerify).isOk) "receiving empty signature syntax differs"
+  for body in [hex "0807", hex "08070001", hex "0807000000"] do
+    check (!(PeerCertificate.decodeCertificateVerify (← get (Handshake.frame 15 body))).isOk)
+      "truncated/trailing CertificateVerify accepted"
+  let empty ← get (PeerCertificate.decodeTLS13 (← get (Handshake.frame 11 (hex "00000000"))))
+  check (empty.certificates.isEmpty && (PeerCertificate.admit empty).isOk) "optional empty presentation rejected"
+
+private def parserTests : IO Unit := do
+  let emptyCN := synthetic
+  let longCN := synthetic edSPKI (name (String.ofList (List.replicate 100 'x')))
+  for cert in [emptyCN,longCN] do
+    let parsed ← get (Certificate.decodePeer cert)
+    check (parsed.encoded == cert && (PeerCertificate.admit {certificates := #[cert]}).isOk)
+      "request-only parser rejected empty/long CN, zero serial, expired unsigned certificate"
+    check (!(Certificate.decode cert).isOk) "strict PKIX parser was weakened"
+  let arbitraryT61 := tlv 0x30 (tlv 0x31 (tlv 0x30 (hex "0603550403" ++ tlv 20 (hex "ff00"))))
+  check ((Certificate.decodePeer (synthetic edSPKI arbitraryT61)).isOk)
+    "T61 arbitrary bytes caused a UTF8 parser failure"
+  let leaf ← get (Certificate.decodePeer emptyCN)
+  let expiry := leaf.tbsCertificate.validity.notAfter.unixSeconds*1000000000
+  let identity : PeerCertificate.Identity := {certificates := #[emptyCN]}
+  check (PeerCertificate.restorable identity true expiry &&
+    !PeerCertificate.restorable identity true (expiry+1) &&
+    !PeerCertificate.restorable identity false 0 && PeerCertificate.restorable {} false expiry)
+    "restoration certificate expiry/request policy"
+  check ((PeerCertificate.admit {certificates := #[emptyCN,synthetic unknownSPKI]}).isOk)
+    "unknown nonleaf key rejected"
+  check ((match PeerCertificate.admit {certificates := #[synthetic unknownSPKI]} with
+    | .error .unsupportedCertificate => true | _ => false)) "unsupported leaf error precedence"
+  check (admissionBad {certificates := #[synthetic unknownSPKI,ByteArray.empty]})
+    "unsupported leaf checked before all certificates parsed"
+  check (!PeerCertificate.restorable {certificates := #[emptyCN,ByteArray.empty]} true 0)
+    "restoration skipped malformed nonleaf"
+  for exponent in [1,2,4,65537] do
+    let encoded ← get (RSA.i2osp exponent (if exponent > 255 then 3 else 1))
+    let cert := synthetic (rsaSPKI (hex "0101") encoded)
+    check ((PeerCertificate.admit {certificates := #[cert]}).isOk) "positive RSA exponent rejected during parsing"
+  for exponent in [hex "00",hex "ff",hex "008000000000000000"] do
+    check (admissionBad {certificates := #[synthetic (rsaSPKI (hex "0101") exponent)]})
+      "invalid RSA exponent parsed"
+  let hugeRSA := synthetic (rsaSPKI ((ByteArray.mk #[1]) ++ ByteArray.mk (Array.replicate 1024 0)) (hex "03"))
+  check (admissionBad {certificates := #[emptyCN,hugeRSA]} &&
+    (PeerCertificate.admit {certificates := #[emptyCN,hugeRSA]} 8193).isOk)
+    "RSA maximum not checked on every presented certificate"
+  let badEC := tlv 0x30 (hex "301006072a8648ce3d020106052b81040021" ++
+    tlv 3 (ByteArray.mk #[0,4] ++ ByteArray.mk (Array.replicate 56 0)))
+  check (admissionBad {certificates := #[emptyCN,synthetic badEC]}) "off-curve nonleaf point accepted"
+  check ((PeerCertificate.admit {certificates := Array.replicate 11 emptyCN}).isOk)
+    "unrelated ten-certificate limit applied to TLS"
+
+private def signatureTests (directory : System.FilePath) : IO Unit := do
+  let certs ← get (PEM.decodeCertificates (← IO.FS.readFile (directory/"p224.crt")))
+  let certificate ← get (Certificate.decodePeer certs[0]!)
+  let key := certificate.tbsCertificate.subjectPublicKeyInfo.key
+  let message ← IO.FS.readBinFile (directory/"p224-message.bin")
+  let sha1 := hex "d26f9d9034bdf93b771cefd50532e8215fe8397b"
+  for (hash,label,digest) in [(RSA.PeerHash.sha1,"sha1",sha1),
+      (.sha256,"sha256",HaclStar.sha256 message),(.sha384,"sha384",HaclStar.sha384 message),
+      (.sha512,"sha512",HaclStar.sha512 message)] do
+    let signature ← IO.FS.readBinFile (directory/("p224-"++label++".sig"))
+    check (PeerCertificate.verifyPrepared (.ecdsa hash) key digest signature)
+      "receiving ECDSA rejected valid independent curve/hash vector"
+    check (!PeerCertificate.verifyPrepared (.ecdsa hash) key (digest.push 0) signature &&
+      !PeerCertificate.verifyPrepared (.ecdsa hash) key digest (signature.push 0))
+      "ECDSA digest/DER guard bypass"
+  check (PeerCertificate.offeredSchemes == #[0x0804,0x0403,0x0807,0x0805,0x0806,0x0401,0x0501,0x0601,0x0503,0x0603,0x0201,0x0203])
+    "signature offer order"
+  check ((PeerCertificate.scheme? 0x0809).isNone &&
+    (PeerCertificate.tls13Prepared (.ecdsa .sha1) message).isNone &&
+    (PeerCertificate.tls13Prepared (.rsaPKCS1 .sha256) message).isNone)
+    "TLS13 signature exclusions"
+  let edKey := hex "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+  let edSig := hex ("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e0652249015" ++
+    "55fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
+  check (PeerCertificate.verifyPrepared .ed25519 (.ed25519 edKey) .empty edSig &&
+    !PeerCertificate.verifyPrepared .ed25519 (.ed25519 edKey) (HaclStar.sha256 .empty) edSig)
+    "Ed25519 signed content was hashed"
+  let weak : RSAPublicKey := {modulus := 2^511 + 1, exponent := 65537}
+  check (!RSA.validPeerKey weak && RSA.validPeerKey weak true &&
+    !RSA.validPeerKey {weak with exponent := 2} true &&
+    !RSA.validPeerKey {weak with exponent := 0x80000001} true)
+    "GODEBUG weak RSA policy bypassed independent exponent guards"
+  for hash in [RSA.PeerHash.sha1,.sha256,.sha384,.sha512] do
+    let digest := ByteArray.mk (Array.replicate hash.length 0)
+    let some block := RSA.encodePeerPKCS1 hash digest 256 | throw (IO.userError "PKCS1 encode")
+    check (block.size == 256 && block.extract (256-hash.prefix.size-hash.length) 256 == hash.prefix ++ digest)
+      "PKCS1 canonical DigestInfo"
+    check ((RSA.encodePeerPKCS1 hash (digest.push 0) 256).isNone &&
+      (RSA.encodePeerPKCS1 hash digest (hash.prefix.size+hash.length+10)).isNone)
+      "PKCS1 digest/padding bound"
+
+def main (args : List String) : IO Unit := do
+  let some path := args.head? | throw (IO.userError "P224 fixture path required")
+  wireTests
+  parserTests
+  signatureTests ((System.FilePath.mk path).parent.getD ".")
+  IO.println "peer certificate wire metadata, parser admission, resumption and receiving signature tests passed"

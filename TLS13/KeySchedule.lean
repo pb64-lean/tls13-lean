@@ -1,12 +1,15 @@
 module
 
 public import HaclStar.Hkdf
+public import HaclStar.Hmac
 public import HaclStar.Sha256
+
+set_option backward.do.legacy true
 
 public section
 
 /-!
-TLS 1.3 key schedule (RFC 8446 §7.1), for SHA-256 cipher suites.
+TLS 1.3 key schedule (RFC 8446 §7.1), for SHA-256 and SHA-384 cipher suites.
 
 The cryptographic core is HKDF-Extract/Expand (`HaclStar.Hkdf`); this module
 adds the pure-Lean labelled-derivation layer on top: `HKDF-Expand-Label`,
@@ -20,13 +23,46 @@ namespace KeySchedule
 
 open HaclStar
 
-/-- Output length of the suite hash (SHA-256), in bytes. -/
-def hashLen : Nat := 32
+/-- The transcript/HKDF hashes used by the represented TLS 1.3 suites.
+This selects cryptographic primitives, independently of the key-exchange group. -/
+inductive Hash where
+  | sha256
+  | sha384
+  deriving Repr, BEq, DecidableEq, Inhabited
+
+namespace Hash
+
+@[expose] def length : Hash → Nat
+  | .sha256 => 32
+  | .sha384 => 48
+
+def digest : Hash → ByteArray → ByteArray
+  | .sha256 => HaclStar.sha256
+  | .sha384 => HaclStar.sha384
+
+def hmac : Hash → ByteArray → ByteArray → ByteArray
+  | .sha256 => HaclStar.hmacSha256
+  | .sha384 => HaclStar.hmacSha384
+
+def extract : Hash → ByteArray → ByteArray → ByteArray
+  | .sha256 => Hkdf.extractSha256
+  | .sha384 => Hkdf.extractSha384
+
+def expand : Hash → ByteArray → ByteArray → UInt32 → ByteArray
+  | .sha256 => Hkdf.expandSha256
+  | .sha384 => Hkdf.expandSha384
+
+end Hash
+
+/-- Output length retained by the original SHA-256 API. -/
+def hashLen : Nat := Hash.sha256.length
 
 /-- The all-zero HashLen-byte string — TLS 1.3's `0` for a secret-sized value
 (the default salt and the no-PSK / no-(EC)DHE inputs). -/
-def zeros : ByteArray :=
-  ByteArray.mk ((List.replicate hashLen (0 : UInt8)).toArray)
+def zerosFor (hash : Hash) : ByteArray :=
+  ByteArray.mk ((List.replicate hash.length (0 : UInt8)).toArray)
+
+def zeros : ByteArray := zerosFor .sha256
 
 private def u16be (n : Nat) : ByteArray :=
   ByteArray.mk #[UInt8.ofNat (n >>> 8), UInt8.ofNat n]
@@ -41,31 +77,49 @@ def hkdfLabel (length : Nat) (label context : ByteArray) : ByteArray :=
     ++ ByteArray.mk #[UInt8.ofNat context.size] ++ context
 
 /-- `HKDF-Expand-Label(secret, label, context, length)`. -/
-def expandLabel (secret : ByteArray) (label : String) (context : ByteArray)
+def expandLabelFor (hash : Hash) (secret : ByteArray) (label : String) (context : ByteArray)
     (length : Nat) : ByteArray :=
-  Hkdf.expandSha256 secret (hkdfLabel length label.toUTF8 context) (UInt32.ofNat length)
+  hash.expand secret (hkdfLabel length label.toUTF8 context) (UInt32.ofNat length)
 
 /-- `Derive-Secret(secret, label, transcriptHash)` — `HKDF-Expand-Label` with the
 transcript hash as context and the hash length as the output length. The caller
-passes the already-computed transcript hash (SHA-256 of the handshake messages),
+passes the already-computed hash of the handshake messages,
 so this stays independent of transcript bookkeeping. -/
-def deriveSecret (secret : ByteArray) (label : String) (transcriptHash : ByteArray) : ByteArray :=
-  expandLabel secret label transcriptHash hashLen
+def deriveSecretFor (hash : Hash) (secret : ByteArray) (label : String)
+    (transcriptHash : ByteArray) : ByteArray :=
+  expandLabelFor hash secret label transcriptHash hash.length
 
 /-- Early Secret = `HKDF-Extract(0, PSK)`. With no pre-shared key, `psk` is the
 all-zero string, giving RFC 8448's `33ad0a1c…`. -/
-def earlySecret (psk : ByteArray := zeros) : ByteArray :=
-  Hkdf.extractSha256 zeros psk
+def earlySecretFor (hash : Hash) (psk : ByteArray := zerosFor hash) : ByteArray :=
+  hash.extract (zerosFor hash) psk
 
 /-- Handshake Secret = `HKDF-Extract(Derive-Secret(Early, "derived", ""), (EC)DHE)`.
-`ecdheSecret` is the X25519 shared secret; `emptyHash` is SHA-256 of the empty
+`ecdheSecret` is the group-specific shared secret; `emptyHash` is the selected hash of the empty
 string (the transcript hash used by the "derived" step). -/
-def handshakeSecret (early ecdheSecret emptyHash : ByteArray) : ByteArray :=
-  Hkdf.extractSha256 (deriveSecret early "derived" emptyHash) ecdheSecret
+def handshakeSecretFor (hash : Hash) (early ecdheSecret emptyHash : ByteArray) : ByteArray :=
+  hash.extract (deriveSecretFor hash early "derived" emptyHash) ecdheSecret
 
 /-- Master Secret = `HKDF-Extract(Derive-Secret(Handshake, "derived", ""), 0)`. -/
+def masterSecretFor (hash : Hash) (handshake emptyHash : ByteArray) : ByteArray :=
+  hash.extract (deriveSecretFor hash handshake "derived" emptyHash) (zerosFor hash)
+
+/-! Compatibility API: the existing engine remains a SHA-256 specialization of
+the shared executable definitions until suite negotiation is generalized. -/
+
+def expandLabel (secret : ByteArray) (label : String) (context : ByteArray)
+    (length : Nat) : ByteArray := expandLabelFor .sha256 secret label context length
+
+def deriveSecret (secret : ByteArray) (label : String) (transcriptHash : ByteArray) : ByteArray :=
+  deriveSecretFor .sha256 secret label transcriptHash
+
+def earlySecret (psk : ByteArray := zeros) : ByteArray := earlySecretFor .sha256 psk
+
+def handshakeSecret (early ecdheSecret emptyHash : ByteArray) : ByteArray :=
+  handshakeSecretFor .sha256 early ecdheSecret emptyHash
+
 def masterSecret (handshake emptyHash : ByteArray) : ByteArray :=
-  Hkdf.extractSha256 (deriveSecret handshake "derived" emptyHash) zeros
+  masterSecretFor .sha256 handshake emptyHash
 
 end KeySchedule
 end TLS13

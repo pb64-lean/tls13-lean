@@ -11,6 +11,8 @@ import all Tls.Client.CertificateLaws
 import all Tls.Server.Authentication
 import all Tls.Authentication.Cryptography
 
+set_option backward.do.legacy true
+
 public section
 
 namespace Tls.Authentication.Peers
@@ -34,34 +36,36 @@ external peers. External implementations may support ECDSA or RSA. -/
 structure Sources where
   servers : List RegisteredServer
   clients : List RegisteredClient
-  keyPair : ByteArray → PublicKey → Prop
+  keyPair : Tls.Signing.Key → PublicKey → Prop
   external : Nat → Nat → Signature.Scheme → PublicKey → ByteArray → ByteArray → Prop
 
 def Sources.Origin (sources : Sources) (principal session : Nat)
     (scheme : Signature.Scheme) (key : PublicKey) (content signature : ByteArray) : Prop :=
   (∃ registered ∈ sources.servers, ∃ emission : Signing.ServerEmission registered.call,
-    registered.principal = principal ∧ registered.session = session ∧ scheme = .ed25519 ∧
-    sources.keyPair registered.call.before.signingKey key ∧
-    content = Role.signedContent .server emission.transcript ∧ signature = emission.signature) ∨
+    registered.principal = principal ∧ registered.session = session ∧
+    scheme = emission.scheme.signatureScheme ∧
+    sources.keyPair emission.key key ∧
+    content = Role.signedContent .server emission.transcript registered.call.before.suite.hash ∧ signature = emission.signature) ∨
   (∃ registered ∈ sources.clients, ∃ bytes,
     Signing.ClientAuthentication registered.call.before
       (registered.call.before.transcript ++ registered.call.finished.encoded) bytes ∧
     ∃ emission : Signing.ClientEmission registered.call.before
       (registered.call.before.transcript ++ registered.call.finished.encoded) bytes,
     registered.principal = principal ∧ registered.session = session ∧ scheme = .ed25519 ∧
-    sources.keyPair emission.identity.signingKey key ∧
+    sources.keyPair (.ed25519 emission.identity.signingKey) key ∧
     content = Role.signedContent .client
       ((registered.call.before.transcript ++ registered.call.finished.encoded) ++
-        emission.certificate.encoded) ∧ signature = emission.signature) ∨
+        emission.certificate.encoded) registered.call.before.suite.hash ∧ signature = emission.signature) ∨
   sources.external principal session scheme key content signature
 
 theorem Sources.server_signing_origin (sources : Sources) {registered : RegisteredServer}
     (member : registered ∈ sources.servers) {key : PublicKey}
-    (keyPair : sources.keyPair registered.call.before.signingKey key) :
+    (emission : Signing.ServerEmission registered.call)
+    (keyPair : sources.keyPair emission.key key) :
     ∃ emission : Signing.ServerEmission registered.call,
-      sources.Origin registered.principal registered.session .ed25519 key
-        (Role.signedContent .server emission.transcript) emission.signature := by
-  obtain ⟨emission⟩ := registered.call.emission
+      sources.Origin registered.principal registered.session
+        emission.scheme.signatureScheme key
+        (Role.signedContent .server emission.transcript registered.call.before.suite.hash) emission.signature := by
   exact ⟨emission, .inl ⟨registered, member, emission, rfl, rfl, rfl, keyPair, rfl, rfl⟩⟩
 
 theorem Sources.client_signing_origin (sources : Sources) {registered : RegisteredClient}
@@ -70,11 +74,11 @@ theorem Sources.client_signing_origin (sources : Sources) {registered : Register
       (registered.call.before.transcript ++ registered.call.finished.encoded) bytes)
     (emission : Signing.ClientEmission registered.call.before
       (registered.call.before.transcript ++ registered.call.finished.encoded) bytes)
-    {key : PublicKey} (keyPair : sources.keyPair emission.identity.signingKey key) :
+    {key : PublicKey} (keyPair : sources.keyPair (.ed25519 emission.identity.signingKey) key) :
     sources.Origin registered.principal registered.session .ed25519 key
       (Role.signedContent .client
         ((registered.call.before.transcript ++ registered.call.finished.encoded) ++
-          emission.certificate.encoded)) emission.signature :=
+          emission.certificate.encoded) registered.call.before.suite.hash) emission.signature :=
   .inr (.inl ⟨registered, member, bytes, called, emission, rfl, rfl, rfl, keyPair, rfl, rfl⟩)
 
 /-- The exact signature query made with the selected, decoded server leaf. -/
@@ -87,7 +91,8 @@ structure ClientSignature {config : Client.Config} {state : Client.State}
     authentication.parsed[0]!.tbsCertificate.subjectPublicKeyInfo = true
   checked : Signature.verifyServerCertificateVerify scheme
     authentication.parsed[0]!.tbsCertificate.subjectPublicKeyInfo
-    (HaclStar.sha256 authentication.signatureBefore.transcript) verify.signature = true
+    (authentication.signatureBefore.suite.hash.digest authentication.signatureBefore.transcript)
+    verify.signature authentication.signatureBefore.suite.hash = true
 
 def ClientSignature.query {config : Client.Config} {state : Client.State}
     {authentication : Client.PeerAuthentication config state}
@@ -97,13 +102,15 @@ def ClientSignature.query {config : Client.Config} {state : Client.State}
   publicKey := authentication.parsed[0]!.tbsCertificate.subjectPublicKeyInfo.key
   transcript := authentication.signatureBefore.transcript
   signature := signature.verify.signature
+  hash := authentication.signatureBefore.suite.hash
 
 theorem ClientSignature.accepted {config : Client.Config} {state : Client.State}
     {authentication : Client.PeerAuthentication config state}
     (signature : ClientSignature authentication) : signature.query.Accepted :=
   server_verification_checks_signed_content signature.scheme
     authentication.parsed[0]!.tbsCertificate.subjectPublicKeyInfo
-    authentication.signatureBefore.transcript signature.verify.signature signature.checked
+    authentication.signatureBefore.transcript signature.verify.signature
+    authentication.signatureBefore.suite.hash signature.checked
 
 theorem client_signature_query {config : Client.Config} {state : Client.State}
     (authentication : Client.PeerAuthentication config state) :
@@ -144,7 +151,7 @@ def PeerOrigin (sources : Sources) (history : List SignatureEmission)
     event.principal = principal ∧ event.role = query.role ∧ event.scheme = query.scheme ∧
     event.publicKey = query.publicKey ∧ event.transcript = query.transcript ∧
     sources.Origin principal event.session query.scheme query.publicKey
-      (query.role.signedContent query.transcript) event.signature
+      (query.role.signedContent query.transcript query.hash) event.signature
 
 theorem client_peer_origin {config : Client.Config} {state : Client.State}
     (authentication : Client.PeerAuthentication config state)
@@ -223,12 +230,12 @@ structure Peer (config : Server.Config) (state : Server.State)
   signatureParsed : Handshake.parseCertificateVerify signatureMessage = .ok verify
   signatureAlgorithm : verify.algorithm = Handshake.ed25519
   signatureChecked : Signature.verifyClientCertificateVerify leaf.tbsCertificate.subjectPublicKeyInfo
-    (HaclStar.sha256 signatureBefore.transcript) verify.signature = true
+    (signatureBefore.suite.hash.digest signatureBefore.transcript) verify.signature signatureBefore.suite.hash = true
   certificateTranscript : signatureBefore.transcript =
     certificateBefore.transcript ++ certificateMessage.encoded
   finishedTranscript : state.transcript = signatureBefore.transcript ++ signatureMessage.encoded
   finishedExpected : state.expectedClientFinished? = some (Server.finishedVerifyData secret
-    (HaclStar.sha256 (signatureBefore.transcript ++ signatureMessage.encoded)))
+    (signatureBefore.suite.hash.digest (signatureBefore.transcript ++ signatureMessage.encoded)) signatureBefore.suite.hash)
   handshakeSecret : state.clientHandshakeSecret? = some secret
   retainedCertificates : state.peerCertificates = certificates
 
@@ -239,11 +246,12 @@ def Peer.query {config : Server.Config} {state : Server.State}
   publicKey := peer.leaf.tbsCertificate.subjectPublicKeyInfo.key
   transcript := peer.signatureBefore.transcript
   signature := peer.verify.signature
+  hash := peer.signatureBefore.suite.hash
 
 theorem Peer.accepted {config : Server.Config} {state : Server.State}
     {policy : Server.ClientAuthPolicy} (peer : Peer config state policy) : peer.query.Accepted :=
   client_verification_checks_signed_content peer.leaf.tbsCertificate.subjectPublicKeyInfo
-    peer.signatureBefore.transcript peer.verify.signature peer.signatureChecked
+    peer.signatureBefore.transcript peer.verify.signature peer.signatureBefore.suite.hash peer.signatureChecked
 
 private theorem of_signature {config : Server.Config} {state signatureBefore signatureAfter : Server.State}
     {policy : Server.ClientAuthPolicy} {message : Handshake.Message} {secret : ByteArray}
@@ -253,7 +261,7 @@ private theorem of_signature {config : Server.Config} {state signatureBefore sig
     (secretPresent : signatureBefore.clientHandshakeSecret? = some secret)
     (checked : SignatureResult signatureBefore message
       (signatureBefore.transcript ++ message.encoded)
-      (Server.finishedVerifyData secret (HaclStar.sha256 (signatureBefore.transcript ++ message.encoded)))
+      (Server.finishedVerifyData secret (signatureBefore.suite.hash.digest (signatureBefore.transcript ++ message.encoded)) signatureBefore.suite.hash)
       signatureAfter)
     (canonical : Handshake.frame message.msgType message.body = .ok message)
     (retained : view state = view signatureAfter)
@@ -385,7 +393,7 @@ private theorem finished_requires_authentication {before after : Server.State}
 private theorem finished_value {before after : Server.State} {message : Handshake.Message}
     (completed : Server.acceptClientFinished before message = .ok after) :
     ∃ finished expected,
-      Handshake.parseFinished message = .ok finished ∧
+      Handshake.parseFinished message before.suite.hash = .ok finished ∧
       before.expectedClientFinished? = some expected ∧ finished.verifyData = expected := by
   cases acceptClientFinished_checks completed with
   | checked parsed expected mac keys authenticated => exact ⟨_, _, parsed, expected, mac⟩
@@ -433,9 +441,9 @@ theorem Completion.finished_bytes {config : Server.Config} {state : Server.State
     (completion : Completion config state) {policy : Server.ClientAuthPolicy}
     (peer : Peer config completion.before policy) :
     ∃ finished,
-      Handshake.parseFinished completion.message = .ok finished ∧
+      Handshake.parseFinished completion.message completion.before.suite.hash = .ok finished ∧
       finished.verifyData = Server.finishedVerifyData peer.secret
-        (HaclStar.sha256 (peer.signatureBefore.transcript ++ peer.signatureMessage.encoded)) := by
+        (peer.signatureBefore.suite.hash.digest (peer.signatureBefore.transcript ++ peer.signatureMessage.encoded)) peer.signatureBefore.suite.hash := by
   obtain ⟨finished, expected, parsed, selected, mac⟩ := finished_value completion.completed
   have same := Option.some.inj (selected.symm.trans peer.finishedExpected)
   exact ⟨finished, parsed, mac.trans same⟩
@@ -486,9 +494,9 @@ theorem run_peer_origin {config : Server.Config} {out : Server.Output}
     (configured : config.clientAuth = some policy) (required : policy.required = true) :
     ∃ completion : Completion config out.state,
       ∃ peer : Peer config completion.before policy,
-      (∃ finished, Handshake.parseFinished completion.message = .ok finished ∧
+      (∃ finished, Handshake.parseFinished completion.message completion.before.suite.hash = .ok finished ∧
         finished.verifyData = Server.finishedVerifyData peer.secret
-          (HaclStar.sha256 (peer.signatureBefore.transcript ++ peer.signatureMessage.encoded))) ∧
+          (peer.signatureBefore.suite.hash.digest (peer.signatureBefore.transcript ++ peer.signatureMessage.encoded)) peer.signatureBefore.suite.hash) ∧
       ∀ (sources : Sources) (history : List SignatureEmission) (queries : List SignatureQuery)
         (uncompromised : PublicKey → Prop) (owns : Nat → PublicKey → Prop) (principal : Nat),
         SignatureIntegrity history queries uncompromised → TranscriptBinding history queries →

@@ -1,8 +1,7 @@
 module
 
 public import Tls.Record
--- The open∘seal law quantifies over the opaque AEAD binding, so its statement
--- names the HACL* functions.
+-- The open∘seal law quantifies over successful selected-suite AEAD calls.
 public import HaclStar.Aead
 -- The §7.3 / §7.2 key-derivation laws are stated against the RFC 8446
 -- specification and its refinement by `TLS13.KeySchedule`.
@@ -829,8 +828,8 @@ theorem advance_error_iff {keys : TrafficKeys} {e : Error} :
   · simp only [beq_iff_eq, hmax, if_false, except_pure, except_bind_ok]
     simp
 
-private theorem mkTrafficKeys_ok {secret key iv : ByteArray}
-    {keys : TrafficKeys} (h : mkTrafficKeys secret key iv = .ok keys) :
+private theorem mkTrafficKeys_ok {suite : CipherSuite} {secret key iv : ByteArray}
+    {keys : TrafficKeys} (h : mkTrafficKeys secret key iv suite = .ok keys) :
     keys.seq = 0 ∧ keys.secret = secret := by
   unfold mkTrafficKeys at h
   split at h
@@ -839,11 +838,11 @@ private theorem mkTrafficKeys_ok {secret key iv : ByteArray}
     · cases h
   · cases h
 
-private theorem deriveTrafficKeys_ok {secret : ByteArray} {keys : TrafficKeys}
-    (h : deriveTrafficKeys secret = .ok keys) :
+private theorem deriveTrafficKeys_ok {suite : CipherSuite} {secret : ByteArray} {keys : TrafficKeys}
+    (h : deriveTrafficKeys secret suite = .ok keys) :
     keys.seq = 0 ∧ keys.secret = secret := by
   unfold deriveTrafficKeys at h
-  cases hv : validateSecret secret with
+  cases hv : validateSecret secret suite with
   | error e =>
       rw [hv, except_bind_error] at h
       cases h
@@ -852,15 +851,15 @@ private theorem deriveTrafficKeys_ok {secret : ByteArray} {keys : TrafficKeys}
       exact mkTrafficKeys_ok h
 
 /-- A fresh key schedule starts at sequence number zero. -/
-theorem seq_deriveTrafficKeys {secret : ByteArray} {keys : TrafficKeys}
-    (h : deriveTrafficKeys secret = .ok keys) : keys.seq = 0 :=
+theorem seq_deriveTrafficKeys {suite : CipherSuite} {secret : ByteArray} {keys : TrafficKeys}
+    (h : deriveTrafficKeys secret suite = .ok keys) : keys.seq = 0 :=
   (deriveTrafficKeys_ok h).1
 
 /-- A key update resets the record sequence number to zero. -/
 theorem TrafficKeys.seq_update {keys keys' : TrafficKeys}
     (h : keys.update = .ok keys') : keys'.seq = 0 := by
   unfold TrafficKeys.update at h
-  cases hs : updateTrafficSecret keys.secret with
+  cases hs : updateTrafficSecret keys.secret keys.suite with
   | error e =>
       rw [hs] at h
       rw [except_bind_error] at h
@@ -875,9 +874,9 @@ epoch's secret is `updateTrafficSecret` of the old one, so a KeyUpdate really
 does change the epoch, not merely the sequence number. -/
 theorem TrafficKeys.secret_update {keys keys' : TrafficKeys}
     (h : keys.update = .ok keys') :
-    updateTrafficSecret keys.secret = .ok keys'.secret := by
+    updateTrafficSecret keys.secret keys.suite = .ok keys'.secret := by
   unfold TrafficKeys.update at h
-  cases hs : updateTrafficSecret keys.secret with
+  cases hs : updateTrafficSecret keys.secret keys.suite with
   | error e =>
       rw [hs] at h
       rw [except_bind_error] at h
@@ -886,6 +885,25 @@ theorem TrafficKeys.secret_update {keys keys' : TrafficKeys}
       rw [hs] at h
       rw [except_bind_ok] at h
       rw [(deriveTrafficKeys_ok h).2]
+
+/-- KeyUpdate retains the selected algorithm as it installs the next epoch. -/
+theorem TrafficKeys.update_suite {keys keys' : TrafficKeys}
+    (h : keys.update = .ok keys') : keys'.suite = keys.suite := by
+  unfold TrafficKeys.update at h
+  cases hs : updateTrafficSecret keys.secret keys.suite with
+  | error e => rw [hs, except_bind_error] at h; cases h
+  | ok secret =>
+      rw [hs, except_bind_ok] at h
+      unfold deriveTrafficKeys at h
+      cases hv : validateSecret secret keys.suite with
+      | error e => rw [hv, except_bind_error] at h; cases h
+      | ok unit =>
+          rw [hv, except_bind_ok] at h
+          unfold mkTrafficKeys at h
+          split at h
+          · split at h <;> cases h
+            rfl
+          · cases h
 
 /-! ## RFC 8446 §7.3 and §7.2: the record layer's own derivations
 
@@ -899,13 +917,13 @@ As in `open_seal`, the laws are parametric: they hold for *any* `Spec.Hkdf` the
 HACL\* bindings implement, so they constrain the derivation structure and assume
 nothing about what HKDF computes. -/
 
-private theorem mkTrafficKeys_fields {secret key iv : ByteArray}
-    {keys : TrafficKeys} (h : mkTrafficKeys secret key iv = .ok keys) :
-    keys.secret = secret ∧ keys.key = key ∧ keys.iv = iv ∧ keys.seq = 0 := by
+private theorem mkTrafficKeys_fields {suite : CipherSuite} {secret key iv : ByteArray}
+    {keys : TrafficKeys} (h : mkTrafficKeys secret key iv suite = .ok keys) :
+    keys.secret = secret ∧ keys.key = key ∧ keys.iv = iv ∧ keys.seq = 0 ∧ keys.suite = suite := by
   unfold mkTrafficKeys at h
   split at h
   · split at h
-    · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+    · cases h; exact ⟨rfl, rfl, rfl, rfl, rfl⟩
     · cases h
   · cases h
 
@@ -916,7 +934,7 @@ and the record sequence number starts at zero. -/
 def TrafficKeys.DerivedFrom (H : TLS13.KeySchedule.Spec.Hkdf) (keys : TrafficKeys)
     (secret : ByteArray) : Prop :=
   keys.secret = secret ∧
-    keys.key = TLS13.KeySchedule.Spec.trafficKey H secret aeadKeyLength ∧
+    keys.key = TLS13.KeySchedule.Spec.trafficKey H secret keys.suite.keyLength ∧
     keys.iv = TLS13.KeySchedule.Spec.trafficIv H secret aeadIvLength ∧
     keys.seq = 0
 
@@ -926,50 +944,60 @@ theorem TrafficKeys.DerivedFrom.secret_eq {H : TLS13.KeySchedule.Spec.Hkdf}
     keys.secret = secret := h.1
 
 /-- **`deriveTrafficKeys` is RFC 8446 §7.3.** -/
-theorem deriveTrafficKeys_spec {H : TLS13.KeySchedule.Spec.Hkdf}
-    (hi : TLS13.KeySchedule.Implements H) {secret : ByteArray} {keys : TrafficKeys}
-    (h : deriveTrafficKeys secret = .ok keys) : keys.DerivedFrom H secret := by
+theorem deriveTrafficKeys_spec {suite : CipherSuite} {H : TLS13.KeySchedule.Spec.Hkdf}
+    (hi : TLS13.KeySchedule.ImplementsFor suite.hash H) {secret : ByteArray} {keys : TrafficKeys}
+    (h : deriveTrafficKeys secret suite = .ok keys) : keys.DerivedFrom H secret := by
   unfold deriveTrafficKeys at h
-  cases hv : validateSecret secret with
+  cases hv : validateSecret secret suite with
   | error e => rw [hv, except_bind_error] at h; cases h
   | ok u =>
       rw [hv, except_bind_ok] at h
-      obtain ⟨hsec, hkey, hiv, hseq⟩ := mkTrafficKeys_fields h
+      obtain ⟨hsec, hkey, hiv, hseq, hsuite⟩ := mkTrafficKeys_fields h
       refine ⟨hsec, ?_, ?_, hseq⟩
-      · rw [hkey]
-        exact TLS13.KeySchedule.expandLabel_spec hi secret .key ByteArray.empty
-          aeadKeyLength
+      · rw [hkey, hsuite]
+        exact TLS13.KeySchedule.expandLabelFor_spec hi secret .key ByteArray.empty
+          suite.keyLength
       · rw [hiv]
-        exact TLS13.KeySchedule.expandLabel_spec hi secret .iv ByteArray.empty
+        exact TLS13.KeySchedule.expandLabelFor_spec hi secret .iv ByteArray.empty
           aeadIvLength
+
+/-- The checked constructor retains the negotiated cipher suite. -/
+theorem deriveTrafficKeys_suite {suite : CipherSuite} {secret : ByteArray} {keys : TrafficKeys}
+    (h : deriveTrafficKeys secret suite = .ok keys) : keys.suite = suite := by
+  unfold deriveTrafficKeys at h
+  cases hv : validateSecret secret suite with
+  | error e => rw [hv, except_bind_error] at h; cases h
+  | ok unit =>
+      rw [hv, except_bind_ok] at h
+      exact (mkTrafficKeys_fields h).2.2.2.2
 
 /-- **`updateTrafficSecret` is RFC 8446 §7.2**: `HKDF-Expand-Label` of the
 current secret under `"traffic upd"` with an empty context, at hash length. -/
-theorem updateTrafficSecret_spec {H : TLS13.KeySchedule.Spec.Hkdf}
-    (hi : TLS13.KeySchedule.Implements H) {secret next : ByteArray}
-    (h : updateTrafficSecret secret = .ok next) :
+theorem updateTrafficSecret_spec {suite : CipherSuite} {H : TLS13.KeySchedule.Spec.Hkdf}
+    (hi : TLS13.KeySchedule.ImplementsFor suite.hash H) {secret next : ByteArray}
+    (h : updateTrafficSecret secret suite = .ok next) :
     next = TLS13.KeySchedule.Spec.nextTrafficSecret H secret := by
   unfold updateTrafficSecret at h
-  cases hv : validateSecret secret with
+  cases hv : validateSecret secret suite with
   | error e => rw [hv, except_bind_error] at h; cases h
   | ok u =>
       rw [hv, except_bind_ok] at h
       obtain ⟨_, h⟩ := unless_ok h
       cases h
-      rw [show (TLS13.KeySchedule.hashLen : Nat) = H.hashLen from hi.hashLen_eq.symm]
-      exact TLS13.KeySchedule.expandLabel_spec hi secret .trafficUpd ByteArray.empty
+      rw [show suite.hash.length = H.hashLen from hi.hashLen_eq.symm]
+      exact TLS13.KeySchedule.expandLabelFor_spec hi secret .trafficUpd ByteArray.empty
         H.hashLen
 
 /-- **A KeyUpdate installs the §7.2 successor epoch, derived per §7.3.** The
-new state's traffic secret is `HKDF-Expand-Label(old, "traffic upd", "", 32)`
+new state's traffic secret is `HKDF-Expand-Label(old, "traffic upd", "", selected hash length)`
 and its key, IV and sequence number are that secret's §7.3 record-protection
 state. -/
 theorem TrafficKeys.update_spec {H : TLS13.KeySchedule.Spec.Hkdf}
-    (hi : TLS13.KeySchedule.Implements H) {keys keys' : TrafficKeys}
+    {keys keys' : TrafficKeys} (hi : TLS13.KeySchedule.ImplementsFor keys.suite.hash H)
     (h : keys.update = .ok keys') :
     keys'.DerivedFrom H (TLS13.KeySchedule.Spec.nextTrafficSecret H keys.secret) := by
   unfold TrafficKeys.update at h
-  cases hs : updateTrafficSecret keys.secret with
+  cases hs : updateTrafficSecret keys.secret keys.suite with
   | error e => rw [hs, except_bind_error] at h; cases h
   | ok next =>
       rw [hs, except_bind_ok] at h
@@ -978,9 +1006,9 @@ theorem TrafficKeys.update_spec {H : TLS13.KeySchedule.Spec.Hkdf}
 
 /-! ## Seal and open
 
-Laws about record protection. The AEAD itself is an opaque HACL* FFI
-binding, so the open∘seal identity is stated parametrically: *given* that
-the binding inverts on identical key, nonce, and additional data, `open`
+Laws about record protection. The AEAD providers are native FFI boundaries,
+so the open∘seal identity is stated parametrically: *given* that an encryption
+returning the expected size inverts on identical key, nonce, and additional data, `open`
 recovers exactly what `seal` protected, and both directions advance the
 sequence number identically. -/
 
@@ -1266,17 +1294,18 @@ theorem seal_nonce {keys next : TrafficKeys} {contentType : ContentType}
               rw [hnonce, TrafficKeys.nonce_eq hnonce]
 
 /-- **`open` inverts `seal`, modulo the opaque AEAD.** `haead` states that
-the HACL* binding round-trips on identical key, nonce, and additional data —
-it is an `@[extern] opaque` FFI import, so this is the precise boundary of
-what Lean can know about it. Under that assumption, a successful `seal`
+the selected provider round-trips on identical key, nonce, and additional data
+when encryption returns the expected size. Invalid inputs and native failures
+are not assumed to encrypt successfully. Under that assumption, a successful `seal`
 produced the wire encoding of a single well-formed TLSCiphertext record, and
 `open` under the same initial keys returns the original content type,
 fragment, and padding length together with the identically advanced traffic
 state. -/
 theorem open_seal
-    (haead : ∀ key nonce aad plaintext,
-      HaclStar.ChaCha20Poly1305.decrypt key nonce aad
-          (HaclStar.ChaCha20Poly1305.encrypt key nonce aad plaintext) =
+    (haead : ∀ (suite : CipherSuite) key nonce aad plaintext,
+      (suite.encrypt key nonce aad plaintext).size = plaintext.size + aeadTagLength →
+      suite.decrypt key nonce aad
+          (suite.encrypt key nonce aad plaintext) =
         some plaintext)
     {keys next : TrafficKeys} {contentType : ContentType}
     {fragment wire : ByteArray} {paddingLength : Nat}
@@ -1325,7 +1354,7 @@ theorem open_seal
                       nonce).size ≤ maxCiphertextLength
                   rw [hcs]
                   exact ⟨by omega, Nat.le_of_not_lt hctLen⟩
-                · have hdec : HaclStar.ChaCha20Poly1305.decrypt keys.key nonce
+                · have hdec : keys.suite.decrypt keys.key nonce
                       (RawRecord.header ⟨.applicationData, legacyRecordVersion,
                         sealedCiphertext keys contentType fragment paddingLength
                           nonce⟩)
@@ -1342,13 +1371,14 @@ theorem open_seal
                     rw [hcs]
                     rw [show sealedCiphertext keys contentType fragment
                         paddingLength nonce =
-                        HaclStar.ChaCha20Poly1305.encrypt keys.key nonce
+                        keys.suite.encrypt keys.key nonce
                           (encodeHeader .applicationData legacyRecordVersion
                             (fragment.size + 1 + paddingLength +
                               aeadTagLength))
                           (innerPlaintext contentType fragment paddingLength)
                       from rfl]
-                    exact haead keys.key nonce _ _
+                    apply haead keys.suite keys.key nonce _ _
+                    simpa only [sealedCiphertext, size_innerPlaintext] using hcs
                   have hg_short : ¬(fragment.size + 1 + paddingLength +
                       aeadTagLength < aeadTagLength + 1) := by
                     omega
@@ -1373,9 +1403,10 @@ back (via `decodeStep`) as exactly one record with no residual, and that
 record `open`s — under the AEAD round-trip assumption — to the original
 plaintext with the identically advanced keys. -/
 theorem decodeStep_seal_open
-    (haead : ∀ key nonce aad plaintext,
-      HaclStar.ChaCha20Poly1305.decrypt key nonce aad
-          (HaclStar.ChaCha20Poly1305.encrypt key nonce aad plaintext) =
+    (haead : ∀ (suite : CipherSuite) key nonce aad plaintext,
+      (suite.encrypt key nonce aad plaintext).size = plaintext.size + aeadTagLength →
+      suite.decrypt key nonce aad
+          (suite.encrypt key nonce aad plaintext) =
         some plaintext)
     {keys next : TrafficKeys} {contentType : ContentType}
     {fragment wire : ByteArray} {paddingLength : Nat}
@@ -1781,32 +1812,91 @@ condition that the concrete AEAD keys installed in that trace are distinct. -/
 
 open TLS13.KeySchedule
 
+/-- A key-schedule epoch carries the cipher suite whose HKDF interprets its
+nodes. This prevents a trace from silently interpreting SHA-384 epochs with
+SHA-256 while retaining the RFC's stage/KeyUpdate ordering. -/
+structure Epoch where
+  parent : ByteArray
+  label : Spec.Label
+  context : ByteArray
+  updates : Nat
+  suite : CipherSuite := .chacha20Poly1305Sha256
+
+@[expose] def Epoch.toSpec (epoch : Epoch) : Spec.Epoch :=
+  ⟨epoch.parent, epoch.label, epoch.context, epoch.updates⟩
+
+@[expose] def Epoch.secret (H : CipherSuite → Spec.Hkdf) (epoch : Epoch) : ByteArray :=
+  epoch.toSpec.secret (H epoch.suite)
+
+@[expose] def Epoch.Valid (epoch : Epoch) : Prop := epoch.label ≠ Spec.Label.trafficUpd
+@[expose] def Epoch.next (epoch : Epoch) : Epoch := { epoch with updates := epoch.updates + 1 }
+@[expose] def Epoch.Lt (left right : Epoch) : Prop :=
+  left.label.stage < right.label.stage ∨
+    (left.suite = right.suite ∧ left.parent = right.parent ∧ left.label = right.label ∧
+      left.context = right.context ∧ left.updates < right.updates)
+@[expose] def Epoch.Le (left right : Epoch) : Prop := left = right ∨ left.Lt right
+@[expose] def Epoch.LeOpt : Option Epoch → Epoch → Prop
+  | none, _ => True
+  | some left, right => left.Le right
+
+theorem Epoch.secret_next (H : CipherSuite → Spec.Hkdf) (epoch : Epoch) :
+    epoch.next.secret H = Spec.nextTrafficSecret (H epoch.suite) (epoch.secret H) := rfl
+
+theorem Epoch.next_valid {epoch : Epoch} (valid : epoch.Valid) : epoch.next.Valid := valid
+
+theorem Epoch.Le.refl (epoch : Epoch) : epoch.Le epoch := .inl rfl
+
+theorem Epoch.lt_next (epoch : Epoch) : epoch.Lt epoch.next :=
+  .inr ⟨rfl, rfl, rfl, rfl, Nat.lt_succ_self _⟩
+
+theorem Epoch.Lt.trans {a b c : Epoch} (ab : a.Lt b) (bc : b.Lt c) : a.Lt c :=
+by
+  rcases ab with ab | ⟨s1, p1, l1, c1, u1⟩ <;>
+    rcases bc with bc | ⟨s2, p2, l2, c2, u2⟩
+  · exact .inl (Nat.lt_trans ab bc)
+  · exact .inl (l2 ▸ ab)
+  · exact .inl (l1 ▸ bc)
+  · exact .inr ⟨s1.trans s2, p1.trans p2, l1.trans l2, c1.trans c2, Nat.lt_trans u1 u2⟩
+
+theorem Epoch.lt_of_lt_of_le {a b c : Epoch} (ab : a.Lt b) (bc : b.Le c) : a.Lt c := by
+  rcases bc with rfl | bc
+  · exact ab
+  · exact ab.trans bc
+
+theorem Epoch.Lt.ne {a b : Epoch} (ab : a.Lt b) : a ≠ b :=
+by
+  intro equal
+  subst equal
+  rcases ab with ab | ⟨_, _, _, _, ab⟩ <;> omega
+
+theorem Epoch.LeOpt.none_le (epoch : Epoch) : Epoch.LeOpt none epoch := trivial
+
 /-- The epoch a write traffic state is in: `none` before any epoch is installed,
 and otherwise the key-schedule node whose traffic secret the state carries. -/
-def EpochOf (H : Spec.Hkdf) : Option Spec.Epoch → Option TrafficKeys → Prop
+def EpochOf (H : CipherSuite → Spec.Hkdf) : Option Epoch → Option TrafficKeys → Prop
   | none, none => True
-  | some e, some k => k.secret = e.secret H
+  | some e, some k => k.secret = e.secret H ∧ k.suite = e.suite
   | _, _ => False
 
 /-- A state that carries the traffic secret of epoch `e` is in epoch `e`. -/
-theorem EpochOf.intro {H : Spec.Hkdf} {e : Spec.Epoch} {k : TrafficKeys}
-    (h : k.secret = e.secret H) : EpochOf H (some e) (some k) := h
+theorem EpochOf.intro {H : CipherSuite → Spec.Hkdf} {e : Epoch} {k : TrafficKeys}
+    (h : k.secret = e.secret H) (suite : k.suite = e.suite) : EpochOf H (some e) (some k) := ⟨h, suite⟩
 
-theorem EpochOf.idle {H : Spec.Hkdf} : EpochOf H none none := trivial
+theorem EpochOf.idle {H : CipherSuite → Spec.Hkdf} : EpochOf H none none := trivial
 
 /-- The traffic secret of the epoch a state is in. -/
-theorem EpochOf.secret_eq {H : Spec.Hkdf} {e : Spec.Epoch} {k : TrafficKeys}
-    (h : EpochOf H (some e) (some k)) : k.secret = e.secret H := h
+theorem EpochOf.secret_eq {H : CipherSuite → Spec.Hkdf} {e : Epoch} {k : TrafficKeys}
+    (h : EpochOf H (some e) (some k)) : k.secret = e.secret H := h.1
 
 /-- A state that carries traffic keys is in a definite epoch. -/
-theorem EpochOf.some_inv {H : Spec.Hkdf} {o : Option Spec.Epoch} {k : TrafficKeys}
-    (h : EpochOf H o (some k)) : ∃ e, o = some e ∧ k.secret = e.secret H := by
+theorem EpochOf.some_inv {H : CipherSuite → Spec.Hkdf} {o : Option Epoch} {k : TrafficKeys}
+    (h : EpochOf H o (some k)) : ∃ e, o = some e ∧ k.secret = e.secret H ∧ k.suite = e.suite := by
   cases o with
   | none => exact ((h : False)).elim
   | some e => exact ⟨e, rfl, h⟩
 
 /-- A state with no traffic keys is in no epoch. -/
-theorem EpochOf.none_inv {H : Spec.Hkdf} {o : Option Spec.Epoch}
+theorem EpochOf.none_inv {H : CipherSuite → Spec.Hkdf} {o : Option Epoch}
     (h : EpochOf H o none) : o = none := by
   cases o with
   | none => rfl
@@ -1814,18 +1904,18 @@ theorem EpochOf.none_inv {H : Spec.Hkdf} {o : Option Spec.Epoch}
 
 /-- The traffic-secret list of a run, described by the key schedule: it is the
 list of secrets of a strictly increasing sequence of epochs, each of them a §7.1
-derivation (`Spec.Epoch.Valid`) rather than a bare update, and none of them
+derivation (`Epoch.Valid`) rather than a bare update, and none of them
 earlier than `o`. -/
-def EpochsFrom (H : Spec.Hkdf) (o : Option Spec.Epoch) (secrets : List ByteArray) :
+def EpochsFrom (H : CipherSuite → Spec.Hkdf) (o : Option Epoch) (secrets : List ByteArray) :
     Prop :=
-  ∃ epochs : List Spec.Epoch,
-    secrets = epochs.map (Spec.Epoch.secret H) ∧
-      List.Pairwise Spec.Epoch.Lt epochs ∧
-      ∀ e ∈ epochs, e.Valid ∧ Spec.Epoch.LeOpt o e
+  ∃ epochs : List Epoch,
+    secrets = epochs.map (Epoch.secret H) ∧
+      List.Pairwise Epoch.Lt epochs ∧
+      ∀ e ∈ epochs, e.Valid ∧ Epoch.LeOpt o e
 
 /-- Forgetting a lower bound on a run's epochs. -/
-theorem EpochsFrom.mono {H : Spec.Hkdf} {o o' : Option Spec.Epoch}
-    {secrets : List ByteArray} (hle : ∀ e, Spec.Epoch.LeOpt o' e → Spec.Epoch.LeOpt o e)
+theorem EpochsFrom.mono {H : CipherSuite → Spec.Hkdf} {o o' : Option Epoch}
+    {secrets : List ByteArray} (hle : ∀ e, Epoch.LeOpt o' e → Epoch.LeOpt o e)
     (h : EpochsFrom H o' secrets) : EpochsFrom H o secrets := by
   obtain ⟨epochs, hmap, hchain, hmem⟩ := h
   exact ⟨epochs, hmap, hchain, fun e he => ⟨(hmem e he).1, hle e (hmem e he).2⟩⟩
@@ -1833,17 +1923,17 @@ theorem EpochsFrom.mono {H : Spec.Hkdf} {o o' : Option Spec.Epoch}
 /-- `Extends`, refined by the key schedule: a step from a write state in epoch
 `o` to one in epoch `o'`, which extends any strictly-increasing-epoch run of the
 rest of the connection to a strictly-increasing-epoch run of the whole. -/
-def SpecExtends (H : Spec.Hkdf) (o o' : Option Spec.Epoch)
+def SpecExtends (H : CipherSuite → Spec.Hkdf) (o o' : Option Epoch)
     (before after : Option TrafficKeys) : Prop :=
   ∀ dst secrets nonces, WriteRun after dst secrets nonces → EpochsFrom H o' secrets →
     ∃ opened emitted, WriteRun before dst (opened ++ secrets) (emitted ++ nonces) ∧
       EpochsFrom H o (opened ++ secrets)
 
-theorem SpecExtends.refl {H : Spec.Hkdf} (o : Option Spec.Epoch)
+theorem SpecExtends.refl {H : CipherSuite → Spec.Hkdf} (o : Option Epoch)
     (a : Option TrafficKeys) : SpecExtends H o o a a :=
   fun _ _ _ h hl => ⟨[], [], h, hl⟩
 
-theorem SpecExtends.trans {H : Spec.Hkdf} {o₁ o₂ o₃ : Option Spec.Epoch}
+theorem SpecExtends.trans {H : CipherSuite → Spec.Hkdf} {o₁ o₂ o₃ : Option Epoch}
     {a b c : Option TrafficKeys} (h1 : SpecExtends H o₁ o₂ a b)
     (h2 : SpecExtends H o₂ o₃ b c) : SpecExtends H o₁ o₃ a c := by
   intro dst secrets nonces h hl
@@ -1853,7 +1943,7 @@ theorem SpecExtends.trans {H : Spec.Hkdf} {o₁ o₂ o₃ : Option Spec.Epoch}
     by rwa [List.append_assoc]⟩
 
 /-- Protecting one record leaves the epoch alone. -/
-theorem SpecExtends.of_seal {H : Spec.Hkdf} {o : Option Spec.Epoch}
+theorem SpecExtends.of_seal {H : CipherSuite → Spec.Hkdf} {o : Option Epoch}
     {keys next : TrafficKeys} {contentType : ContentType}
     {fragment wire : ByteArray} {paddingLength : Nat}
     (h : «seal» keys contentType fragment paddingLength = .ok (next, wire)) :
@@ -1862,14 +1952,14 @@ theorem SpecExtends.of_seal {H : Spec.Hkdf} {o : Option Spec.Epoch}
     ⟨[], [(keys.secret, _)], WriteRun.protect (seal_nonce h) h hrun, hl⟩
 
 /-- Installing the first epoch: nothing was protected before it. -/
-theorem SpecExtends.install {H : Spec.Hkdf} {o' : Option Spec.Epoch}
+theorem SpecExtends.install {H : CipherSuite → Spec.Hkdf} {o' : Option Epoch}
     {keys : TrafficKeys} : SpecExtends H none o' none (some keys) :=
   fun _ _ _ hrun hl => ⟨[], [], WriteRun.install hrun, hl.mono (fun _ _ => trivial)⟩
 
 /-- **Replacing the write epoch, accounted for by the schedule.** The step
 abandons epoch `e` for a strictly later epoch `e'`; the abandoned epoch joins the
 run's epoch list ahead of everything the rest of the connection uses. -/
-theorem SpecExtends.rekey {H : Spec.Hkdf} {e e' : Spec.Epoch}
+theorem SpecExtends.rekey {H : CipherSuite → Spec.Hkdf} {e e' : Epoch}
     {keys next : TrafficKeys} (hsecret : keys.secret = e.secret H)
     (hvalid : e.Valid) (hlt : e.Lt e') :
     SpecExtends H (some e) (some e') (some keys) (some next) := by
@@ -1878,47 +1968,48 @@ theorem SpecExtends.rekey {H : Spec.Hkdf} {e e' : Spec.Epoch}
   refine ⟨[keys.secret], [], WriteRun.rekey hrun, e :: epochs, ?_, ?_, ?_⟩
   · rw [hmap, hsecret]; rfl
   · exact List.pairwise_cons.mpr
-      ⟨fun x hx => Spec.Epoch.lt_of_lt_of_le hlt (hmem x hx).2, hchain⟩
+      ⟨fun x hx => Epoch.lt_of_lt_of_le hlt (hmem x hx).2, hchain⟩
   · intro x hx
     cases hx with
-    | head => exact ⟨hvalid, Spec.Epoch.Le.refl e⟩
+    | head => exact ⟨hvalid, Epoch.Le.refl e⟩
     | tail _ hx =>
         exact ⟨(hmem x hx).1,
-          Or.inr (Spec.Epoch.lt_of_lt_of_le hlt (hmem x hx).2)⟩
+          Or.inr (Epoch.lt_of_lt_of_le hlt (hmem x hx).2)⟩
 
 /-- A stretch of the write path that stays inside one epoch: it may protect any
 number of records, but the traffic secret it ends on is the one it started on.
 This is the shape of every engine step except the three that install an epoch,
 and it composes by `trans`. -/
-def WithinEpoch (H : Spec.Hkdf) (before after : Option TrafficKeys) : Prop :=
+def WithinEpoch (H : CipherSuite → Spec.Hkdf) (before after : Option TrafficKeys) : Prop :=
   ∀ o, EpochOf H o before → EpochOf H o after ∧ SpecExtends H o o before after
 
 /-- Apply a `WithinEpoch` step to the epoch the connection is in. -/
-theorem WithinEpoch.apply {H : Spec.Hkdf} {a b : Option TrafficKeys}
-    (h : WithinEpoch H a b) {o : Option Spec.Epoch} (ho : EpochOf H o a) :
+theorem WithinEpoch.apply {H : CipherSuite → Spec.Hkdf} {a b : Option TrafficKeys}
+    (h : WithinEpoch H a b) {o : Option Epoch} (ho : EpochOf H o a) :
     EpochOf H o b ∧ SpecExtends H o o a b := h o ho
 
-theorem WithinEpoch.refl {H : Spec.Hkdf} (a : Option TrafficKeys) :
+theorem WithinEpoch.refl {H : CipherSuite → Spec.Hkdf} (a : Option TrafficKeys) :
     WithinEpoch H a a := fun o ho => ⟨ho, SpecExtends.refl o a⟩
 
-theorem WithinEpoch.trans {H : Spec.Hkdf} {a b c : Option TrafficKeys}
+theorem WithinEpoch.trans {H : CipherSuite → Spec.Hkdf} {a b c : Option TrafficKeys}
     (h1 : WithinEpoch H a b) (h2 : WithinEpoch H b c) : WithinEpoch H a c :=
   fun o ho => ⟨(h2 o (h1 o ho).1).1, (h1 o ho).2.trans (h2 o (h1 o ho).1).2⟩
 
 /-- Protecting one record with the state machine's own write keys. `seal`
 advances the sequence number and leaves the traffic secret alone, so the epoch
 is unchanged. -/
-theorem WithinEpoch.of_seal {H : Spec.Hkdf} {keys next : TrafficKeys}
+theorem WithinEpoch.of_seal {H : CipherSuite → Spec.Hkdf} {keys next : TrafficKeys}
     {contentType : ContentType} {fragment wire : ByteArray} {paddingLength : Nat}
     (h : «seal» keys contentType fragment paddingLength = .ok (next, wire)) :
     WithinEpoch H (some keys) (some next) := by
   intro o ho
-  obtain ⟨e, rfl, hsec⟩ := EpochOf.some_inv ho
-  exact ⟨EpochOf.intro (by rw [seal_secret_eq h]; exact hsec), SpecExtends.of_seal h⟩
+  obtain ⟨e, rfl, hsec, hsuite⟩ := EpochOf.some_inv ho
+  exact ⟨EpochOf.intro (by rw [seal_secret_eq h]; exact hsec)
+    (by rw [seal_keys h]; exact hsuite), SpecExtends.of_seal h⟩
 
 /-- Read back the run a chain of refined steps certifies, together with the
 strictly increasing list of key-schedule derivation histories it traversed. -/
-theorem SpecExtends.run {H : Spec.Hkdf} {o o' : Option Spec.Epoch}
+theorem SpecExtends.run {H : CipherSuite → Spec.Hkdf} {o o' : Option Epoch}
     {before after : Option TrafficKeys} (h : SpecExtends H o o' before after)
     (hafter : EpochOf H o' after) (hvalid : ∀ e, o' = some e → e.Valid) :
     ∃ secrets nonces, WriteRun before after secrets nonces ∧ EpochsFrom H o secrets := by
@@ -1935,11 +2026,11 @@ theorem SpecExtends.run {H : Spec.Hkdf} {o o' : Option Spec.Epoch}
       | none => exact absurd hafter (fun x => x)
       | some k =>
           obtain ⟨p, em, h', hl⟩ := h (some k) _ _ (WriteRun.done k)
-            ⟨[e'], by rw [(hafter : k.secret = e'.secret H)]; rfl,
+            ⟨[e'], by rw [hafter.secret_eq]; rfl,
               List.pairwise_singleton _ _,
               fun x hx => by
                 cases hx with
-                | head => exact ⟨hvalid e' rfl, Spec.Epoch.Le.refl e'⟩
+                | head => exact ⟨hvalid e' rfl, Epoch.Le.refl e'⟩
                 | tail _ hx => exact absurd hx (List.not_mem_nil)⟩
           exact ⟨_, _, h', hl⟩
 
@@ -1952,8 +2043,8 @@ Within an epoch, key--nonce non-repetition is unconditional. Across epochs, the
 explicit sufficient condition is that the concrete AEAD keys in this finite
 trace are distinct. This keeps the relevant collision boundary visible instead
 of replacing it with an impossible global injectivity premise. -/
-theorem SpecExtends.finite_nonce_trace {H : Spec.Hkdf}
-    {o o' : Option Spec.Epoch} {before after : Option TrafficKeys}
+theorem SpecExtends.finite_nonce_trace {H : CipherSuite → Spec.Hkdf}
+    {o o' : Option Epoch} {before after : Option TrafficKeys}
     (h : SpecExtends H o o' before after) (hafter : EpochOf H o' after)
     (hvalid : ∀ e, o' = some e → e.Valid) :
     ∃ secrets taggedNonces aeadKeys keyNonces,
@@ -1982,7 +2073,7 @@ protected or opened a record. -/
 def TrafficKeys.ProtectsWith (H : Spec.Hkdf) (keys : TrafficKeys)
     (secret : ByteArray) : Prop :=
   keys.secret = secret ∧
-    keys.key = Spec.trafficKey H secret aeadKeyLength ∧
+    keys.key = Spec.trafficKey H secret keys.suite.keyLength ∧
     keys.iv = Spec.trafficIv H secret aeadIvLength
 
 theorem TrafficKeys.DerivedFrom.protectsWith {H : Spec.Hkdf} {keys : TrafficKeys}
@@ -2041,56 +2132,58 @@ theorem trafficIter_add (H : Spec.Hkdf) (secret : ByteArray) (m n : Nat) :
 /-- The traffic state moved from an epoch to that epoch rolled forward by some
 number of §7.2 KeyUpdates — possibly none, and possibly with records protected
 or opened along the way. -/
-def Rolled (H : Spec.Hkdf) (before after : Option TrafficKeys) : Prop :=
+def Rolled (H : CipherSuite → Spec.Hkdf) (before after : Option TrafficKeys) : Prop :=
   ∀ (k : TrafficKeys) (secret : ByteArray), before = some k →
-    k.ProtectsWith H secret →
+    k.ProtectsWith (H k.suite) secret →
     ∃ (k' : TrafficKeys) (n : Nat), after = some k' ∧
-      k'.ProtectsWith H (Spec.trafficIter H secret n)
+      k'.suite = k.suite ∧ k'.ProtectsWith (H k.suite) (Spec.trafficIter (H k.suite) secret n)
 
-theorem Rolled.apply {H : Spec.Hkdf} {before after : Option TrafficKeys}
+theorem Rolled.apply {H : CipherSuite → Spec.Hkdf} {before after : Option TrafficKeys}
     (h : Rolled H before after) {k : TrafficKeys} {secret : ByteArray}
-    (hk : before = some k) (hp : k.ProtectsWith H secret) :
+    (hk : before = some k) (hp : k.ProtectsWith (H k.suite) secret) :
     ∃ (k' : TrafficKeys) (n : Nat), after = some k' ∧
-      k'.ProtectsWith H (Spec.trafficIter H secret n) := h k secret hk hp
+      k'.suite = k.suite ∧ k'.ProtectsWith (H k.suite) (Spec.trafficIter (H k.suite) secret n) := h k secret hk hp
 
-theorem Rolled.refl (a : Option TrafficKeys) {H : Spec.Hkdf} : Rolled H a a :=
-  fun k _ hk hp => ⟨k, 0, hk, hp⟩
+theorem Rolled.refl (a : Option TrafficKeys) {H : CipherSuite → Spec.Hkdf} : Rolled H a a :=
+  fun k _ hk hp => ⟨k, 0, hk, rfl, hp⟩
 
-theorem Rolled.of_eq {H : Spec.Hkdf} {before after : Option TrafficKeys}
+theorem Rolled.of_eq {H : CipherSuite → Spec.Hkdf} {before after : Option TrafficKeys}
     (h : after = before) : Rolled H before after := by
   rw [h]; exact Rolled.refl _
 
-theorem Rolled.trans {H : Spec.Hkdf} {a b c : Option TrafficKeys}
+theorem Rolled.trans {H : CipherSuite → Spec.Hkdf} {a b c : Option TrafficKeys}
     (h1 : Rolled H a b) (h2 : Rolled H b c) : Rolled H a c := by
   intro k secret hk hp
-  obtain ⟨k', n, hk', hp'⟩ := h1 k secret hk hp
-  obtain ⟨k'', m, hk'', hp''⟩ := h2 k' _ hk' hp'
-  exact ⟨k'', n + m, hk'', by rw [← trafficIter_add]; exact hp''⟩
+  obtain ⟨k', n, hk', suite', hp'⟩ := h1 k secret hk hp
+  obtain ⟨k'', m, hk'', suite'', hp''⟩ := h2 k' _ hk' (by simpa only [suite'] using hp')
+  exact ⟨k'', n + m, hk'', suite''.trans suite', by
+    rw [suite'] at hp''
+    rw [← trafficIter_add]; exact hp''⟩
 
-theorem Rolled.of_seal {H : Spec.Hkdf} {keys next : TrafficKeys}
+theorem Rolled.of_seal {H : CipherSuite → Spec.Hkdf} {keys next : TrafficKeys}
     {contentType : ContentType} {fragment wire : ByteArray} {paddingLength : Nat}
     (h : «seal» keys contentType fragment paddingLength = .ok (next, wire)) :
     Rolled H (some keys) (some next) := by
   intro k secret hk hp
   cases hk
-  exact ⟨next, 0, rfl, by rw [seal_keys h]; exact hp⟩
+  exact ⟨next, 0, rfl, by rw [seal_keys h], by rw [seal_keys h]; exact hp⟩
 
-theorem Rolled.of_open {H : Spec.Hkdf} {keys next : TrafficKeys}
+theorem Rolled.of_open {H : CipherSuite → Spec.Hkdf} {keys next : TrafficKeys}
     {record : RawRecord} {plaintext : Plaintext}
     (h : «open» keys record = .ok (next, plaintext)) :
     Rolled H (some keys) (some next) := by
   intro k secret hk hp
   cases hk
-  exact ⟨next, 0, rfl, by rw [open_keys h]; exact hp⟩
+  exact ⟨next, 0, rfl, by rw [open_keys h], by rw [open_keys h]; exact hp⟩
 
 /-- A KeyUpdate rolls the epoch forward by exactly one §7.2 step. -/
-theorem Rolled.of_update {H : Spec.Hkdf} (hi : TLS13.KeySchedule.Implements H)
-    {keys keys' : TrafficKeys} (h : keys.update = .ok keys') :
+theorem Rolled.of_update {H : CipherSuite → Spec.Hkdf}
+    {keys keys' : TrafficKeys} (hi : ∀ suite, TLS13.KeySchedule.ImplementsFor suite.hash (H suite)) (h : keys.update = .ok keys') :
     Rolled H (some keys) (some keys') := by
   intro k secret hk hp
   cases hk
-  refine ⟨keys', 1, rfl, ?_⟩
-  have hd := (TrafficKeys.update_spec hi h).protectsWith
+  refine ⟨keys', 1, rfl, TrafficKeys.update_suite h, ?_⟩
+  have hd := (TrafficKeys.update_spec (hi keys.suite) h).protectsWith
   rw [hp.secret_eq] at hd
   exact hd
 

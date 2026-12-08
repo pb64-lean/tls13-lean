@@ -1,12 +1,16 @@
 module
+import all HaclStar.ECDSA
 
 public import Tls.Authentication.Cryptography
 public import Tls.Client
 public import Tls.Server
+public import Tls.Signing.Laws
 import all Tls.Authentication.Cryptography
 import all Tls.Client
 import all Tls.Server
 import all TLS13.X509.Signature
+
+set_option backward.do.legacy true
 
 public section
 
@@ -29,7 +33,7 @@ def ServerExchange (state : Server.State) (hello : Handshake.ClientHello)
     (group : Handshake.NamedGroup) (publicShare sharedSecret : ByteArray) : Prop :=
   Server.keyExchange state hello group = .ok (publicShare, sharedSecret)
 
-def serverAlpn (state : Server.State) (hello : Handshake.ClientHello) : Option String :=
+noncomputable def serverAlpn (state : Server.State) (hello : Handshake.ClientHello) : Option String :=
   Server.selectAlpn state.alpnProtocols hello.alpnProtocols
 
 def ServerRequest (state : Server.State) (bytes : ByteArray) : Prop :=
@@ -37,6 +41,8 @@ def ServerRequest (state : Server.State) (bytes : ByteArray) : Prop :=
 
 /-- Exact certificate-signing inputs of one successful server flight. -/
 structure ServerEmission (call : ServerCall) where
+  key : Tls.Signing.Key
+  scheme : Tls.Signing.Scheme
   publicShare : ByteArray
   sharedSecret : ByteArray
   hello : Handshake.Message
@@ -46,18 +52,21 @@ structure ServerEmission (call : ServerCall) where
   verify : Handshake.Message
   transcript : ByteArray
   signature : ByteArray
+  keySelected : call.before.signingKey = some key
+  schemeSelected : Server.checkSignatureOffer call.before call.hello = .ok scheme
   exchange : ServerExchange call.before call.hello call.group publicShare sharedSecret
   helloEncoded : Handshake.encodeServerHello call.before.serverRandom
-    call.hello.legacySessionId call.group publicShare = .ok hello
+    call.hello.legacySessionId call.group publicShare call.before.suite.code = .ok hello
   extensionsEncoded : Handshake.encodeEncryptedExtensions (serverAlpn call.before call.hello) =
     .ok extensions
   requestEncoded : ServerRequest call.before request
   certificateEncoded : Handshake.encodeCertificate call.before.certificateChain = .ok certificate
   transcriptEq : transcript =
     (((call.transcriptPrefix ++ hello.encoded) ++ extensions.encoded) ++ request) ++ certificate.encoded
-  signed : signature = HaclStar.Signature.ed25519Sign call.before.signingKey
-    (Role.signedContent .server transcript)
-  verifyEncoded : Handshake.encodeCertificateVerify Handshake.ed25519 signature = .ok verify
+  signed : Tls.Signing.sign key scheme
+    (Role.signedContent .server transcript call.before.suite.hash)
+    call.before.signingEntropy call.before.allowWeakRSA = .ok signature
+  verifyEncoded : Handshake.encodeCertificateVerify scheme.code signature = .ok verify
 
 private theorem bind_ok {ε α β : Type} {action : Except ε α}
     {next : α → Except ε β} {returned : β}
@@ -88,9 +97,9 @@ private theorem client_liftHandshake_ok {α : Type} {source : Except String α} 
   | error error => cases success
   | ok result => cases success; rfl
 
-private theorem server_content {transcript content : ByteArray}
-    (encoded : Signature.serverCertificateVerifyContent (HaclStar.sha256 transcript) = .ok content) :
-    content = Role.signedContent .server transcript := by
+private theorem server_content {transcript content : ByteArray} {hash : TLS13.KeySchedule.Hash}
+    (encoded : Signature.serverCertificateVerifyContent (hash.digest transcript) hash = .ok content) :
+    content = Role.signedContent .server transcript hash := by
   unfold Signature.serverCertificateVerifyContent at encoded
   split at encoded
   · simp only [pure_bind] at encoded
@@ -98,9 +107,9 @@ private theorem server_content {transcript content : ByteArray}
     rfl
   · cases encoded
 
-private theorem client_content {transcript content : ByteArray}
-    (encoded : Signature.clientCertificateVerifyContent (HaclStar.sha256 transcript) = .ok content) :
-    content = Role.signedContent .client transcript := by
+private theorem client_content {transcript content : ByteArray} {hash : TLS13.KeySchedule.Hash}
+    (encoded : Signature.clientCertificateVerifyContent (hash.digest transcript) hash = .ok content) :
+    content = Role.signedContent .client transcript hash := by
   unfold Signature.clientCertificateVerifyContent at encoded
   split at encoded
   · simp only [pure_bind] at encoded
@@ -113,7 +122,17 @@ theorem ServerCall.emission (call : ServerCall) : Nonempty (ServerEmission call)
   unfold Server.completeClientHello at success
   simp only [pure_bind] at success
   obtain ⟨⟨publicShare, sharedSecret⟩, exchange, success⟩ := bind_ok success
+  unfold Server.completeCertificateFlight at success
+  simp only [pure_bind] at success
+  obtain ⟨_, _, success⟩ := bind_ok success
   obtain ⟨_, success⟩ := guard_ok success
+  obtain ⟨scheme, schemeSelected, success⟩ := bind_ok success
+  have keyPresent : ∃ key, call.before.signingKey = some key := by
+    cases keySelected : call.before.signingKey with
+    | none => simp only [keySelected] at success; cases success
+    | some key => exact ⟨key, rfl⟩
+  obtain ⟨key, keySelected⟩ := keyPresent
+  simp only [keySelected] at success
   obtain ⟨hello, helloEncoded, success⟩ := bind_ok success
   obtain ⟨_, _, success⟩ := bind_ok success
   obtain ⟨_, _, success⟩ := bind_ok success
@@ -122,29 +141,93 @@ theorem ServerCall.emission (call : ServerCall) : Nonempty (ServerEmission call)
   obtain ⟨certificate, certificateEncoded, success⟩ := bind_ok success
   split at success
   · rename_i content encoded
-    obtain ⟨_, success⟩ := guard_ok success
+    obtain ⟨signature, signed, success⟩ := bind_ok success
     obtain ⟨verify, verifyEncoded, _⟩ := bind_ok success
     exact ⟨{
+      key, scheme, keySelected, schemeSelected
       publicShare, sharedSecret, hello, extensions, request, certificate, verify
       transcript := (((call.transcriptPrefix ++ hello.encoded) ++ extensions.encoded) ++ request) ++
         certificate.encoded
-      signature := HaclStar.Signature.ed25519Sign call.before.signingKey content
+      signature
       exchange
       helloEncoded := server_liftHandshake_ok helloEncoded
       extensionsEncoded := server_liftHandshake_ok extensionsEncoded
       requestEncoded
       certificateEncoded := server_liftHandshake_ok certificateEncoded
       transcriptEq := rfl
-      signed := congrArg (HaclStar.Signature.ed25519Sign call.before.signingKey)
-        (server_content encoded)
+      signed := by simpa only [server_content encoded] using Server.signClientFlight_ok signed
       verifyEncoded := server_liftHandshake_ok verifyEncoded }⟩
   · cases success
 
 theorem ServerEmission.verifier_message {call : ServerCall} (emission : ServerEmission call) :
     Handshake.parseCertificateVerify emission.verify = .ok {
-      algorithm := Handshake.ed25519, signature := emission.signature,
+      algorithm := emission.scheme.code, signature := emission.signature,
       encoded := emission.verify.encoded } :=
   Handshake.encodeCertificateVerify_parse emission.verifyEncoded
+
+/-- The actual server signing call produced a bounded TLS signature. -/
+theorem ServerEmission.signature_bound {call : ServerCall} (emission : ServerEmission call) :
+    emission.signature.size ≤ emission.key.signatureBound := Tls.Signing.sign_bound emission.signed
+
+/-- P-256 signing-origin evidence names the precise native nonce, scalar
+output, and strict verifier parse of the transmitted DER bytes. -/
+theorem ServerEmission.p256_native {call : ServerCall} (emission : ServerEmission call)
+    {scalar : ByteArray} (selected : emission.key = .p256 scalar) :
+    ∃ nonce raw, call.before.signingEntropy.nonce = some nonce ∧
+      Tls.Signing.validNonce nonce = true ∧
+      HaclStar.Signature.ecdsaP256Sha256Sign scalar
+        (Role.signedContent .server emission.transcript call.before.suite.hash) nonce = some raw ∧
+      TLS13.X509.Signature.parseECDSAP256Signature emission.signature =
+        .ok (raw.extract 0 32, raw.extract 32 64) := by
+  have signed := emission.signed
+  rw [selected] at signed
+  obtain ⟨nonce, raw, captured, valid, native, encoded⟩ := Tls.Signing.sign_p256 signed
+  exact ⟨nonce, raw, captured, valid, native, Tls.Signing.encode_roundtrip encoded⟩
+
+/-- Larger ECDSA identities retain the actual independent signature digest,
+owned nonce and native result parsed from the transmitted DER signature. -/
+theorem ServerEmission.p384_native {call : ServerCall} (emission : ServerEmission call)
+    {scalar : ByteArray} (selected : emission.key = .p384 scalar) :
+    ∃ nonce raw, call.before.signingEntropy.nonce = some nonce ∧
+      HaclStar.ECDSA.validScalar .p384 nonce = true ∧
+      HaclStar.ECDSA.signDigest .p384 scalar
+        (HaclStar.sha384 (Role.signedContent .server emission.transcript call.before.suite.hash)) nonce = some raw ∧
+      TLS13.X509.Signature.parseECDSASignature .p384 emission.signature =
+        .ok (raw.extract 0 48, raw.extract 48 96) := by
+  have signed := emission.signed
+  rw [selected] at signed
+  obtain ⟨nonce, raw, captured, valid, _, native, encoded⟩ := Tls.Signing.sign_p384 signed
+  exact ⟨nonce, raw, captured, valid, native, Tls.Signing.encode_ecdsa_roundtrip encoded⟩
+
+theorem ServerEmission.p521_native {call : ServerCall} (emission : ServerEmission call)
+    {scalar : ByteArray} (selected : emission.key = .p521 scalar) :
+    ∃ nonce raw, call.before.signingEntropy.nonce = some nonce ∧
+      HaclStar.ECDSA.validScalar .p521 nonce = true ∧
+      HaclStar.ECDSA.signDigest .p521 scalar
+        (HaclStar.sha512 (Role.signedContent .server emission.transcript call.before.suite.hash)) nonce = some raw ∧
+      TLS13.X509.Signature.parseECDSASignature .p521 emission.signature =
+        .ok (raw.extract 0 66, raw.extract 66 132) := by
+  have signed := emission.signed
+  rw [selected] at signed
+  obtain ⟨nonce, raw, captured, valid, _, native, encoded⟩ := Tls.Signing.sign_p521 signed
+  exact ⟨nonce, raw, captured, valid, native, Tls.Signing.encode_ecdsa_roundtrip encoded⟩
+
+/-- RSA origin names the exact selected hash, public encoding, explicit salt
+and blinding consumed by the successful native operation. -/
+theorem ServerEmission.rsa_native {call : ServerCall} (emission : ServerEmission call)
+    {material : HaclStar.RSA.Key} (selected : emission.key = .rsa material) :
+    ∃ hash pool blind encoded input,
+      emission.scheme.rsaHash? = some hash ∧ call.before.signingEntropy.nonce = some pool ∧
+      pool.size = 64 ∧ call.before.signingEntropy.blind = some blind ∧
+      TLS13.X509.RSA.encodePSS hash
+        (hash.digest (Role.signedContent .server emission.transcript call.before.suite.hash))
+        (pool.extract 0 hash.length) (Tls.Signing.rsaBits material - 1) = .ok encoded ∧
+      TLS13.X509.RSA.i2osp (TLS13.X509.RSA.os2ip encoded) material.n.size = .ok input ∧
+      HaclStar.RSA.privateOp material input blind = some emission.signature ∧
+      emission.signature.size = material.n.size := by
+  have called := emission.signed
+  rw [selected] at called
+  exact Tls.Signing.sign_rsa called
 
 /-- The executable client authentication-flight call. -/
 def ClientAuthentication (state : Client.State) (transcript bytes : ByteArray) : Prop :=
@@ -161,7 +244,7 @@ structure ClientEmission (state : Client.State) (transcriptPrefix bytes : ByteAr
   selected : state.identity = some identity
   certificateEncoded : Handshake.encodeClientCertificate identity.certificateChain = .ok certificate
   signed : signature = HaclStar.Signature.ed25519Sign identity.signingKey
-    (Role.signedContent .client (transcriptPrefix ++ certificate.encoded))
+    (Role.signedContent .client (transcriptPrefix ++ certificate.encoded) state.suite.hash)
   verifyEncoded : Handshake.encodeCertificateVerify Handshake.ed25519 signature = .ok verify
   bytesEq : bytes = certificate.encoded ++ verify.encoded
 

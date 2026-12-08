@@ -3,6 +3,8 @@ module
 public import HaclStar.Curve25519
 public import HaclStar.Hmac
 public import HaclStar.P256
+public import HaclStar.ECDH
+public import Tls.Hybrid
 public import HaclStar.Sha256
 public import Tls.Handshake
 public import Tls.Identity
@@ -30,7 +32,7 @@ steps for verification modes.
 -/
 
 /-- Fresh values and policy used to construct a TLS connection. The X25519
-and optional P-256 scalars must be independently generated for this connection
+and optional NIST-curve scalars must be independently generated for this connection
 and must never be reused across connections; the pure API cannot enforce that
 RFC 9846 §4.3.8 caller obligation. -/
 structure PeerAuthPolicy where
@@ -43,14 +45,16 @@ structure PeerAuthPolicy where
 structure Config where
   clientRandom : ByteArray
   x25519Private : ByteArray
-  /-- An independently generated, connection-unique P-256 private scalar. When
-  present, the ClientHello sends both X25519 and P-256 shares so pre-18
-  PostgreSQL defaults need no HRR. -/
+  /-- Each configured NIST scalar contributes a first-flight share alongside X25519. -/
   p256Private : Option ByteArray := none
+  p384Private : Option ByteArray := none
+  p521Private : Option ByteArray := none
+  mlkemSeed : Option ByteArray := none
   legacySessionId : ByteArray := ByteArray.empty
   serverName : Option String := none
   /-- ALPN protocols to offer, in preference order (empty omits ALPN). -/
   alpnProtocols : Array String := #[]
+  cipherSuites : Array CipherSuite := CipherSuite.all.toArray
   /-- Optional immutable client credentials; sent only after CertificateRequest.
   Capture an IdentityStore snapshot once before `start` to support rotation. -/
   identity : Option Identity := none
@@ -194,11 +198,16 @@ structure State where
   transcript : ByteArray := ByteArray.empty
   x25519Private : ByteArray
   p256Private : Option ByteArray := none
+  p384Private : Option ByteArray := none
+  p521Private : Option ByteArray := none
+  mlkemKeys : Option HaclStar.MLKEM768.KeyPair := none
   legacySessionId : ByteArray
   /-- Exact cipher suites advertised by this connection's ClientHello. The
   ServerHello selection is checked against this list rather than against a
   hard-coded singleton, so adding suites does not weaken negotiation checks. -/
   offeredCipherSuites : Array UInt16 := #[]
+  /-- Set only after validating the ServerHello selection against the offer. -/
+  suite : CipherSuite := .chacha20Poly1305Sha256
   /-- Key-share groups actually sent in this connection's ClientHello. -/
   offeredKeyShareGroups : Array Handshake.NamedGroup := #[]
   /-- ALPN protocol IDs advertised by this connection's ClientHello. -/
@@ -306,10 +315,18 @@ private def certificateVerifyScheme? (algorithm : UInt16) :
     Option TLS13.X509.Signature.CertificateVerifyScheme :=
   if algorithm == Handshake.ecdsaSecp256r1Sha256 then
     some .ecdsaSecp256r1Sha256
+  else if algorithm == Handshake.ecdsaSecp384r1Sha384 then
+    some .ecdsaSecp384r1Sha384
+  else if algorithm == Handshake.ecdsaSecp521r1Sha512 then
+    some .ecdsaSecp521r1Sha512
   else if algorithm == Handshake.ed25519 then
     some .ed25519
   else if algorithm == Handshake.rsaPssRsaeSha256 then
     some .rsaPssRsaeSha256
+  else if algorithm == Handshake.rsaPssRsaeSha384 then
+    some .rsaPssRsaeSha384
+  else if algorithm == Handshake.rsaPssRsaeSha512 then
+    some .rsaPssRsaeSha512
   else if algorithm == Handshake.rsaPssPssSha256 then
     some .rsaPssPssSha256
   else
@@ -357,13 +374,14 @@ def constantTimeEq (left right : ByteArray) : Bool :=
         different := different ||| (left.get! i ^^^ right.get! i)
       return different == 0
 
-def finishedVerifyData (trafficSecret transcriptHash : ByteArray) : ByteArray :=
-  let finishedKey := TLS13.KeySchedule.expandLabel trafficSecret "finished"
-    ByteArray.empty TLS13.KeySchedule.hashLen
-  HaclStar.hmacSha256 finishedKey transcriptHash
+def finishedVerifyData (trafficSecret transcriptHash : ByteArray)
+    (hash : TLS13.KeySchedule.Hash := .sha256) : ByteArray :=
+  let finishedKey := TLS13.KeySchedule.expandLabelFor hash trafficSecret "finished"
+    ByteArray.empty hash.length
+  hash.hmac finishedKey transcriptHash
 
-private def emptyTranscriptHash : ByteArray :=
-  HaclStar.sha256 ByteArray.empty
+private def emptyTranscriptHash (hash : TLS13.KeySchedule.Hash) : ByteArray :=
+  hash.digest ByteArray.empty
 
 private def checkIdentity (config : Config) : Except Error Unit := do
   if let some identity := config.identity then
@@ -371,6 +389,22 @@ private def checkIdentity (config : Config) : Except Error Unit := do
       throw (.badCertificate "client identity has the wrong certificate purpose")
     unless config.peerAuth.isSome do
       throw (.badCertificate "client identity requires pre-disclosure server verification")
+
+private def largerPublicKey (curve : HaclStar.ECDSA.Curve) (group : Handshake.NamedGroup)
+    (privateKey : Option ByteArray) : Except Error (Option ByteArray) := do
+  match privateKey with
+  | none => pure none
+  | some scalar =>
+    let some publicKey := HaclStar.ECDSA.publicKey curve scalar
+      | throw (.invalidPrivateKey group)
+    pure (some publicKey)
+
+private def hybridKeygen (seed : Option ByteArray) : Except Error (Option HaclStar.MLKEM768.KeyPair) := do
+  match seed with
+  | none => pure none
+  | some entropy =>
+    let some keys := HaclStar.MLKEM768.keygen entropy | throw (.invalidPrivateKey .x25519mlkem768)
+    pure (some keys)
 
 /-- Create ClientHello and initial state from fresh caller-provided entropy.
 Credentials require an explicit server-verification policy. -/
@@ -397,13 +431,20 @@ def start (config : Config) : Except Error Output := do
       unless publicKey.size == 65 && publicKey.get! 0 == 4 do
         throw (.internalState "P-256 returned a malformed public key")
       pure (some publicKey)
+  let p384PublicKey ← largerPublicKey .p384 .secp384r1 config.p384Private
+  let p521PublicKey ← largerPublicKey .p521 .secp521r1 config.p521Private
+  let mlkemKeys ← hybridKeygen config.mlkemSeed
   let hello ← liftHandshake <| Handshake.encodeClientHello {
     random := config.clientRandom
     x25519PublicKey := publicKey
     p256PublicKey
+    p384PublicKey
+    p521PublicKey
+    hybridPublicKey := mlkemKeys.map (Hybrid.clientShare .native config.x25519Private)
     serverName := config.serverName
     legacySessionId := config.legacySessionId
     alpnProtocols := config.alpnProtocols
+    cipherSuites := config.cipherSuites
   }
   let wireBytes ← liftRecord <| Record.encodePlaintext .handshake hello.encoded
   let state : State := {
@@ -411,13 +452,19 @@ def start (config : Config) : Except Error Output := do
     transcript := hello.encoded
     x25519Private := config.x25519Private
     p256Private := config.p256Private
+    p384Private := config.p384Private
+    p521Private := config.p521Private
+    mlkemKeys
     legacySessionId := config.legacySessionId
-    offeredCipherSuites := #[Handshake.tlsChaCha20Poly1305Sha256]
+    offeredCipherSuites := config.cipherSuites.map CipherSuite.code
     offeredKeyShareGroups :=
-      if config.p256Private.isSome then
+      (if mlkemKeys.isSome then #[.x25519mlkem768] else #[]) ++
+      (if config.p256Private.isSome then
         #[.x25519, .secp256r1]
       else
-        #[.x25519]
+        #[.x25519]) ++
+      (if config.p384Private.isSome then #[.secp384r1] else #[]) ++
+      (if config.p521Private.isSome then #[.secp521r1] else #[])
     offeredAlpnProtocols := config.alpnProtocols
     identity := config.identity
     peerAuth := config.peerAuth
@@ -441,18 +488,8 @@ private def checkServerHello (state : State) (hello : Handshake.ServerHello) :
       s!"server selected key-share group {hello.selectedGroup.toUInt16} \
         that the client did not offer")
 
-/-- Accept the ServerHello: check the echoed session id and the negotiated
-parameters, complete the key exchange, and install the RFC 8446 §7.1 handshake
-traffic epochs over the ClientHello…ServerHello transcript. Public (but not
-`@[expose]`d) so `Tls.Client.Laws` can state its transcript and key-schedule
-laws as public theorems. -/
-def acceptServerHello (state : State) (message : Handshake.Message) :
-    Except Error State := do
-  unless state.phase == .waitingServerHello do
-    throw (.unexpectedHandshake state.phase message.msgType)
-  let hello ← liftHandshake (Handshake.parseServerHello message)
-  checkServerHello state hello
-  let sharedSecret ← match hello.selectedGroup with
+def keyExchange (state : State) (hello : Handshake.ServerHello) : Except Error ByteArray := do
+  match hello.selectedGroup with
     | .x25519 =>
       let some sharedSecret :=
           HaclStar.X25519.ecdh state.x25519Private hello.keyExchange
@@ -464,26 +501,59 @@ def acceptServerHello (state : State) (message : Handshake.Message) :
       let some sharedSecret := HaclStar.P256.ecdh privateKey hello.keyExchange
         | throw .keyExchangeFailed
       pure sharedSecret
-  unless sharedSecret.size == TLS13.KeySchedule.hashLen do
+    | .secp384r1 =>
+      let some privateKey := state.p384Private
+        | throw (.illegalParameter "server selected P-384 without a client key share")
+      let some sharedSecret := HaclStar.ECDH.ecdh .p384 privateKey hello.keyExchange
+        | throw .keyExchangeFailed
+      pure sharedSecret
+    | .secp521r1 =>
+      let some privateKey := state.p521Private
+        | throw (.illegalParameter "server selected P-521 without a client key share")
+      let some sharedSecret := HaclStar.ECDH.ecdh .p521 privateKey hello.keyExchange
+        | throw .keyExchangeFailed
+      pure sharedSecret
+
+    | .x25519mlkem768 =>
+      let some keys := state.mlkemKeys
+        | throw (.illegalParameter "server selected hybrid group without a client key share")
+      let some shared := Hybrid.decapsulate .native state.x25519Private keys.privateKey hello.keyExchange
+        | throw .keyExchangeFailed
+      pure shared
+
+/-- Accept the ServerHello, complete the selected exchange, and derive the
+handshake epochs over its exact transcript. -/
+def acceptServerHello (state : State) (message : Handshake.Message) :
+    Except Error State := do
+  unless state.phase == .waitingServerHello do
+    throw (.unexpectedHandshake state.phase message.msgType)
+  let hello ← liftHandshake (Handshake.parseServerHello message)
+  checkServerHello state hello
+  let some suite := CipherSuite.ofCode? hello.cipherSuite
+    | throw (.illegalParameter "server selected an unsupported TLS 1.3 cipher suite")
+  let hash := suite.hash
+  let sharedSecret ← keyExchange state hello
+  unless sharedSecret.size == hello.selectedGroup.sharedBytes do
     throw (.internalState
       s!"ECDHE returned a {sharedSecret.size}-byte shared secret")
 
-  let earlySecret := TLS13.KeySchedule.earlySecret
+  let earlySecret := TLS13.KeySchedule.earlySecretFor hash
   let handshakeSecret :=
-    TLS13.KeySchedule.handshakeSecret earlySecret sharedSecret emptyTranscriptHash
+    TLS13.KeySchedule.handshakeSecretFor hash earlySecret sharedSecret (emptyTranscriptHash hash)
   let transcript := state.transcript ++ message.encoded
-  let transcriptHash := HaclStar.sha256 transcript
+  let transcriptHash := hash.digest transcript
   let clientTrafficSecret :=
-    TLS13.KeySchedule.deriveSecret handshakeSecret "c hs traffic" transcriptHash
+    TLS13.KeySchedule.deriveSecretFor hash handshakeSecret "c hs traffic" transcriptHash
   let serverTrafficSecret :=
-    TLS13.KeySchedule.deriveSecret handshakeSecret "s hs traffic" transcriptHash
-  let writeKeys ← liftRecord (Record.deriveTrafficKeys clientTrafficSecret)
-  let readKeys ← liftRecord (Record.deriveTrafficKeys serverTrafficSecret)
+    TLS13.KeySchedule.deriveSecretFor hash handshakeSecret "s hs traffic" transcriptHash
+  let writeKeys ← liftRecord (Record.deriveTrafficKeys clientTrafficSecret suite)
+  let readKeys ← liftRecord (Record.deriveTrafficKeys serverTrafficSecret suite)
   pure {
     state with
     phase := .waitingEncryptedExtensions
     handshakeBuffered := ByteArray.empty
     transcript
+    suite
     handshakeSecret? := some handshakeSecret
     clientHandshakeTrafficSecret? := some clientTrafficSecret
     serverHandshakeTrafficSecret? := some serverTrafficSecret
@@ -519,7 +589,7 @@ private def clientAuthentication (state : State) (transcript : ByteArray) :
   | none => pure certificate.encoded
   | some identity =>
     let content ← liftHandshake (TLS13.X509.Signature.clientCertificateVerifyContent
-      (HaclStar.sha256 (transcript ++ certificate.encoded)))
+      (state.suite.hash.digest (transcript ++ certificate.encoded)) state.suite.hash)
     let signature := HaclStar.Signature.ed25519Sign identity.signingKey content
     let verify ← liftHandshake (Handshake.encodeCertificateVerify Handshake.ed25519 signature)
     pure (certificate.encoded ++ verify.encoded)
@@ -551,29 +621,30 @@ private def sealClientFlight (keys : Record.TrafficKeys) (flight : ByteArray)
 
 def completeServerHandshake (state : State) (message : Handshake.Message) :
     Except Error (State × ByteArray) := do
-  let finished ← liftHandshake (Handshake.parseFinished message)
+  let hash := state.suite.hash
+  let finished ← liftHandshake (Handshake.parseFinished message hash)
   let serverTrafficSecret ← requireServerHandshakeTrafficSecret state
-  let expected := finishedVerifyData serverTrafficSecret (HaclStar.sha256 state.transcript)
+  let expected := finishedVerifyData serverTrafficSecret (hash.digest state.transcript) hash
   unless constantTimeEq expected finished.verifyData do
     throw .finishedMismatch
 
   let transcriptThroughServerFinished := state.transcript ++ message.encoded
-  let transcriptHash := HaclStar.sha256 transcriptThroughServerFinished
+  let transcriptHash := hash.digest transcriptThroughServerFinished
   let handshakeSecret ← requireHandshakeSecret state
-  let masterSecret := TLS13.KeySchedule.masterSecret handshakeSecret emptyTranscriptHash
+  let masterSecret := TLS13.KeySchedule.masterSecretFor hash handshakeSecret (emptyTranscriptHash hash)
   let clientApplicationSecret :=
-    TLS13.KeySchedule.deriveSecret masterSecret "c ap traffic" transcriptHash
+    TLS13.KeySchedule.deriveSecretFor hash masterSecret "c ap traffic" transcriptHash
   let serverApplicationSecret :=
-    TLS13.KeySchedule.deriveSecret masterSecret "s ap traffic" transcriptHash
-  let clientApplicationKeys ← liftRecord (Record.deriveTrafficKeys clientApplicationSecret)
-  let serverApplicationKeys ← liftRecord (Record.deriveTrafficKeys serverApplicationSecret)
+    TLS13.KeySchedule.deriveSecretFor hash masterSecret "s ap traffic" transcriptHash
+  let clientApplicationKeys ← liftRecord (Record.deriveTrafficKeys clientApplicationSecret state.suite)
+  let serverApplicationKeys ← liftRecord (Record.deriveTrafficKeys serverApplicationSecret state.suite)
 
   let clientHandshakeSecret ← requireClientHandshakeTrafficSecret state
   verifyServerIdentity state
   let authentication ← clientAuthentication state transcriptThroughServerFinished
   let clientVerifyData := finishedVerifyData clientHandshakeSecret
-    (HaclStar.sha256 (transcriptThroughServerFinished ++ authentication))
-  let clientFinished ← liftHandshake (Handshake.encodeFinished clientVerifyData)
+    (hash.digest (transcriptThroughServerFinished ++ authentication)) hash
+  let clientFinished ← liftHandshake (Handshake.encodeFinished clientVerifyData hash)
   let handshakeWriteKeys ← requireWriteKeys state
   let (_, finishedWireBytes) ← sealClientFlight handshakeWriteKeys
     (authentication ++ clientFinished.encoded)
@@ -597,6 +668,9 @@ def completeServerHandshake (state : State) (message : Handshake.Message) :
     transcript := ByteArray.empty
     x25519Private := ByteArray.empty
     p256Private := none
+    p384Private := none
+    p521Private := none
+    mlkemKeys := none
     legacySessionId := ByteArray.empty
     offeredCipherSuites := #[]
     offeredKeyShareGroups := #[]
@@ -812,9 +886,9 @@ def processHandshakeBuffer (state : State) :
         unless TLS13.X509.Signature.certificateVerifySchemeCompatible
             scheme publicKey do
           throw (.certificateVerifySchemeMismatch certificateVerify.algorithm)
-        let transcriptHash := HaclStar.sha256 state'.transcript
+        let transcriptHash := state'.suite.hash.digest state'.transcript
         unless TLS13.X509.Signature.verifyServerCertificateVerify
-            scheme publicKey transcriptHash certificateVerify.signature do
+            scheme publicKey transcriptHash certificateVerify.signature state'.suite.hash do
           throw .certificateVerifyFailed
         processHandshakeBuffer (appendTranscript {
           state' with

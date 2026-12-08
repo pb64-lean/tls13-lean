@@ -5,6 +5,8 @@ public import Tls.Authentication.Role
 import all Tls.Record
 import all Tls.Record.Laws
 
+set_option backward.do.legacy true
+
 public section
 
 namespace Tls.Record
@@ -23,7 +25,7 @@ structure Opened (keys next : TrafficKeys) (record : RawRecord) (plaintext : Pla
   inner : ByteArray
   typePosition : Nat
   nonceChecked : keys.nonce = .ok nonce
-  decrypted : HaclStar.ChaCha20Poly1305.decrypt keys.key nonce record.header record.fragment = some inner
+  decrypted : keys.suite.decrypt keys.key nonce record.header record.fragment = some inner
   advanced : advance keys = .ok next
   outerType : record.contentType = .applicationData
   version : record.legacyVersion = legacyRecordVersion
@@ -84,12 +86,13 @@ structure Encryption where
   sender : Nat
   role : Tls.Authentication.Role
   epoch : Nat
+  suite : CipherSuite
   key : ByteArray
   nonce : ByteArray
   header : ByteArray
   inner : ByteArray
   ciphertext : ByteArray
-  encrypted : HaclStar.ChaCha20Poly1305.encrypt key nonce header inner = ciphertext
+  encrypted : suite.encrypt key nonce header inner = ciphertext
 
 /-- A successful call to the executable record writer. -/
 structure SealSource where
@@ -107,6 +110,7 @@ def SealSource.encryption (source : SealSource) (sender session : Nat)
   sender := sender
   role := role
   epoch := epoch
+  suite := source.keys.suite
   key := source.keys.key
   nonce := nonceOf source.keys.iv source.keys.seq
   header := encodeHeader .applicationData legacyRecordVersion
@@ -232,9 +236,10 @@ def QueryIntegrity (history : List Encryption)
     (secretKey : ByteArray → Prop) (queries : List (TrafficKeys × RawRecord)) : Prop :=
   ∀ keys record, (keys, record) ∈ queries → secretKey keys.key →
     ∀ nonce inner, keys.nonce = .ok nonce →
-      HaclStar.ChaCha20Poly1305.decrypt keys.key nonce record.header record.fragment = some inner →
+      keys.suite.decrypt keys.key nonce record.header record.fragment = some inner →
       ∃ event ∈ history, event.key = keys.key ∧ event.nonce = nonce ∧
-        event.header = record.header ∧ event.inner = inner ∧ event.ciphertext = record.fragment
+        event.header = record.header ∧ event.inner = inner ∧ event.ciphertext = record.fragment ∧
+        event.suite = keys.suite
 
 theorem open_has_encryption_origin (keys next : TrafficKeys) (record : RawRecord) (plaintext : Plaintext)
     (history : List Encryption) (secretKey : ByteArray → Prop) (queries : List (TrafficKeys × RawRecord))
@@ -245,11 +250,11 @@ theorem open_has_encryption_origin (keys next : TrafficKeys) (record : RawRecord
       event.ciphertext = record.fragment ∧ findInnerContentType event.inner = some typePosition ∧
       ContentType.ofUInt8? (event.inner.get! typePosition) = some plaintext.contentType ∧
       plaintext.fragment = event.inner.extract 0 typePosition ∧
-      plaintext.paddingLength = event.inner.size - typePosition - 1 := by
+      plaintext.paddingLength = event.inner.size - typePosition - 1 ∧ event.suite = keys.suite := by
   obtain ⟨evidence⟩ := open_has_authenticated_bytes keys next record plaintext opened
-  obtain ⟨event, member, key, nonce, header, inner, ciphertext⟩ :=
+  obtain ⟨event, member, key, nonce, header, inner, ciphertext, suite⟩ :=
     integrity keys record queried secret evidence.nonce evidence.inner evidence.nonceChecked evidence.decrypted
-  refine ⟨event, member, evidence.typePosition, key, ?_, header, ciphertext, ?_, ?_, ?_, ?_⟩
+  refine ⟨event, member, evidence.typePosition, key, ?_, header, ciphertext, ?_, ?_, ?_, ?_, suite⟩
   · simpa only [nonce] using evidence.nonceChecked
   · simpa only [inner] using evidence.typeFound
   · simpa only [inner] using evidence.typeDecoded

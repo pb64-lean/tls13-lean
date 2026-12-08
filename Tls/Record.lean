@@ -1,7 +1,6 @@
 module
 
-import HaclStar.Aead
-import TLS13.KeySchedule
+public import Tls.CipherSuite
 
 set_option backward.do.legacy true
 
@@ -11,7 +10,7 @@ namespace Tls
 namespace Record
 
 /-!
-The TLS 1.3 record layer for `TLS_CHACHA20_POLY1305_SHA256`.
+The TLS 1.3 record layer for ChaCha20-Poly1305 and AES128/256-GCM suites.
 
 This module is sans-I/O. `Decoder.feed` incrementally frames bytes received
 from a transport, while `seal` and `open` protect one record and return the
@@ -103,11 +102,11 @@ def toString : Error → String
   | .innerPlaintextTooLong length =>
     s!"TLS inner plaintext is {length} bytes (maximum {maxInnerPlaintextLength})"
   | .invalidTrafficSecretLength length =>
-    s!"TLS traffic secret is {length} bytes (expected {TLS13.KeySchedule.hashLen})"
+    s!"TLS traffic secret has invalid length {length} for the selected suite"
   | .invalidKeyLength length =>
-    s!"TLS ChaCha20-Poly1305 key is {length} bytes (expected {aeadKeyLength})"
+    s!"TLS AEAD key has invalid length {length} for the selected suite"
   | .invalidIvLength length =>
-    s!"TLS ChaCha20-Poly1305 IV is {length} bytes (expected {aeadIvLength})"
+    s!"TLS AEAD IV is {length} bytes (expected {aeadIvLength})"
   | .sequenceExhausted => "TLS record sequence number exhausted"
   | .authenticationFailed => "TLS record authentication failed"
   | .missingInnerContentType => "TLS inner plaintext has no content type"
@@ -142,6 +141,7 @@ structure TrafficKeys where
   key : ByteArray
   iv : ByteArray
   seq : UInt64 := 0
+  suite : CipherSuite := .chacha20Poly1305Sha256
   deriving BEq, Inhabited
 
 /-- Append a big-endian 16-bit value. -/
@@ -273,50 +273,51 @@ def Decoder.feed (decoder : Decoder) (chunk : ByteArray) :
   let (buffered, records) ← decodeBuffered (decoder.buffered ++ chunk) #[]
   pure ({ buffered }, records)
 
-private def validateSecret (secret : ByteArray) : Except Error Unit := do
-  unless secret.size == TLS13.KeySchedule.hashLen do
+private def validateSecret (secret : ByteArray) (suite : CipherSuite) : Except Error Unit := do
+  unless secret.size == suite.hash.length do
     throw (.invalidTrafficSecretLength secret.size)
 
 private def validateKeyAndIv (keys : TrafficKeys) : Except Error Unit := do
-  unless keys.key.size == aeadKeyLength do
+  unless keys.key.size == keys.suite.keyLength do
     throw (.invalidKeyLength keys.key.size)
   unless keys.iv.size == aeadIvLength do
     throw (.invalidIvLength keys.iv.size)
 
 /-- Check the derived key and IV widths and assemble the initial traffic
 state, with the sequence number at zero. -/
-private def mkTrafficKeys (secret key iv : ByteArray) :
+private def mkTrafficKeys (secret key iv : ByteArray) (suite : CipherSuite) :
     Except Error TrafficKeys :=
-  if key.size == aeadKeyLength then
+  if key.size == suite.keyLength then
     if iv.size == aeadIvLength then
-      .ok { secret, key, iv, seq := 0 }
+      .ok { secret, key, iv, seq := 0, suite }
     else
       .error (.invalidIvLength iv.size)
   else
     .error (.invalidKeyLength key.size)
 
-/-- Derive the ChaCha20-Poly1305 key and static IV from a SHA-256 traffic
-secret (RFC 8446 §7.3). -/
-def deriveTrafficKeys (secret : ByteArray) : Except Error TrafficKeys := do
-  validateSecret secret
+/-- Derive the selected suite's key and static IV (RFC 8446 §7.3). -/
+def deriveTrafficKeys (secret : ByteArray) (suite : CipherSuite := .chacha20Poly1305Sha256) :
+    Except Error TrafficKeys := do
+  validateSecret secret suite
   mkTrafficKeys secret
-    (TLS13.KeySchedule.expandLabel secret "key" ByteArray.empty aeadKeyLength)
-    (TLS13.KeySchedule.expandLabel secret "iv" ByteArray.empty aeadIvLength)
+    (TLS13.KeySchedule.expandLabelFor suite.hash secret "key" ByteArray.empty suite.keyLength)
+    (TLS13.KeySchedule.expandLabelFor suite.hash secret "iv" ByteArray.empty aeadIvLength) suite
 
 /-- RFC 8446 §7.2 application traffic-secret update. The context here is the
 empty byte string, not the hash of an empty transcript. -/
-def updateTrafficSecret (secret : ByteArray) : Except Error ByteArray := do
-  validateSecret secret
-  let next := TLS13.KeySchedule.expandLabel secret "traffic upd" ByteArray.empty
-    TLS13.KeySchedule.hashLen
-  unless next.size == TLS13.KeySchedule.hashLen do
+def updateTrafficSecret (secret : ByteArray) (suite : CipherSuite := .chacha20Poly1305Sha256) :
+    Except Error ByteArray := do
+  validateSecret secret suite
+  let next := TLS13.KeySchedule.expandLabelFor suite.hash secret "traffic upd" ByteArray.empty
+    suite.hash.length
+  unless next.size == suite.hash.length do
     throw (.invalidTrafficSecretLength next.size)
   pure next
 
 /-- Advance to the next traffic secret, derive a fresh key/IV, and reset the
 record sequence number. -/
 def TrafficKeys.update (keys : TrafficKeys) : Except Error TrafficKeys := do
-  deriveTrafficKeys (← updateTrafficSecret keys.secret)
+  deriveTrafficKeys (← updateTrafficSecret keys.secret keys.suite) keys.suite
 
 /-- The record sequence number left-zero-padded to the IV width, big endian
 (RFC 8446 §5.3). -/
@@ -370,7 +371,7 @@ open∘seal identity parametrically over the opaque HACL* binding. (Not
 def sealedCiphertext (keys : TrafficKeys) (contentType : ContentType)
     (fragment : ByteArray) (paddingLength : Nat) (nonce : ByteArray) :
     ByteArray :=
-  HaclStar.ChaCha20Poly1305.encrypt keys.key nonce
+  keys.suite.encrypt keys.key nonce
     (encodeHeader .applicationData legacyRecordVersion
       (fragment.size + 1 + paddingLength + aeadTagLength))
     (innerPlaintext contentType fragment paddingLength)
@@ -450,7 +451,7 @@ def «open» (keys : TrafficKeys) (record : RawRecord) :
         match keys.nonce with
         | .error e => .error e
         | .ok nonce =>
-          match HaclStar.ChaCha20Poly1305.decrypt keys.key nonce record.header
+          match keys.suite.decrypt keys.key nonce record.header
               record.fragment with
           | none => .error .authenticationFailed
           | some inner =>

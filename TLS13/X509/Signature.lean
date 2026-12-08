@@ -1,7 +1,9 @@
 module
 
 public import HaclStar.Signature
+public import HaclStar.ECDSA
 public import TLS13.X509.RSA
+public import TLS13.KeySchedule
 
 set_option backward.do.legacy true
 
@@ -11,7 +13,8 @@ public section
 Signature verification over the public-key model parsed from X.509.
 
 ECDSA signature framing and RSASSA-PSS AlgorithmIdentifier parameters are
-validated in Lean. The elliptic-curve equations are delegated to HACL*;
+validated in Lean. Elliptic-curve arithmetic uses HACL* and the isolated,
+bounded native ECDSA provider;
 RSA verification, whose inputs are entirely public, is implemented with Lean
 `Nat` arithmetic in `TLS13.X509.RSA`.
 -/
@@ -22,9 +25,12 @@ namespace Signature
 
 inductive Scheme where
   | ecdsaP256Sha256
+  | ecdsa (hash : HaclStar.ECDSA.Hash)
   | ed25519
   | rsaPKCS1v15Sha256
   | rsaPSSSha256 (saltLength : Nat)
+  | rsaPSSSha384 (saltLength : Nat)
+  | rsaPSSSha512 (saltLength : Nat)
   deriving Repr, BEq, DecidableEq
 
 /-- TLS 1.3 signature schemes accepted for a server CertificateVerify.
@@ -32,18 +38,46 @@ PKCS#1 v1.5 is intentionally absent: TLS 1.3 permits it for certificate-chain
 signatures, but not for CertificateVerify. -/
 inductive CertificateVerifyScheme where
   | ecdsaSecp256r1Sha256
+  | ecdsaSecp384r1Sha384
+  | ecdsaSecp521r1Sha512
   | ed25519
   | rsaPssRsaeSha256
+  | rsaPssRsaeSha384
+  | rsaPssRsaeSha512
   | rsaPssPssSha256
   deriving Repr, BEq, DecidableEq
+
+def CertificateVerifyScheme.code : CertificateVerifyScheme → UInt16
+  | .ecdsaSecp256r1Sha256 => 0x0403
+  | .ecdsaSecp384r1Sha384 => 0x0503
+  | .ecdsaSecp521r1Sha512 => 0x0603
+  | .ed25519 => 0x0807
+  | .rsaPssRsaeSha256 => 0x0804
+  | .rsaPssRsaeSha384 => 0x0805
+  | .rsaPssRsaeSha512 => 0x0806
+  | .rsaPssPssSha256 => 0x0809
+
+def CertificateVerifyScheme.signatureScheme : CertificateVerifyScheme → Scheme
+  | .ecdsaSecp256r1Sha256 => .ecdsaP256Sha256
+  | .ecdsaSecp384r1Sha384 => .ecdsa .sha384
+  | .ecdsaSecp521r1Sha512 => .ecdsa .sha512
+  | .ed25519 => .ed25519
+  | .rsaPssRsaeSha256 | .rsaPssPssSha256 => .rsaPSSSha256 32
+  | .rsaPssRsaeSha384 => .rsaPSSSha384 48
+  | .rsaPssRsaeSha512 => .rsaPSSSha512 64
+
+def CertificateVerifyScheme.rsaHash? : CertificateVerifyScheme → Option RSA.Hash
+  | .rsaPssRsaeSha256 | .rsaPssPssSha256 => some .sha256
+  | .rsaPssRsaeSha384 => some .sha384
+  | .rsaPssRsaeSha512 => some .sha512
+  | _ => none
 
 structure PSSParameters where
   saltLength : Nat
   deriving Repr, BEq, Inhabited
 
 /-- P-256's prime subgroup order. -/
-def p256Order : Nat :=
-  0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551
+def p256Order : Nat := HaclStar.ECDSA.Curve.p256.order
 
 private def parsePositiveInteger
     (value : DER.TLV) (context : String) (maxOctets : Nat) :
@@ -83,21 +117,25 @@ private def parseNonnegativeInteger
   pure (value.contents.foldl
     (fun result octet => result * 256 + octet.toNat) 0)
 
-/-- Decode a DER ECDSA-Sig-Value and return fixed-width P-256 scalars. -/
-def parseECDSAP256Signature (signature : ByteArray) :
+/-- Decode a canonical DER ECDSA-Sig-Value using the selected curve's exact
+positive scalar range, returning that curve's fixed-width r and s. -/
+def parseECDSASignature (curve : HaclStar.ECDSA.Curve) (signature : ByteArray) :
     Except String (ByteArray × ByteArray) := do
   let sequence ← DER.decode signature
   sequence.requireTag DER.Tag.sequence "ECDSA-Sig-Value"
   let (rValue, reader) ← sequence.reader.readTLV
   let (sValue, reader) ← reader.readTLV
   reader.requireEnd "ECDSA-Sig-Value"
-  let r ← parsePositiveInteger rValue "ECDSA r" 33
-  let s ← parsePositiveInteger sValue "ECDSA s" 33
-  if r ≥ p256Order then
-    throw "ECDSA r is outside the P-256 scalar range"
-  if s ≥ p256Order then
-    throw "ECDSA s is outside the P-256 scalar range"
-  pure (← RSA.i2osp r 32, ← RSA.i2osp s 32)
+  let r ← parsePositiveInteger rValue "ECDSA r" (curve.scalarBytes + 1)
+  let s ← parsePositiveInteger sValue "ECDSA s" (curve.scalarBytes + 1)
+  if r ≥ curve.order then
+    throw s!"ECDSA r is outside the {curve.name} scalar range"
+  if s ≥ curve.order then
+    throw s!"ECDSA s is outside the {curve.name} scalar range"
+  pure (← RSA.i2osp r curve.scalarBytes, ← RSA.i2osp s curve.scalarBytes)
+
+def parseECDSAP256Signature (signature : ByteArray) :
+    Except String (ByteArray × ByteArray) := parseECDSASignature .p256 signature
 
 private def parseAlgorithmIdentifierTLV (value : DER.TLV) :
     Except String AlgorithmIdentifier := do
@@ -233,13 +271,46 @@ def verify
     | .ok (r, s) =>
       HaclStar.Signature.ecdsaP256Sha256 point message r s
     | .error _ => false
+  | .ecdsa hash, .p224 point =>
+    match parseECDSASignature .p224 signature with
+    | .ok (r, s) => HaclStar.ECDSA.verify .p224 hash point message r s
+    | .error _ => false
+  | .ecdsa hash, .p256 point =>
+    match parseECDSASignature .p256 signature with
+    | .ok (r, s) => HaclStar.ECDSA.verify .p256 hash point message r s
+    | .error _ => false
+  | .ecdsa hash, .p384 point =>
+    match parseECDSASignature .p384 signature with
+    | .ok (r, s) => HaclStar.ECDSA.verify .p384 hash point message r s
+    | .error _ => false
+  | .ecdsa hash, .p521 point =>
+    match parseECDSASignature .p521 signature with
+    | .ok (r, s) => HaclStar.ECDSA.verify .p521 hash point message r s
+    | .error _ => false
   | .ed25519, .ed25519 key =>
     HaclStar.Signature.ed25519 key message signature
   | .rsaPKCS1v15Sha256, .rsa key =>
     RSA.verify key .pkcs1v15Sha256 message signature
   | .rsaPSSSha256 saltLength, .rsa key =>
     RSA.verify key (.pssSha256 saltLength) message signature
+  | .rsaPSSSha384 saltLength, .rsa key =>
+    RSA.verify key (.pssSha384 saltLength) message signature
+  | .rsaPSSSha512 saltLength, .rsa key =>
+    RSA.verify key (.pssSha512 saltLength) message signature
   | _, _ => false
+
+/-- A P-224 issuer signature uses the independently selected X.509 digest and
+the actual DER-decoded scalar pair consumed by the native verifier. -/
+theorem verify_p224_source {hash point message signature}
+    (accepted : verify (.ecdsa hash) (.p224 point) message signature = true) :
+    ∃ r s, parseECDSASignature .p224 signature = .ok (r, s) ∧
+      HaclStar.ECDSA.verify .p224 hash point message r s = true := by
+  change (match parseECDSASignature .p224 signature with
+    | .ok (r, s) => HaclStar.ECDSA.verify .p224 hash point message r s
+    | .error _ => false) = true at accepted
+  cases parsed : parseECDSASignature .p224 signature with
+  | ok pair => exact ⟨pair.1, pair.2, rfl, by simpa only [parsed] using accepted⟩
+  | error _ => simp only [parsed] at accepted; cases accepted
 
 /-- Whether a leaf SPKI is permitted for the selected TLS 1.3
 CertificateVerify scheme. RSA-PSS uses a 32-byte salt for SHA-256; RSAE and
@@ -250,10 +321,14 @@ def certificateVerifySchemeCompatible
   | .ecdsaSecp256r1Sha256 =>
     spki.algorithm.oid == OID.ecPublicKey &&
       (spki.key matches .p256 _)
+  | .ecdsaSecp384r1Sha384 =>
+    spki.algorithm.oid == OID.ecPublicKey && (spki.key matches .p384 _)
+  | .ecdsaSecp521r1Sha512 =>
+    spki.algorithm.oid == OID.ecPublicKey && (spki.key matches .p521 _)
   | .ed25519 =>
     spki.algorithm.oid == OID.ed25519 &&
       (spki.key matches .ed25519 _)
-  | .rsaPssRsaeSha256 =>
+  | .rsaPssRsaeSha256 | .rsaPssRsaeSha384 | .rsaPssRsaeSha512 =>
     spki.algorithm.oid == OID.rsaEncryption &&
       (spki.key matches .rsa _)
   | .rsaPssPssSha256 =>
@@ -263,55 +338,46 @@ def certificateVerifySchemeCompatible
 
 /-- RFC 8446 server CertificateVerify input:
 64 spaces, the server context string, one zero separator, and the negotiated
-transcript hash. This stack negotiates SHA-256 only. -/
-def serverCertificateVerifyContent (transcriptHash : ByteArray) :
+transcript hash. The signature algorithm's hash is independent of this hash. -/
+def serverCertificateVerifyContent (transcriptHash : ByteArray) (hash : KeySchedule.Hash := .sha256) :
     Except String ByteArray := do
-  unless transcriptHash.size == HaclStar.sha256DigestLen do
+  unless transcriptHash.size == hash.length do
     throw s!"CertificateVerify transcript hash must contain exactly \
-      {HaclStar.sha256DigestLen} bytes"
+      {hash.length} bytes"
   let spaces := ByteArray.mk (Array.replicate 64 0x20)
   let context := "TLS 1.3, server CertificateVerify".toUTF8
   pure (((spaces ++ context).push 0x00) ++ transcriptHash)
 
 /-- Role-separated RFC 8446 client CertificateVerify input. -/
-def clientCertificateVerifyContent (transcriptHash : ByteArray) :
+def clientCertificateVerifyContent (transcriptHash : ByteArray) (hash : KeySchedule.Hash := .sha256) :
     Except String ByteArray := do
-  unless transcriptHash.size == HaclStar.sha256DigestLen do
-    throw "CertificateVerify transcript hash must contain exactly 32 bytes"
+  unless transcriptHash.size == hash.length do
+    throw s!"CertificateVerify transcript hash must contain exactly {hash.length} bytes"
   let spaces := ByteArray.mk (Array.replicate 64 0x20)
   pure (((spaces ++ "TLS 1.3, client CertificateVerify".toUTF8).push 0) ++ transcriptHash)
 
 /-- The initial workload-identity profile signs client authentication with
 Ed25519. Certificate chain issuer signatures retain the normal X.509 profile. -/
 def verifyClientCertificateVerify (spki : SubjectPublicKeyInfo)
-    (transcriptHash signature : ByteArray) : Bool :=
+    (transcriptHash signature : ByteArray) (hash : KeySchedule.Hash := .sha256) : Bool :=
   certificateVerifySchemeCompatible .ed25519 spki &&
-    match clientCertificateVerifyContent transcriptHash with
+    match clientCertificateVerifyContent transcriptHash hash with
     | .error _ => false
     | .ok content => verify .ed25519 spki.key content signature
 
 /-- Verify a TLS 1.3 server CertificateVerify against the leaf SPKI and the
-SHA-256 transcript hash through Certificate, inclusive. ECDSA and RSA hash
-the constructed content with SHA-256; Ed25519 receives the whole content and
+negotiated transcript hash through Certificate, inclusive. ECDSA and RSA hash
+the constructed content with their selected signature hash; Ed25519 receives the whole content and
 performs PureEdDSA hashing internally. -/
 def verifyServerCertificateVerify
     (scheme : CertificateVerifyScheme) (spki : SubjectPublicKeyInfo)
-    (transcriptHash signature : ByteArray) : Bool :=
+    (transcriptHash signature : ByteArray) (hash : KeySchedule.Hash := .sha256) : Bool :=
   if !certificateVerifySchemeCompatible scheme spki then
     false
   else
-    match serverCertificateVerifyContent transcriptHash with
+    match serverCertificateVerifyContent transcriptHash hash with
     | .error _ => false
-    | .ok content =>
-      match scheme with
-      | .ecdsaSecp256r1Sha256 =>
-        verify .ecdsaP256Sha256 spki.key content signature
-      | .ed25519 =>
-        verify .ed25519 spki.key content signature
-      | .rsaPssRsaeSha256
-      | .rsaPssPssSha256 =>
-        verify (.rsaPSSSha256 HaclStar.sha256DigestLen)
-          spki.key content signature
+    | .ok content => verify scheme.signatureScheme spki.key content signature
 
 /-- Dispatch an X.509 signature AlgorithmIdentifier. This checks the signature
 algorithm parameters and the issuer SPKI algorithm restrictions in addition
@@ -322,7 +388,13 @@ def verifyX509
   if algorithm.oid == OID.ecdsaWithSha256 then
     spki.algorithm.oid == OID.ecPublicKey &&
       parametersAbsent algorithm &&
-      verify .ecdsaP256Sha256 spki.key message signature
+      verify (.ecdsa .sha256) spki.key message signature
+  else if algorithm.oid == OID.ecdsaWithSha384 then
+    spki.algorithm.oid == OID.ecPublicKey &&
+      parametersAbsent algorithm && verify (.ecdsa .sha384) spki.key message signature
+  else if algorithm.oid == OID.ecdsaWithSha512 then
+    spki.algorithm.oid == OID.ecPublicKey &&
+      parametersAbsent algorithm && verify (.ecdsa .sha512) spki.key message signature
   else if algorithm.oid == OID.ed25519 then
     spki.algorithm.oid == OID.ed25519 &&
       parametersAbsent algorithm &&

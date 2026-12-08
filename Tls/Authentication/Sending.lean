@@ -8,6 +8,8 @@ import all Tls.Client.Laws
 import all Tls.Server
 import all Tls.Server.Laws
 
+set_option backward.do.legacy true
+
 public section
 
 namespace Tls.Authentication.Sending
@@ -33,7 +35,7 @@ inductive ApplicationChunks (plaintext : ByteArray) : Nat → List Record.SealSo
         (min plaintext.size (offset + Record.maxPlaintextLength)) rest) :
       ApplicationChunks plaintext offset (source :: rest)
 
-def wireBytes (sources : List Record.SealSource) : ByteArray :=
+noncomputable def wireBytes (sources : List Record.SealSource) : ByteArray :=
   Client.concatByteArrays (sources.map Record.SealSource.wire).toArray
 
 structure ApplicationWrite (plaintext : ByteArray)

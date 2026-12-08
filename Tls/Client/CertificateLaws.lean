@@ -5,6 +5,8 @@ import all Tls.Client
 import all Tls.Handshake
 import Std.Tactic
 
+set_option backward.do.legacy true
+
 public section
 
 namespace Tls.Client

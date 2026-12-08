@@ -3,6 +3,85 @@ package(default_visibility = ["//visibility:public"])
 load("@rules_lean//lean:defs.bzl", "lean_binary", "lean_test")
 
 lean_test(
+    name = "tls_session_test",
+    srcs = ["TlsSessionTest.lean"],
+    deps = ["//Tls:engine"],
+    args = ["$(rootpath :Fixtures/Tls/server_cert.pem)"],
+    data = ["Fixtures/Tls/server_cert.pem"],
+    size = "small",
+)
+
+lean_test(
+    name = "tls_mlkem_primitive_test",
+    srcs = ["TlsMlkemPrimitiveTest.lean"],
+    deps = ["//HaclStar:haclstar"],
+    args = ["$(rootpath :Fixtures/MLKEM/go-accumulated-100.bin)"],
+    data = ["Fixtures/MLKEM/go-accumulated-100.bin"],
+    size = "small",
+)
+
+lean_test(
+    name = "tls_ecdh_primitive_test",
+    srcs = ["TlsEcdhPrimitiveTest.lean"],
+    deps = ["//HaclStar:haclstar"],
+    size = "small",
+)
+
+lean_test(
+    name = "tls_key_exchange_test",
+    srcs = ["TlsKeyExchangeTest.lean"],
+    deps = ["//Tls:engine"],
+    args = ["$(rootpath :Fixtures/Tls/server_cert.pem)"],
+    data = ["Fixtures/Tls/server_cert.pem"],
+    size = "small",
+)
+
+lean_test(
+    name = "tls_p224_test",
+    srcs = ["TlsP224Test.lean"],
+    deps = ["//Tls:engine"],
+    args = ["$(rootpath :Fixtures/ECDSA/p224.crt)"],
+    data = glob(["Fixtures/ECDSA/*"]),
+    size = "small",
+)
+
+lean_test(
+    name = "tls_p224_primitive_test",
+    srcs = ["TlsP224PrimitiveTest.lean"],
+    deps = ["//Tls:engine"],
+    args = ["$(rootpath :Fixtures/ECDSA/p224.crt)"],
+    data = glob(["Fixtures/ECDSA/*"]),
+    size = "small",
+)
+
+lean_test(
+    name = "tls_ecdsa_test",
+    srcs = ["TlsEcdsaTest.lean"],
+    deps = ["//Tls:engine"],
+    args = ["$(rootpath :Fixtures/ECDSA/p384.crt)"],
+    data = glob(["Fixtures/ECDSA/*"]),
+    size = "small",
+)
+
+lean_test(
+    name = "tls_rsa_test",
+    srcs = ["TlsRsaTest.lean"],
+    deps = ["//Tls:engine"],
+    args = ["$(rootpath :Fixtures/RSA/rsa2048.crt)"],
+    data = glob(["Fixtures/RSA/*"]),
+    size = "small",
+)
+
+lean_test(
+    name = "tls_signing_test",
+    srcs = ["TlsSigningTest.lean"],
+    deps = ["//Tls:engine"],
+    args = ["$(rootpath :Fixtures/Certs/p256.crt)"],
+    data = glob(["Fixtures/Certs/*"]),
+    size = "small",
+)
+
+lean_test(
     name = "workload_identity_test",
     srcs = ["WorkloadIdentityTest.lean"],
     data = glob(["Fixtures/Identity/*.pem", "Fixtures/Identity/*.der"]),
@@ -33,6 +112,13 @@ lean_test(
 
 # RFC 9846 §5.2 boundary checks for seal/open at the exact
 # TLSInnerPlaintext maximum and one byte above it.
+lean_test(
+    name = "tls_cipher_suite_test",
+    srcs = ["TlsCipherSuiteTest.lean"],
+    data = ["Fixtures/Tls/server_cert.pem"],
+    deps = ["//Tls:engine"],
+)
+
 lean_test(
     name = "tls_record_test",
     srcs = ["TlsRecordTest.lean"],
@@ -144,6 +230,48 @@ lean_test(
 )
 
 lean_test(
+    name = "tls_peer_certificate_test",
+    srcs = ["TlsPeerCertificateTest.lean"],
+    deps = ["//Tls:engine"],
+    args = ["$(rootpath :Fixtures/ECDSA/p224.crt)"],
+    data = glob(["Fixtures/ECDSA/*"]),
+    size = "small",
+)
+
+lean_test(
+    name = "peer_ip_test",
+    srcs = ["PeerIPTest.lean"],
+    deps = ["//TLS13:tls13"],
+    size = "small",
+)
+
+lean_test(
+    name = "peer_uri_test",
+    srcs = ["PeerURITest.lean"],
+    deps = ["//TLS13:tls13", "//HaclStar:haclstar"],
+    args = ["$(rootpath :Fixtures/URI/url-parse.tsv)"],
+    data = ["Fixtures/URI/url-parse.tsv"],
+    size = "small",
+)
+
+lean_test(
+    name = "peer_trust_test",
+    srcs = ["PeerTrustTest.lean"],
+    deps = ["//Tls:engine"],
+    data = glob(["Fixtures/Chain/*.pem"]),
+    size = "small",
+)
+
+lean_test(
+    name = "peer_policies_test",
+    srcs = ["PeerPoliciesTest.lean"],
+    deps = ["//Tls:engine"],
+    args = ["$(rootpath :Fixtures/Policies/policy_root.pem)"],
+    data = glob(["Fixtures/Policies/*.pem"]),
+    size = "small",
+)
+
+lean_test(
     name = "aes_gcm_test",
     srcs = ["AesGcmTest.lean"],
     deps = ["//HaclStar:haclstar"],
@@ -151,22 +279,26 @@ lean_test(
         "@hacl//:force_scalar": {"TLS13_TEST_FORCE_SCALAR": "1"},
         "//conditions:default": {},
     }),
+    size = "small",
 )
 
 lean_test(
     name = "rsa_test",
     srcs = ["RsaTest.lean"],
     deps = ["//HaclStar:haclstar"],
+    size = "small",
 )
 
 lean_test(
     name = "nist_ec_test",
     srcs = ["NistEcTest.lean"],
     deps = ["//HaclStar:haclstar"],
+    size = "small",
 )
 
 lean_test(
     name = "mlkem768_test",
     srcs = ["Mlkem768Test.lean"],
     deps = ["//HaclStar:haclstar"],
+    size = "small",
 )

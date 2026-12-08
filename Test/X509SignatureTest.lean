@@ -10,6 +10,10 @@ OpenSSL, RFC 8032, and malformed-encoding tests for signature verification.
 
 open TLS13.X509
 
+private def resolveFixture (path : String) : IO String := do
+  if ← System.FilePath.pathExists path then pure path
+  else pure ("../tls13-lean+/" ++ path)
+
 private def hexDigitValue? (char : Char) : Option UInt8 :=
   if '0' ≤ char ∧ char ≤ '9' then
     some (UInt8.ofNat (char.toNat - '0'.toNat))
@@ -514,10 +518,10 @@ def main : IO Unit := do
   testEd25519RFC8032
   testPSSParameterParsing
 
-  let rsa ← readCertificate "Test/Fixtures/X509/rsa2048.pem"
-  let p256 ← readCertificate "Test/Fixtures/X509/p256.pem"
-  let ed25519 ← readCertificate "Test/Fixtures/X509/ed25519.pem"
-  let pss ← readCertificate "Test/Fixtures/Signature/rsa-pss.pem"
+  let rsa ← readCertificate (← resolveFixture "Test/Fixtures/X509/rsa2048.pem")
+  let p256 ← readCertificate (← resolveFixture "Test/Fixtures/X509/p256.pem")
+  let ed25519 ← readCertificate (← resolveFixture "Test/Fixtures/X509/ed25519.pem")
+  let pss ← readCertificate (← resolveFixture "Test/Fixtures/Signature/rsa-pss.pem")
 
   testCertificateVerifySchemeCompatibility rsa p256 ed25519 pss
   checkCertificateSignature "RSA PKCS#1 v1.5" rsa

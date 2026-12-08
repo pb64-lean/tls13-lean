@@ -4,12 +4,14 @@ public import TLS13.X509.Hostname
 import all TLS13.X509.Hostname
 import Std.Tactic
 
+set_option backward.do.legacy true
+
 public section
 
 namespace TLS13.X509.Hostname
 
 /-- Remove the optional final root-label separator from a DNS reference. -/
-def normalizedDNSName (host : String) : String :=
+noncomputable def normalizedDNSName (host : String) : String :=
   let bytes := host.toUTF8
   if bytes.get! (bytes.size - 1) == 0x2e then
     String.fromUTF8! (bytes.extract 0 (bytes.size - 1))

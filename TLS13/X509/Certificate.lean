@@ -3,6 +3,10 @@ module
 public import TLS13.X509.DER
 public import TLS13.X509.PEM
 public import TLS13.X509.Time
+public import TLS13.X509.PeerNames
+public import TLS13.X509.PeerPolicies
+public import HaclStar.ECDSA
+import all TLS13.X509.OID
 
 set_option backward.do.legacy true
 
@@ -39,7 +43,12 @@ def sha256WithRSAEncryption : OID := { arcs := #[1, 2, 840, 113549, 1, 1, 11] }
 def sha256 : OID := { arcs := #[2, 16, 840, 1, 101, 3, 4, 2, 1] }
 def ecPublicKey : OID := { arcs := #[1, 2, 840, 10045, 2, 1] }
 def prime256v1 : OID := { arcs := #[1, 2, 840, 10045, 3, 1, 7] }
+def secp224r1 : OID := { arcs := #[1, 3, 132, 0, 33] }
+def secp384r1 : OID := { arcs := #[1, 3, 132, 0, 34] }
+def secp521r1 : OID := { arcs := #[1, 3, 132, 0, 35] }
 def ecdsaWithSha256 : OID := { arcs := #[1, 2, 840, 10045, 4, 3, 2] }
+def ecdsaWithSha384 : OID := { arcs := #[1, 2, 840, 10045, 4, 3, 3] }
+def ecdsaWithSha512 : OID := { arcs := #[1, 2, 840, 10045, 4, 3, 4] }
 def ed25519 : OID := { arcs := #[1, 3, 101, 112] }
 
 end OID
@@ -73,6 +82,14 @@ structure NameAttribute where
   text : Option String
   deriving BEq, Inhabited
 
+
+/-- Raw Go Name string bytes for application identity. T61String is deliberately
+not UTF-8 normalized before policy lookup or parent-user construction. -/
+def NameAttribute.peerTextBytes (attr : NameAttribute) : ByteArray :=
+  if attr.value.tag == {tagClass := .universal, constructed := false, number := 20} then
+    attr.value.contents
+  else attr.text.map String.toUTF8 |>.getD .empty
+
 structure RelativeDistinguishedName where
   attributes : Array NameAttribute
   deriving BEq, Inhabited
@@ -97,8 +114,13 @@ structure RSAPublicKey where
 /-- Public-key algorithms supported by the TLS certificate verifier. -/
 inductive PublicKey where
   | rsa (key : RSAPublicKey)
+  | p224 (point : ByteArray)
   | p256 (point : ByteArray)
+  | p384 (point : ByteArray)
+  | p521 (point : ByteArray)
   | ed25519 (key : ByteArray)
+  /-- Parsed non-leaf key family unsupported for TLS CertificateVerify. -/
+  | unsupported
   deriving BEq, Inhabited
 
 structure SubjectPublicKeyInfo where
@@ -110,6 +132,9 @@ structure SubjectPublicKeyInfo where
 structure SubjectAltName where
   dnsNames : Array String
   ipAddresses : Array ByteArray
+  emailAddresses : Array String := #[]
+  uris : Array String := #[]
+  rawValue : ByteArray := .empty
   deriving BEq, Inhabited
 
 structure BasicConstraints where
@@ -151,6 +176,9 @@ structure Extensions where
   keyUsage : Option (ParsedExtension KeyUsage) := none
   extendedKeyUsage : Option (ParsedExtension (Array OID)) := none
   unhandled : Array RawExtension := #[]
+  /-- Exact receiving extensions, including recognized values, for the separate
+  application trust verifier. Strict decoding leaves this collection empty. -/
+  peerRaw : Array RawExtension := #[]
   deriving BEq, Inhabited
 
 structure TBSCertificate where
@@ -345,9 +373,12 @@ private def parseAlgorithmIdentifier (value : DER.TLV) :
 
 private def validateSignatureAlgorithm (algorithm : AlgorithmIdentifier) :
     Except String Unit := do
-  if algorithm.oid == OID.ecdsaWithSha256 then
+  if algorithm.oid == OID.ecdsaWithSha256 || algorithm.oid == OID.ecdsaWithSha384 ||
+      algorithm.oid == OID.ecdsaWithSha512 then
     if algorithm.parameters.isSome then
-      throw "ecdsa-with-SHA256 AlgorithmIdentifier parameters must be absent"
+      let name := if algorithm.oid == OID.ecdsaWithSha256 then "ecdsa-with-SHA256"
+        else if algorithm.oid == OID.ecdsaWithSha384 then "ecdsa-with-SHA384" else "ecdsa-with-SHA512"
+      throw s!"{name} AlgorithmIdentifier parameters must be absent"
   else if algorithm.oid == OID.ed25519 then
     if algorithm.parameters.isSome then
       throw "Ed25519 signature AlgorithmIdentifier parameters must be absent"
@@ -430,6 +461,36 @@ private def parseRsaPublicKey (bytes : ByteArray) : Except String RSAPublicKey :
     throw "RSA public exponent must be an odd integer at least 3"
   pure { modulus, exponent }
 
+/-- Decode the named-curve EC point used by the SPKI parser. This checks the
+wire representation; curve membership is checked by the cryptographic operation. -/
+def parseECPublicKey (curve : OID) (keyBytes : ByteArray) : Except String PublicKey := do
+  let named : HaclStar.ECDSA.Curve ←
+    if curve == OID.secp224r1 then pure .p224
+    else if curve == OID.prime256v1 then pure .p256
+    else if curve == OID.secp384r1 then pure .p384
+    else if curve == OID.secp521r1 then pure .p521
+    else throw s!"unsupported EC named curve {curve}"
+  unless HaclStar.ECDSA.validPointShape named keyBytes do
+    throw s!"{named.name} public key must be a {named.pointBytes}-byte uncompressed point"
+  pure (match named with
+    | .p224 => .p224 keyBytes
+    | .p256 => .p256 keyBytes
+    | .p384 => .p384 keyBytes
+    | .p521 => .p521 keyBytes)
+
+theorem parseECPublicKey_p224 (bytes : ByteArray) :
+    parseECPublicKey OID.secp224r1 bytes = .ok (.p224 bytes) ↔
+      HaclStar.ECDSA.validPointShape .p224 bytes = true := by
+  have same : (OID.secp224r1 == OID.secp224r1) = true := by decide
+  simp only [parseECPublicKey, same, ite_true, pure_bind]
+  split
+  · constructor
+    · intro _; assumption
+    · intro _; rfl
+  · constructor
+    · intro impossible; cases impossible
+    · intro valid; contradiction
+
 private def parseSubjectPublicKeyInfo (value : DER.TLV) :
     Except String SubjectPublicKeyInfo := do
   value.requireTag DER.Tag.sequence "SubjectPublicKeyInfo"
@@ -455,11 +516,7 @@ private def parseSubjectPublicKeyInfo (value : DER.TLV) :
       let some parameters := algorithm.parameters
         | throw "id-ecPublicKey parameters must name a curve"
       let curve ← parameters.asOID
-      unless curve == OID.prime256v1 do
-        throw s!"unsupported EC named curve {curve}"
-      unless keyBytes.size == 65 && keyBytes.get! 0 == 0x04 do
-        throw "P-256 public key must be a 65-byte uncompressed point"
-      pure (.p256 keyBytes)
+      parseECPublicKey curve keyBytes
     else if algorithm.oid == OID.ed25519 then
       if algorithm.parameters.isSome then
         throw "Ed25519 AlgorithmIdentifier parameters must be absent"
@@ -785,6 +842,367 @@ def decode (bytes : ByteArray) : Except String Certificate := do
     signature
   }
 
+/-- Parse names as the receiving X.509 parser does: empty/long common names,
+empty RDNs, and source-order sets are permitted. Every attribute is a supported
+ASN.1 string, irrespective of its OID. The original TLV remains retained. -/
+private def parsePeerName (value : DER.TLV) : Except String Name := do
+  value.requireTag DER.Tag.sequence "Name"
+  let mut reader := value.reader
+  let mut rdns := #[]
+  let mut commonNames := #[]
+  while !reader.atEnd do
+    let (rdn, next) ← reader.readTLV
+    rdn.requireTag DER.Tag.set "RelativeDistinguishedName"
+    let mut cursor := rdn.reader
+    let mut attributes := #[]
+    while !cursor.atEnd do
+      let (attributeValue, rest) ← cursor.readTLV
+      attributeValue.requireTag DER.Tag.sequence "AttributeTypeAndValue"
+      let (oidValue, fields) ← attributeValue.reader.readTLV
+      let oid ← oidValue.asOID
+      let (textValue, _) ← fields.readTLV
+      unless textValue.tag.tagClass == .universal && !textValue.tag.constructed do
+        throw "unsupported Name string type"
+      let text ← match textValue.tag.number with
+        | 20 => pure (PeerNames.decodeUTF8Replacing textValue.contents)
+        | 19 => do
+          for octet in textValue.contents do
+            unless isPrintableStringOctet octet || octet == 42 || octet == 38 do
+              throw "invalid PrintableString"
+          pure (String.fromUTF8! textValue.contents)
+        | 18 => do
+          for octet in textValue.contents do
+            unless (octet ≥ 48 && octet ≤ 57) || octet == 32 do
+              throw "invalid NumericString"
+          pure (String.fromUTF8! textValue.contents)
+        | 30 => do
+          let bytes := textValue.contents
+          unless bytes.size % 2 == 0 do throw "invalid BMPString"
+          let length := if bytes.size ≥ 2 && bytes.get! (bytes.size-1) == 0 &&
+              bytes.get! (bytes.size-2) == 0 then bytes.size-2 else bytes.size
+          let mut output := ""
+          let mut index := 0
+          while index < length do
+            let unit := (bytes.get! index).toNat * 256 + (bytes.get! (index+1)).toNat
+            index := index + 2
+            if unit ≥ 0xd800 && unit ≤ 0xdbff && index < length then
+              let nextUnit := (bytes.get! index).toNat * 256 + (bytes.get! (index+1)).toNat
+              if nextUnit ≥ 0xdc00 && nextUnit ≤ 0xdfff then
+                output := output.push (Char.ofNat (0x10000 + (unit-0xd800)*1024 + nextUnit-0xdc00))
+                index := index + 2
+              else output := output.push '�'
+            else if unit ≥ 0xd800 && unit ≤ 0xdfff then output := output.push '�'
+            else output := output.push (Char.ofNat unit)
+          pure output
+        | 12 | 22 => do
+          let some text ← decodeNameText textValue | throw "invalid Name string"
+          pure text
+        | _ => throw "unsupported Name string type"
+      if oid == OID.commonName then commonNames := commonNames.push text
+      attributes := attributes.push {oid, value := textValue, text := some text}
+      cursor := rest
+    rdns := rdns.push {attributes}
+    reader := next
+  pure {encoded := value.encoded, rdns, commonNames}
+
+/-- ASN.1 BIT STRING.RightAlign, retaining non-octet-aligned encodings accepted
+by the receiving certificate parser. -/
+private def rightAlign (bits : BitString) : ByteArray := Id.run do
+  if bits.unusedBits == 0 then return bits.bytes
+  let mut output := ByteArray.empty
+  let mut previous : UInt8 := 0
+  for octet in bits.bytes do
+    output := output.push ((previous <<< UInt8.ofNat (8-bits.unusedBits)) |||
+      (octet >>> UInt8.ofNat bits.unusedBits))
+    previous := octet
+  return output
+
+private def parsePeerRSA (bytes : ByteArray) : Except String RSAPublicKey := do
+  let (value, _) ← ({bytes} : DER.Reader).readTLV
+  value.requireTag DER.Tag.sequence "RSAPublicKey"
+  let (n, reader) ← value.reader.readTLV
+  let (e, _) ← reader.readTLV
+  let modulus ← parseNonnegativeInteger n "RSA modulus" bytes.size
+  let exponent ← parseNonnegativeInteger e "RSA public exponent" 8
+  unless modulus > 0 && exponent > 0 && exponent ≤ 0x7fffffffffffffff do
+    throw "RSA modulus/exponent must be positive; exponent must fit a signed machine word"
+  pure {modulus, exponent}
+
+
+private def parsePeerAlgorithm (value : DER.TLV) : Except String AlgorithmIdentifier := do
+  value.requireTag DER.Tag.sequence "AlgorithmIdentifier"
+  let (oidValue, reader) ← value.reader.readTLV
+  let oid ← oidValue.asOID
+  let parameters ← if reader.atEnd then pure none else pure (some (← reader.readTLV).1)
+  return {oid, parameters, encoded := value.encoded}
+
+private def validatePeerAIA (extension : RawExtension) : Except String Unit := do
+  let (value, _) ← ({bytes := extension.valueDER} : DER.Reader).readTLV
+  value.requireTag DER.Tag.sequence "x509: invalid authority info access"
+  let mut reader := value.reader
+  while !reader.atEnd do
+    let (entry, next) ← reader.readTLV
+    entry.requireTag DER.Tag.sequence "x509: invalid authority info access"
+    let (method, _) ← entry.reader.readTLV
+    let _ ← method.asOID
+    reader := next
+
+private def validatePeerCRL (extension : RawExtension) : Except String Unit := do
+  let (value, _) ← ({bytes := extension.valueDER} : DER.Reader).readTLV
+  value.requireTag DER.Tag.sequence "x509: invalid CRL distribution points"
+  let mut reader := value.reader
+  while !reader.atEnd do
+    let (point, next) ← reader.readTLV
+    point.requireTag DER.Tag.sequence "x509: invalid CRL distribution point"
+    if !point.reader.atEnd then
+      let (name, _) ← point.reader.readTLV
+      if name.tag == contextTag 0 true then
+        let (full, _) ← name.reader.readTLV
+        full.requireTag (contextTag 0 true) "x509: invalid CRL distribution point"
+        let mut cursor := full.reader
+        while !cursor.atEnd do
+          let (uri, next) ← cursor.readTLV
+          if uri.tag != contextTag 6 false then break
+          cursor := next
+    reader := next
+
+private def parsePeerSPKI (value : DER.TLV) : Except String SubjectPublicKeyInfo := do
+  value.requireTag DER.Tag.sequence "SubjectPublicKeyInfo"
+  let (algorithmValue, reader) ← value.reader.readTLV
+  let algorithm ← parsePeerAlgorithm algorithmValue
+  let (keyValue, _) ← reader.readTLV
+  let keyBytes := rightAlign (← parseBitString keyValue "subjectPublicKey")
+  let key ←
+    if algorithm.oid == OID.rsaEncryption then do
+      let some parameters := algorithm.parameters | throw "RSA parameters must be NULL"
+      parseNull parameters "RSA parameters"
+      pure (.rsa (← parsePeerRSA keyBytes))
+    else if algorithm.oid == OID.ecPublicKey then do
+      let some parameters := algorithm.parameters | throw "EC parameters must name a curve"
+      let curve ← parameters.asOID
+      let key ← parseECPublicKey curve keyBytes
+      let named : HaclStar.ECDSA.Curve := match key with
+        | .p224 _ => .p224 | .p256 _ => .p256 | .p384 _ => .p384 | _ => .p521
+      unless HaclStar.ECDSA.validPoint named keyBytes do throw "EC point is not on the named curve"
+      pure key
+    else if algorithm.oid == OID.ed25519 then do
+      unless algorithm.parameters.isNone && keyBytes.size == 32 do
+        throw "invalid Ed25519 public key"
+      pure (.ed25519 keyBytes)
+    else if algorithm.oid == {arcs := #[1,2,840,10040,4,1]} then do
+      let (yValue, _) ← ({bytes := keyBytes} : DER.Reader).readTLV
+      let y ← parseNonnegativeInteger yValue "DSA public key" keyBytes.size
+      let some params := algorithm.parameters | throw "missing DSA parameters"
+      params.requireTag DER.Tag.sequence "DSA parameters"
+      let (pValue, r) ← params.reader.readTLV
+      let (qValue, r) ← r.readTLV
+      let (gValue, _) ← r.readTLV
+      let p ← parseNonnegativeInteger pValue "DSA p" params.contents.size
+      let q ← parseNonnegativeInteger qValue "DSA q" params.contents.size
+      let g ← parseNonnegativeInteger gValue "DSA g" params.contents.size
+      unless y > 0 && p > 0 && q > 0 && g > 0 do throw "nonpositive DSA parameter"
+      pure .unsupported
+    else pure .unsupported
+  pure {encoded := value.encoded, algorithm, key}
+
+
+private def peerHead (bytes : ByteArray) : Except String DER.TLV := do
+  return (← ({bytes} : DER.Reader).readTLV).1
+
+private def peerSignedInteger (value : DER.TLV) : Except String Int := do
+  checkIntegerEncoding value "x509: invalid INTEGER"
+  unless value.contents.size ≤ 8 do throw "x509: INTEGER overflows int"
+  let n := value.contents.foldl (fun n b => n*256 + b.toNat) 0
+  return if value.contents.get! 0 ≥ 128 then Int.ofNat n - Int.ofNat (256^value.contents.size) else Int.ofNat n
+
+private def parsePeerRawExtension (value : DER.TLV) : Except String RawExtension := do
+  value.requireTag DER.Tag.sequence "Extension"
+  let (oidValue, reader) ← value.reader.readTLV
+  let oid ← oidValue.asOID
+  let mut reader := reader
+  let mut critical := false
+  if !reader.atEnd then
+    let (value, next) ← reader.readTLV
+    if value.tag == DER.Tag.boolean then
+      critical ← parseBoolean value "Extension.critical"
+      reader := next
+  let (contents, _) ← reader.readTLV
+  contents.requireTag DER.Tag.octetString "Extension.extnValue"
+  return {oid, critical, valueDER := contents.contents, encoded := value.encoded}
+
+private def parsePeerSAN (extension : RawExtension) : Except String SubjectAltName := do
+  let value ← peerHead extension.valueDER
+  value.requireTag DER.Tag.sequence "x509: invalid subject alternative names"
+  let mut reader := value.reader
+  let mut result : SubjectAltName := {dnsNames := #[], ipAddresses := #[], rawValue := extension.valueDER}
+  while !reader.atEnd do
+    let (name, next) ← reader.readTLV
+    if name.tag.tagClass == .contextSpecific && !name.tag.constructed then
+      if name.tag.number == 7 then
+        unless name.contents.size == 4 || name.contents.size == 16 do
+          throw s!"x509: cannot parse IP address of length {name.contents.size}"
+        result := {result with ipAddresses := result.ipAddresses.push name.contents}
+      else if name.tag.number == 1 || name.tag.number == 2 || name.tag.number == 6 then
+        unless PeerNames.ascii name.contents do throw "x509: malformed SAN IA5String"
+        let text := String.fromUTF8! name.contents
+        if name.tag.number == 2 then
+          unless PeerNames.domainValid text do throw "x509: SAN dNSName is malformed"
+          result := {result with dnsNames := result.dnsNames.push text}
+        else if name.tag.number == 1 then
+          let some mailbox := PeerNames.mailbox? text | throw "x509: SAN rfc822Name is malformed"
+          unless PeerNames.domainValid mailbox.domain do throw "x509: SAN rfc822Name is malformed"
+          result := {result with emailAddresses := result.emailAddresses.push text}
+        else
+          let parsed ← (PeerURI.parse name.contents).mapError (fun error =>
+            s!"x509: cannot parse URI {PeerNames.quote text}: {PeerNames.decodeUTF8Replacing error.message}")
+          unless parsed.host.isEmpty || PeerNames.domainValidBytes parsed.host do
+            throw s!"x509: cannot parse URI {PeerNames.quote text}: %!s(<nil>)"
+          result := {result with uris := result.uris.push text}
+    reader := next
+  return result
+
+/-- The receiving extension grammar deliberately admits empty/duplicate EKUs,
+zero KeyUsage, explicit false defaults, and negative optional path lengths.
+The separate strict parser and its existing proof contracts are unchanged. -/
+private def parsePeerExtensions (value : DER.TLV) : Except String Extensions := do
+  value.requireTag DER.Tag.sequence "Extensions"
+  let mut reader := value.reader
+  let mut result : Extensions := {}
+  while !reader.atEnd do
+    let (raw, next) ← reader.readTLV
+    let extension ← parsePeerRawExtension raw
+    if result.peerRaw.any (fun prior => prior.oid == extension.oid) then
+      throw s!"x509: certificate contains duplicate extension with OID {extension.oid}"
+    result := {result with peerRaw := result.peerRaw.push extension}
+    let mut unhandled := false
+    if extension.oid == OID.subjectAltName then
+      let san ← parsePeerSAN extension
+      unhandled := san.dnsNames.isEmpty && san.ipAddresses.isEmpty && san.emailAddresses.isEmpty && san.uris.isEmpty
+      result := {result with subjectAltName := some {critical := extension.critical, value := san, encoded := extension.encoded}}
+    else if extension.oid == OID.basicConstraints then
+      let value ← peerHead extension.valueDER
+      value.requireTag DER.Tag.sequence "x509: invalid basic constraints"
+      let mut fields := value.reader
+      let mut ca := false
+      let mut pathLenConstraint := none
+      if !fields.atEnd then
+        let (value, next) ← fields.readTLV
+        if value.tag == DER.Tag.boolean then
+          ca ← parseBoolean value "x509: invalid basic constraints"
+          fields := next
+      if !fields.atEnd then
+        let (value, _) ← fields.readTLV
+        if value.tag == DER.Tag.integer then
+          let n ← peerSignedInteger value
+          if n ≥ 0 then pathLenConstraint := some n.toNat
+      result := {result with basicConstraints := some {critical := extension.critical, value := {ca, pathLenConstraint}, encoded := extension.encoded}}
+    else if extension.oid == OID.keyUsage then
+      let bits ← parseBitString (← peerHead extension.valueDER) "x509: invalid key usage"
+      let usage : KeyUsage := {
+        digitalSignature := keyUsageBit bits.bytes 0, contentCommitment := keyUsageBit bits.bytes 1,
+        keyEncipherment := keyUsageBit bits.bytes 2, dataEncipherment := keyUsageBit bits.bytes 3,
+        keyAgreement := keyUsageBit bits.bytes 4, keyCertSign := keyUsageBit bits.bytes 5,
+        cRLSign := keyUsageBit bits.bytes 6, encipherOnly := keyUsageBit bits.bytes 7,
+        decipherOnly := keyUsageBit bits.bytes 8}
+      result := {result with keyUsage := some {critical := extension.critical, value := usage, encoded := extension.encoded}}
+    else if extension.oid == OID.extendedKeyUsage then
+      let value ← peerHead extension.valueDER
+      value.requireTag DER.Tag.sequence "x509: invalid extended key usages"
+      let mut fields := value.reader
+      let mut values := #[]
+      while !fields.atEnd do
+        let (value, next) ← fields.readTLV
+        values := values.push (← value.asOID)
+        fields := next
+      result := {result with extendedKeyUsage := some {critical := extension.critical, value := values, encoded := extension.encoded}}
+    else if extension.oid == OID.subjectKeyIdentifier then
+      if extension.critical then throw "x509: subject key identifier incorrectly marked critical"
+      (← peerHead extension.valueDER).requireTag DER.Tag.octetString "x509: invalid subject key identifier"
+    else if extension.oid == OID.authorityKeyIdentifier then
+      if extension.critical then throw "x509: authority key identifier incorrectly marked critical"
+      (← peerHead extension.valueDER).requireTag DER.Tag.sequence "x509: invalid authority key identifier"
+    else if extension.oid == {arcs := #[2,5,29,30]} then
+      unhandled := (← PeerNames.parseConstraints extension.valueDER).unhandled
+    else if extension.oid == {arcs := #[2,5,29,32]} || extension.oid == {arcs := #[2,5,29,33]} ||
+        extension.oid == {arcs := #[2,5,29,36]} || extension.oid == {arcs := #[2,5,29,54]} then
+      let _ ← PeerPolicies.parse #[(extension.oid,extension.valueDER)]
+    else if extension.oid == {arcs := #[2,5,29,31]} then
+      validatePeerCRL extension
+    else if extension.oid == {arcs := #[1,3,6,1,5,5,7,1,1]} then
+      if extension.critical then throw "x509: authority info access incorrectly marked critical"
+      validatePeerAIA extension
+    else unhandled := true
+    if unhandled then result := {result with unhandled := result.unhandled.push extension}
+    reader := next
+  return result
+
+private def parsePeerValidity (value : DER.TLV) : Except String Validity := do
+  value.requireTag DER.Tag.sequence "Validity"
+  let (before, reader) ← value.reader.readTLV
+  let (after, _) ← reader.readTLV
+  return {notBefore := ← Time.parsePeer before, notAfter := ← Time.parsePeer after}
+
+private def parsePeerTBSCertificate (value : DER.TLV) : Except String TBSCertificate := do
+  value.requireTag DER.Tag.sequence "TBSCertificate"
+  let (first, reader) ← value.reader.readTLV
+  let (version, serial, reader) ←
+    if first.tag == contextTag 0 true then do
+      let (versionValue, rest) ← first.reader.readTLV
+      rest.requireEnd "version"
+      let number ← parseNonnegativeInteger versionValue "version" 1
+      let version ← match number with
+        | 0 => pure Version.v1 | 1 => pure .v2 | 2 => pure .v3
+        | _ => throw "unsupported certificate version"
+      let (serial, reader) ← reader.readTLV
+      pure (version, serial, reader)
+    else pure (.v1, first, reader)
+  let serialNumber ← parseNonnegativeInteger serial "serial number" value.contents.size
+  let (signature, reader) ← reader.readTLV
+  let signatureAlgorithm ← parsePeerAlgorithm signature
+  let (issuer, reader) ← reader.readTLV
+  let issuer ← parsePeerName issuer
+  let (validity, reader) ← reader.readTLV
+  let validity ← parsePeerValidity validity
+  let (subject, reader) ← reader.readTLV
+  let subject ← parsePeerName subject
+  let (spki, reader) ← reader.readTLV
+  let subjectPublicKeyInfo ← parsePeerSPKI spki
+  let mut cursor := reader
+  let mut extensions : Extensions := {}
+  if version != .v1 then
+    for tag in [1,2] do
+      if !cursor.atEnd then
+        let (field, next) ← cursor.readTLV
+        if field.tag == contextTag tag false then cursor := next
+    if version == .v3 && !cursor.atEnd then
+      let (field, _) ← cursor.readTLV
+      if field.tag == contextTag 3 true then
+        let (sequence, _) ← field.reader.readTLV
+        extensions ← parsePeerExtensions sequence
+  pure {
+    encoded := value.encoded
+    version, serialNumber, signatureAlgorithm, issuer, validity, subject, subjectPublicKeyInfo
+    issuerUniqueID := none
+    subjectUniqueID := none
+    extensions
+  }
+
+/-- Receiving certificate parsing deliberately does not impose trust, time,
+EKU, subject-name length, or signature-algorithm verification policy. The strong
+PKIX parser above retains its separate stricter rules. -/
+def decodePeer (bytes : ByteArray) : Except String Certificate := do
+  let value ← DER.decode bytes
+  value.requireTag DER.Tag.sequence "Certificate"
+  let (tbs, reader) ← value.reader.readTLV
+  let tbsCertificate ← parsePeerTBSCertificate tbs
+  let (algorithm, reader) ← reader.readTLV
+  let signatureAlgorithm ← parsePeerAlgorithm algorithm
+  unless signatureAlgorithm.encoded == tbsCertificate.signatureAlgorithm.encoded do
+    throw "certificate signature algorithms do not match"
+  let (signature, _) ← reader.readTLV
+  let signature := rightAlign (← parseBitString signature "signature")
+  pure {encoded := bytes, tbsCertificate, signatureAlgorithm, signature}
+
 /-- Decode every exact `CERTIFICATE` block in a PEM bundle. -/
 def decodePEM (text : String) : Except String (Array Certificate) := do
   let certificates ← PEM.decodeCertificates text
@@ -949,6 +1367,27 @@ theorem decode_tbs_encoded {bytes : ByteArray} {cert : Certificate}
     · rw [htbs]
       exact DER.readTLV_encoded_decode hread
     · rw [htbs]
+
+
+/-- Receiving decoding retains the original peer DER, independent of parser
+compatibility rules and application trust policy. -/
+theorem decodePeer_encoded {bytes : ByteArray} {certificate : Certificate}
+    (accepted : decodePeer bytes = .ok certificate) : certificate.encoded = bytes := by
+  unfold decodePeer at accepted
+  obtain ⟨_, _, accepted⟩ := bind_ok_ex accepted
+  obtain ⟨_, _, accepted⟩ := bind_ok_ex accepted
+  obtain ⟨_, _, accepted⟩ := bind_ok_ex accepted
+  obtain ⟨_, _, accepted⟩ := bind_ok_ex accepted
+  obtain ⟨_, _, accepted⟩ := bind_ok_ex accepted
+  obtain ⟨_, _, accepted⟩ := bind_ok_ex accepted
+  obtain ⟨_, accepted⟩ | ⟨_, accepted⟩ := ite_ok_cases accepted
+  · obtain ⟨_, _, accepted⟩ := bind_ok_ex accepted
+    obtain ⟨_, _, accepted⟩ := bind_ok_ex accepted
+    obtain ⟨_, _, accepted⟩ := bind_ok_ex accepted
+    have equal := pure_eq_ok accepted
+    rw [← equal]
+  · obtain ⟨_, impossible, _⟩ := bind_ok_ex accepted
+    cases impossible
 
 end Certificate
 end X509

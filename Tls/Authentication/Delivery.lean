@@ -1,10 +1,12 @@
 module
 
-public import HaclStar.Model
+public import Tls.Authentication.Primitives
 public import Tls.Record.Authentication
 public import Tls.Client.Authentication
 public import Tls.Server.Authentication
 import all Tls.Record.Authentication
+
+set_option backward.do.legacy true
 
 public section
 
@@ -42,16 +44,17 @@ def ModelQueryIntegrity (model : HaclStar.Model) (history : List Record.Encrypti
     (secretKey : ByteArray → Prop) (queries : List (Record.TrafficKeys × Record.RawRecord)) : Prop :=
   ∀ keys record, (keys, record) ∈ queries → secretKey keys.key →
     ∀ nonce inner, keys.nonce = .ok nonce →
-      model.decrypt keys.key nonce record.header record.fragment = some inner →
+      model.decryptFor keys.suite keys.key nonce record.header record.fragment = some inner →
       ∃ event ∈ history, event.key = keys.key ∧ event.nonce = nonce ∧
-        event.header = record.header ∧ event.inner = inner ∧ event.ciphertext = record.fragment
+        event.header = record.header ∧ event.inner = inner ∧ event.ciphertext = record.fragment ∧
+        event.suite = keys.suite
 
 theorem model_query_integrity {model : HaclStar.Model} (ffi : model.Corresponds)
     {history : List Record.Encryption} {secretKey : ByteArray → Prop}
     {queries : List (Record.TrafficKeys × Record.RawRecord)}
     (integrity : ModelQueryIntegrity model history secretKey queries) :
     Record.QueryIntegrity history secretKey queries := by
-  simpa only [ModelQueryIntegrity, Record.QueryIntegrity, ffi.decrypt] using integrity
+  simpa only [ModelQueryIntegrity, Record.QueryIntegrity, HaclStar.Model.decryptFor_corresponds ffi] using integrity
 
 /-- Exact origin of a successfully opened application's bytes. The identity
 comes from finite, non-colliding key registrations; the bytes come from AEAD
@@ -72,12 +75,12 @@ theorem record_has_peer_origin {model : HaclStar.Model} (ffi : model.Corresponds
       event.session = identity.session ∧ event.epoch = identity.epoch ∧
       event.key = keys.key ∧ keys.nonce = .ok event.nonce ∧ event.header = record.header ∧
       event.ciphertext = record.fragment ∧
-      model.encrypt event.key event.nonce event.header event.inner = event.ciphertext ∧
+      model.encryptFor event.suite event.key event.nonce event.header event.inner = event.ciphertext ∧
       Record.findInnerContentType event.inner = some position ∧
       Record.ContentType.ofUInt8? (event.inner.get! position) = some plaintext.contentType ∧
       plaintext.fragment = event.inner.extract 0 position ∧
-      plaintext.paddingLength = event.inner.size - position - 1 := by
-  obtain ⟨event, member, position, key, nonce, header, ciphertext, found, decoded, fragment, padding⟩ :=
+      plaintext.paddingLength = event.inner.size - position - 1 ∧ event.suite = keys.suite := by
+  obtain ⟨event, member, position, key, nonce, header, ciphertext, found, decoded, fragment, padding, suite⟩ :=
     Record.open_has_encryption_origin keys next record plaintext history secretKey queries
       (model_query_integrity ffi integrity) queried secret opened
   have same : encryptionIdentity event = identity :=
@@ -87,7 +90,7 @@ theorem record_has_peer_origin {model : HaclStar.Model} (ffi : model.Corresponds
   have session := congrArg EpochIdentity.session same
   have epoch := congrArg EpochIdentity.epoch same
   exact ⟨event, member, position, principal, role, session, epoch, key, nonce, header, ciphertext,
-    by simpa only [ffi.encrypt] using event.encrypted, found, decoded, fragment, padding⟩
+    by simpa only [HaclStar.Model.encryptFor_corresponds ffi] using event.encrypted, found, decoded, fragment, padding, suite⟩
 
 /-- The finite cryptographic context for one actual receive query. All
 credentials, session registrations, and prior history are caller-owned. -/
@@ -113,18 +116,18 @@ def ApplicationOrigin (history : List Record.Encryption) (identity : EpochIdenti
     event.ciphertext = record.fragment ∧
     Record.findInnerContentType event.inner = some position ∧
     Record.ContentType.ofUInt8? (event.inner.get! position) = some .applicationData ∧
-    bytes = event.inner.extract 0 position
+    bytes = event.inner.extract 0 position ∧ event.suite = keys.suite
 
 theorem client_delivery_origin {config : Client.Config} (delivery : Client.Delivery config)
     {model : HaclStar.Model} (ffi : model.Corresponds) {identity : EpochIdentity}
     (context : ReadContext model identity delivery.keys delivery.record) :
     ApplicationOrigin context.prior identity delivery.keys delivery.record delivery.plaintext.fragment := by
   obtain ⟨event, member, position, principal, role, session, epoch, key, nonce, header, ciphertext,
-    _, found, decoded, fragment, _⟩ := record_has_peer_origin ffi context.integrity
+    _, found, decoded, fragment, _, suite⟩ := record_has_peer_origin ffi context.integrity
       context.separated context.registered context.receiving context.queried context.secret delivery.opened
   rw [delivery.application] at decoded
   exact ⟨event, member, position, principal, role, session, epoch, key, nonce, header, ciphertext,
-    found, decoded, fragment⟩
+    found, decoded, fragment, suite⟩
 
 /-- An arbitrary fragmented run produces an ordered list of actual reads.
 Each read has its own authenticated handshake and receive-key lineage; a
@@ -152,11 +155,11 @@ theorem server_delivery_origin {config : Server.Config}
     (context : ReadContext model identity delivery.keys delivery.record) :
     ApplicationOrigin context.prior identity delivery.keys delivery.record delivery.plaintext.fragment := by
   obtain ⟨event, member, position, principal, role, session, epoch, key, nonce, header, ciphertext,
-    _, found, decoded, fragment, _⟩ := record_has_peer_origin ffi context.integrity
+    _, found, decoded, fragment, _, suite⟩ := record_has_peer_origin ffi context.integrity
       context.separated context.registered context.receiving context.queried context.secret delivery.opened
   rw [delivery.application] at decoded
   exact ⟨event, member, position, principal, role, session, epoch, key, nonce, header, ciphertext,
-    found, decoded, fragment⟩
+    found, decoded, fragment, suite⟩
 
 theorem server_run_authenticated_delivery {config : Server.Config} {out : Server.Output}
     {ops : List Server.Op} (executed : Server.run (Server.start config) ops = .ok out) :

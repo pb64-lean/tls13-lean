@@ -8,7 +8,7 @@ set_option backward.do.legacy true
 public section
 
 /-!
-Pure-Lean RSA signature verification for SHA-256.
+Pure-Lean RSA signature verification and PSS encoding for SHA-256/384/512.
 
 All operands are public, so these routines deliberately optimize for clear,
 exact RFC 8017 validation rather than constant-time execution. Lean `Nat`
@@ -20,9 +20,23 @@ namespace TLS13
 namespace X509
 namespace RSA
 
+inductive Hash where
+  | sha256 | sha384 | sha512
+  deriving Repr, BEq, DecidableEq, Inhabited
+
+def Hash.length : Hash → Nat
+  | .sha256 => 32 | .sha384 => 48 | .sha512 => 64
+
+def Hash.digest : Hash → ByteArray → ByteArray
+  | .sha256 => HaclStar.sha256
+  | .sha384 => HaclStar.sha384
+  | .sha512 => HaclStar.sha512
+
 inductive Scheme where
   | pkcs1v15Sha256
   | pssSha256 (saltLength : Nat)
+  | pssSha384 (saltLength : Nat)
+  | pssSha512 (saltLength : Nat)
   deriving Repr, BEq, DecidableEq
 
 /-- RFC 8017 OS2IP: big-endian octets to a nonnegative integer. -/
@@ -118,22 +132,24 @@ def emsaPKCS1v15Sha256 (digest encoded : ByteArray) : Bool :=
   | .ok expected => encoded == expected
   | .error _ => false
 
-/-- MGF1 with SHA-256. -/
-def mgf1Sha256 (seed : ByteArray) (maskLength : Nat) :
+/-- MGF1 with the same hash used for the PSS message digest. -/
+def mgf1 (hash : Hash) (seed : ByteArray) (maskLength : Nat) :
     Except String ByteArray := do
-  let maximumLength : Nat := 0x100000000 * HaclStar.sha256DigestLen
+  let maximumLength : Nat := 0x100000000 * hash.length
   if maskLength > maximumLength then
     throw "MGF1 mask length exceeds the four-octet counter space"
   let blockCount :=
-    (maskLength + HaclStar.sha256DigestLen - 1) / HaclStar.sha256DigestLen
+    (maskLength + hash.length - 1) / hash.length
   let mut output := ByteArray.empty
   for counter in [0:blockCount] do
     let counterBytes ← i2osp counter 4
-    let digest := HaclStar.sha256 (seed ++ counterBytes)
-    if digest.size != HaclStar.sha256DigestLen then
-      throw "HACL SHA-256 returned an unexpected digest length"
+    let digest := hash.digest (seed ++ counterBytes)
+    if digest.size != hash.length then
+      throw "HACL RSA hash returned an unexpected digest length"
     output := output ++ digest
   pure (output.extract 0 maskLength)
+
+def mgf1Sha256 := mgf1 .sha256
 
 private def xorBytes (left right : ByteArray) : Option ByteArray := Id.run do
   if left.size != right.size then
@@ -143,25 +159,25 @@ private def xorBytes (left right : ByteArray) : Option ByteArray := Id.run do
     output := output.push (left.get! index ^^^ right.get! index)
   return some output
 
-/-- RFC 8017 EMSA-PSS-VERIFY specialized to SHA-256 and MGF1-SHA256.
+/-- RFC 8017 EMSA-PSS-VERIFY with the selected hash and matching MGF1.
 `saltLength` is an explicit policy input; it is never inferred from the
 encoded message. -/
-def emsaPSSSha256
+def emsaPSS (hash : Hash)
     (digest encoded : ByteArray) (encodedBits saltLength : Nat) : Bool := Id.run do
-  if digest.size != HaclStar.sha256DigestLen then
+  if digest.size != hash.length then
     return false
   let encodedLength := (encodedBits + 7) / 8
   if encoded.size != encodedLength then
     return false
-  if encodedLength < HaclStar.sha256DigestLen + saltLength + 2 then
+  if encodedLength < hash.length + saltLength + 2 then
     return false
   if encoded.get! (encodedLength - 1) != 0xbc then
     return false
 
-  let dataBlockLength := encodedLength - HaclStar.sha256DigestLen - 1
+  let dataBlockLength := encodedLength - hash.length - 1
   let maskedDataBlock := encoded.extract 0 dataBlockLength
   let encodedHash :=
-    encoded.extract dataBlockLength (dataBlockLength + HaclStar.sha256DigestLen)
+    encoded.extract dataBlockLength (dataBlockLength + hash.length)
   let unusedTopBits := encodedLength * 8 - encodedBits
   if unusedTopBits > 7 then
     return false
@@ -170,7 +186,7 @@ def emsaPSSSha256
     return false
 
   let some dataBlockMask :=
-    (match mgf1Sha256 encodedHash dataBlockLength with
+    (match mgf1 hash encodedHash dataBlockLength with
     | .ok mask => some mask
     | .error _ => none)
     | return false
@@ -179,7 +195,7 @@ def emsaPSSSha256
   let dataBlock :=
     dataBlock.set! 0 (dataBlock.get! 0 &&& allowedFirstOctet)
   let paddingLength :=
-    encodedLength - HaclStar.sha256DigestLen - saltLength - 2
+    encodedLength - hash.length - saltLength - 2
   for index in [0:paddingLength] do
     if dataBlock.get! index != 0 then
       return false
@@ -190,16 +206,40 @@ def emsaPSSSha256
     return false
 
   let eightZeros := ByteArray.mk (Array.replicate 8 0)
-  let recomputedHash := HaclStar.sha256 ((eightZeros ++ digest) ++ salt)
-  return recomputedHash.size == HaclStar.sha256DigestLen &&
+  let recomputedHash := hash.digest ((eightZeros ++ digest) ++ salt)
+  return recomputedHash.size == hash.length &&
     recomputedHash == encodedHash
 
-/-- Verify an RSA signature over an already computed SHA-256 digest. -/
+def emsaPSSSha256 := emsaPSS .sha256
+
+/-- TLS uses a salt of exactly the selected digest width. The final executable
+verifier check makes publication conditional on the actual encoded block. -/
+def encodePSS (hash : Hash) (digest salt : ByteArray) (encodedBits : Nat) :
+    Except String ByteArray := do
+  unless digest.size == hash.length do throw "RSA digest width mismatch"
+  unless salt.size == hash.length do throw "RSA salt width mismatch"
+  let encodedLength := (encodedBits + 7) / 8
+  unless encodedLength ≥ hash.length * 2 + 2 do throw "RSA modulus is too short for PSS"
+  let unusedTopBits := encodedLength * 8 - encodedBits
+  unless unusedTopBits ≤ 7 do throw "RSA encoded bit length is invalid"
+  let padding := ByteArray.mk (Array.replicate (encodedLength - hash.length * 2 - 2) 0)
+  let dataBlock := padding.push 1 ++ salt
+  let digestInput := ByteArray.mk (Array.replicate 8 0) ++ digest ++ salt
+  let encodedHash := hash.digest digestInput
+  unless encodedHash.size == hash.length do throw "RSA hash width mismatch"
+  let mask ← mgf1 hash encodedHash dataBlock.size
+  let some masked := xorBytes dataBlock mask | throw "RSA mask width mismatch"
+  let masked := masked.set! 0 (masked.get! 0 &&& UInt8.ofNat (0xff >>> unusedTopBits))
+  let encoded := (masked ++ encodedHash).push 0xbc
+  unless encoded.size == encodedLength do throw "RSA encoded width mismatch"
+  unless emsaPSS hash digest encoded encodedBits hash.length do
+    throw "RSA PSS encoding did not verify"
+  return encoded
+
+/-- Verify an RSA signature over an already computed digest. -/
 def verifyDigest
     (key : RSAPublicKey) (scheme : Scheme)
     (digest signature : ByteArray) : Bool := Id.run do
-  if digest.size != HaclStar.sha256DigestLen then
-    return false
   let some representative := recoverRepresentative key signature
     | return false
   match scheme with
@@ -210,7 +250,11 @@ def verifyDigest
       | .error _ => none)
       | return false
     return emsaPKCS1v15Sha256 digest encoded
-  | .pssSha256 saltLength =>
+  | .pssSha256 saltLength | .pssSha384 saltLength | .pssSha512 saltLength =>
+    let hash := match scheme with
+      | .pssSha384 _ => Hash.sha384
+      | .pssSha512 _ => Hash.sha512
+      | _ => Hash.sha256
     let encodedBits := representative.modulusBits - 1
     let encodedLength := (encodedBits + 7) / 8
     let some encoded :=
@@ -218,13 +262,91 @@ def verifyDigest
       | .ok bytes => some bytes
       | .error _ => none)
       | return false
-    return emsaPSSSha256 digest encoded encodedBits saltLength
+    return emsaPSS hash digest encoded encodedBits saltLength
 
-/-- Verify an RSA SHA-256 signature over `message`. -/
+/-- Verify an RSA signature over `message` using its own selected hash. -/
 def verify
     (key : RSAPublicKey) (scheme : Scheme)
     (message signature : ByteArray) : Bool :=
-  verifyDigest key scheme (HaclStar.sha256 message) signature
+  let hash := match scheme with
+    | .pssSha384 _ => Hash.sha384
+    | .pssSha512 _ => Hash.sha512
+    | _ => Hash.sha256
+  verifyDigest key scheme (hash.digest message) signature
+
+/-- The receiving PKCS#1 digest algorithms. SHA-1 is supplied by the caller;
+this module never introduces a SHA-1 X.509 verification path. -/
+inductive PeerHash where
+  | sha1 | sha256 | sha384 | sha512
+  deriving Repr, BEq, DecidableEq, Inhabited
+
+def PeerHash.length : PeerHash → Nat
+  | .sha1 => 20 | .sha256 => 32 | .sha384 => 48 | .sha512 => 64
+
+def PeerHash.prefix : PeerHash → ByteArray
+  | .sha1 => ByteArray.mk #[0x30,0x21,0x30,0x09,0x06,0x05,0x2b,0x0e,0x03,0x02,0x1a,0x05,0x00,0x04,0x14]
+  | .sha256 => sha256DigestInfoPrefix
+  | .sha384 => ByteArray.mk #[0x30,0x41,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x02,0x05,0x00,0x04,0x30]
+  | .sha512 => ByteArray.mk #[0x30,0x51,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x03,0x05,0x00,0x04,0x40]
+
+def encodePeerPKCS1 (hash : PeerHash) (digest : ByteArray) (size : Nat) : Option ByteArray :=
+  if digest.size == hash.length && size ≥ hash.prefix.size + digest.size + 11 then
+    some (ByteArray.mk #[0,1] ++
+      ByteArray.mk (Array.replicate (size - hash.prefix.size - digest.size - 3) 0xff) ++
+      ByteArray.mk #[0] ++ hash.prefix ++ digest)
+  else none
+
+/-- Go's default public verification guards are stronger than X.509 parsing:
+1024-bit minimum, odd modulus and exponent, exponent fitting signed 32 bits.
+The parser itself accepts every positive signed-machine-word exponent. -/
+def validPeerKey (key : RSAPublicKey) (allowWeakRSA : Bool := false) : Bool :=
+  (allowWeakRSA || key.modulus.log2 + 1 ≥ 1024) && key.modulus > 1 && key.modulus % 2 == 1 &&
+    key.exponent ≥ 3 && key.exponent % 2 == 1 && key.exponent ≤ 0x7fffffff
+
+def verifyPeerPKCS1 (key : RSAPublicKey) (hash : PeerHash)
+    (digest signature : ByteArray) (allowWeakRSA : Bool := false) : Bool :=
+  if !validPeerKey key allowWeakRSA then false else
+  let size := (key.modulus.log2 + 8) / 8
+  if signature.size != size || os2ip signature ≥ key.modulus then false else
+  match encodePeerPKCS1 hash digest size,
+      i2osp (modPow (os2ip signature) key.exponent key.modulus) size with
+  | some expected, .ok actual => actual == expected
+  | _, _ => false
+
+def verifyPeerPSS (key : RSAPublicKey) (hash : Hash)
+    (digest signature : ByteArray) (allowWeakRSA : Bool := false) : Bool :=
+  if !validPeerKey key allowWeakRSA then false else
+  let bits := key.modulus.log2
+  if signature.size != (bits + 8) / 8 || os2ip signature ≥ key.modulus then false else
+  match i2osp (modPow (os2ip signature) key.exponent key.modulus) ((bits + 7) / 8) with
+  | .ok encoded => emsaPSS hash digest encoded bits hash.length
+  | .error _ => false
+
+theorem verifyPeerPSS_guard {key : RSAPublicKey} {hash : Hash} {digest signature : ByteArray}
+    {allowWeakRSA : Bool}
+    (verified : verifyPeerPSS key hash digest signature allowWeakRSA = true) :
+    validPeerKey key allowWeakRSA = true := by
+  unfold verifyPeerPSS at verified
+  split at verified
+  · cases verified
+  · simpa using ‹¬ (!validPeerKey key allowWeakRSA) = true›
+
+theorem verifyPeerPSS_source {key : RSAPublicKey} {hash : Hash} {digest signature : ByteArray}
+    {allowWeakRSA : Bool}
+    (verified : verifyPeerPSS key hash digest signature allowWeakRSA = true) :
+    ∃ encoded,
+      i2osp (modPow (os2ip signature) key.exponent key.modulus) ((key.modulus.log2 + 7) / 8) = .ok encoded ∧
+      emsaPSS hash digest encoded key.modulus.log2 hash.length = true := by
+  unfold verifyPeerPSS at verified
+  split at verified
+  · cases verified
+  · dsimp only at verified
+    split at verified
+    · cases verified
+    · split at verified
+      · rename_i encoded recovered
+        exact ⟨encoded, recovered, verified⟩
+      · cases verified
 
 end RSA
 end X509

@@ -27,6 +27,8 @@ structure Timestamp where
   minute : Nat
   second : Nat
   unixSeconds : Int
+  /-- Receiving time-zone offset, retained for source-compatible diagnostics. -/
+  offsetSeconds : Int := 0
   deriving Repr, BEq, Inhabited
 
 namespace Time
@@ -121,6 +123,38 @@ def parse (value : DER.TLV) : Except String Timestamp := do
     pure timestamp
   else
     throw s!"validity value has an unexpected tag at offset {value.offset}"
+
+
+/-- Go's receiving time grammar permits minute-precision UTCTime and numeric
+zones, but rejects leap seconds and fractional representations by roundtrip. -/
+def parsePeer (value : DER.TLV) : Except String Timestamp := do
+  let utc := value.tag == DER.Tag.utcTime
+  unless utc || value.tag == DER.Tag.generalizedTime do throw "x509: unsupported time format"
+  let bytes := value.contents
+  let digits := if utc then 2 else 4
+  let zoneSize := if !bytes.isEmpty && bytes.get! (bytes.size-1) == 90 then 1 else 5
+  unless bytes.size ≥ zoneSize do throw "x509: malformed certificate time"
+  let bodySize := bytes.size-zoneSize
+  unless bodySize == digits+10 || (utc && bodySize == digits+8) do
+    throw "x509: malformed certificate time"
+  let year ← readDecimal bytes 0 digits "year"
+  let year := if utc then (if year ≥ 50 then 1900+year else 2000+year) else year
+  let month ← readDecimal bytes digits 2 "month"
+  let day ← readDecimal bytes (digits+2) 2 "day"
+  let hour ← readDecimal bytes (digits+4) 2 "hour"
+  let minute ← readDecimal bytes (digits+6) 2 "minute"
+  let second ← if bodySize == digits+10 then readDecimal bytes (digits+8) 2 "second" else pure 0
+  if second > 59 then throw "x509: malformed certificate time"
+  let offsetSeconds ← if zoneSize == 1 then pure (0 : Int) else do
+    let sign := bytes.get! bodySize
+    unless sign == 43 || sign == 45 do throw "x509: malformed certificate time zone"
+    let hour ← readDecimal bytes (bodySize+1) 2 "zone hour"
+    let minute ← readDecimal bytes (bodySize+3) 2 "zone minute"
+    unless hour ≤ 24 && minute ≤ 59 && hour+minute > 0 do
+      throw "x509: malformed certificate time zone"
+    pure (Int.ofNat (hour*3600+minute*60) * if sign == 43 then 1 else -1)
+  let stamp ← ofComponents year month day hour minute second
+  return {stamp with unixSeconds := stamp.unixSeconds-offsetSeconds, offsetSeconds}
 
 end Time
 end X509

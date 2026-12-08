@@ -1,0 +1,215 @@
+module
+
+public import HaclStar.P256
+public import HaclStar.Signature
+public import HaclStar.RSA
+public import HaclStar.ECDSA
+public import TLS13.X509.Signature
+
+set_option backward.do.legacy true
+
+public section
+
+namespace Tls.Signing
+
+/-- Local CertificateVerify key types. The algorithm's signature hash is
+independent of the negotiated TLS transcript hash. -/
+inductive Key where
+  | ed25519 (seed : ByteArray)
+  | p224 (scalar : ByteArray)
+  | p256 (scalar : ByteArray)
+  | p384 (scalar : ByteArray)
+  | p521 (scalar : ByteArray)
+  | rsa (material : HaclStar.RSA.Key)
+  deriving Inhabited
+
+structure Entropy where
+  nonce : Option ByteArray := none
+  blind : Option ByteArray := none
+  deriving Inhabited
+
+abbrev Scheme := TLS13.X509.Signature.CertificateVerifyScheme
+
+def Key.name : Key → String
+  | .ed25519 _ => "Ed25519"
+  | .p224 _ => "P-224"
+  | .p256 _ => "P-256"
+  | .p384 _ => "P-384"
+  | .p521 _ => "P-521"
+  | .rsa _ => "RSA"
+
+def Key.inputValid : Key → Bool
+  | .ed25519 seed | .p256 seed => seed.size == 32
+  | .p224 scalar => HaclStar.ECDSA.validScalar .p224 scalar
+  | .p384 scalar => HaclStar.ECDSA.validScalar .p384 scalar
+  | .p521 scalar => HaclStar.ECDSA.validScalar .p521 scalar
+  | .rsa key => 0 < key.n.size && key.n.size ≤ HaclStar.RSA.maxBytes &&
+      0 < key.e.size && key.e.size ≤ 4 && 0 < key.d.size && key.d.size ≤ key.n.size
+
+def Key.signatureBound : Key → Nat
+  | .ed25519 _ => 64
+  | .p224 _ => 64
+  | .p256 _ => 72
+  | .p384 _ => 104
+  | .p521 _ => 139
+  | .rsa key => key.n.size
+
+def Key.compatible (key : Key)
+    (spki : TLS13.X509.SubjectPublicKeyInfo) : Bool :=
+  match key with
+  | .ed25519 _ => TLS13.X509.Signature.certificateVerifySchemeCompatible .ed25519 spki
+  | .p224 _ => spki.algorithm.oid == TLS13.X509.OID.ecPublicKey &&
+      (spki.key matches .p224 _)
+  | .p256 _ => TLS13.X509.Signature.certificateVerifySchemeCompatible .ecdsaSecp256r1Sha256 spki
+  | .p384 _ => TLS13.X509.Signature.certificateVerifySchemeCompatible .ecdsaSecp384r1Sha384 spki
+  | .p521 _ => TLS13.X509.Signature.certificateVerifySchemeCompatible .ecdsaSecp521r1Sha512 spki
+  | .rsa material =>
+    TLS13.X509.Signature.certificateVerifySchemeCompatible .rsaPssRsaeSha256 spki &&
+      match spki.key with
+      -- Go tls.X509KeyPair compares only N. Admission is not evidence that a
+      -- signature verifies under the leaf's independently retained exponent.
+      | .rsa publicKey => publicKey.modulus == TLS13.X509.RSA.os2ip material.n
+      | _ => false
+
+def rsaBits (key : HaclStar.RSA.Key) : Nat :=
+  let n := TLS13.X509.RSA.os2ip key.n
+  if n == 0 then 0 else n.log2 + 1
+
+def Key.supports (key : Key) (scheme : Scheme) : Bool :=
+  match key, scheme with
+  | .ed25519 _, .ed25519 => true
+  | .p256 _, .ecdsaSecp256r1Sha256 => true
+  | .p384 _, .ecdsaSecp384r1Sha384 => true
+  | .p521 _, .ecdsaSecp521r1Sha512 => true
+  | .rsa material, .rsaPssRsaeSha256 => (rsaBits material + 7) / 8 ≥ 66
+  | .rsa material, .rsaPssRsaeSha384 => (rsaBits material + 7) / 8 ≥ 98
+  | .rsa material, .rsaPssRsaeSha512 => (rsaBits material + 7) / 8 ≥ 130
+  | _, _ => false
+
+def schemeOfCode? (code : UInt16) : Option Scheme :=
+  if code == 0x0807 then some .ed25519
+  else if code == 0x0403 then some .ecdsaSecp256r1Sha256
+  else if code == 0x0503 then some .ecdsaSecp384r1Sha384
+  else if code == 0x0603 then some .ecdsaSecp521r1Sha512
+  else if code == 0x0804 then some .rsaPssRsaeSha256
+  else if code == 0x0805 then some .rsaPssRsaeSha384
+  else if code == 0x0806 then some .rsaPssRsaeSha512
+  else none
+
+/-- The first compatible peer offer wins, independently of the TLS cipher. -/
+def selectScheme (key : Key) (offers : Array UInt16) : Option Scheme :=
+  offers.toList.findSome? fun code => do
+    let scheme ← schemeOfCode? code
+    if key.supports scheme then some scheme else none
+
+/-- Go reports a signing failure as handshake_failure for this exact key-size
+condition; other native/entropy failures use internal_error. -/
+def smallRSA (key : Key) (scheme : Scheme) : Bool :=
+  match key, scheme.rsaHash? with
+  | .rsa material, some hash => rsaBits material / 8 < hash.length * 2 + 2
+  | _, _ => false
+
+/-- Check a supplied signing nonce without reducing it modulo the group order.
+Rejection sampling and entropy ownership belong to the caller. -/
+def validNonce (nonce : ByteArray) : Bool :=
+  nonce.size == 32 && (HaclStar.P256.publicKey nonce).isSome
+
+/-- Minimal unsigned INTEGER representation with DER's positive sign padding.
+The checked public encoder below rejects zero/out-of-range native scalars. -/
+def rawInteger (scalar : ByteArray) : ByteArray := Id.run do
+  let mut first := 0
+  for i in [:scalar.size] do
+    if scalar[i]! != 0 then
+      first := i
+      break
+    first := i + 1
+  let trimmed := if first == scalar.size then ByteArray.empty.push 0
+    else scalar.extract first scalar.size
+  let value := if trimmed[0]! ≥ 128 then (ByteArray.empty.push 0) ++ trimmed else trimmed
+  return (ByteArray.empty.push 2 |>.push value.size.toUInt8) ++ value
+
+/-- Curve-bounded signatures need at most a one-octet DER long-form length.
+P-521's SEQUENCE crosses 127 bytes, while each INTEGER remains short-form. -/
+def rawECDSASignature (curve : HaclStar.ECDSA.Curve) (raw : ByteArray) : ByteArray :=
+  let width := curve.scalarBytes
+  let body := rawInteger (raw.extract 0 width) ++ rawInteger (raw.extract width (2 * width))
+  let header := if body.size < 128 then ByteArray.empty.push 0x30 |>.push body.size.toUInt8
+    else ByteArray.empty.push 0x30 |>.push 0x81 |>.push body.size.toUInt8
+  header ++ body
+
+def rawP256Signature (raw : ByteArray) : ByteArray := rawECDSASignature .p256 raw
+
+/-- Publish only exact scalar-preserving canonical DER accepted by the actual
+verifier parser. Bounds cover each supported curve, including P-521 long-form. -/
+def encodeECDSASignature (curve : HaclStar.ECDSA.Curve) (raw : ByteArray) : Except String ByteArray := do
+  unless raw.size == 2 * curve.scalarBytes do
+    throw s!"{curve.name} signature must contain {2 * curve.scalarBytes} scalar bytes"
+  let encoded := rawECDSASignature curve raw
+  unless encoded.size ≤ curve.derBound do
+    throw s!"{curve.name} DER signature exceeds {curve.derBound} bytes"
+  let (r, s) ← TLS13.X509.Signature.parseECDSASignature curve encoded
+  unless r == raw.extract 0 curve.scalarBytes && s == raw.extract curve.scalarBytes (2 * curve.scalarBytes) do
+    throw s!"{curve.name} DER signature changed its scalar values"
+  return encoded
+
+/-- Encode native fixed-width r||s as ECDSA-Sig-Value. The existing strict
+parser validates scalar ranges and the canonical DER result before publication;
+this also checks the primitive's claimed output shape at the Lean boundary. -/
+def encodeP256Signature (raw : ByteArray) : Except String ByteArray :=
+  encodeECDSASignature .p256 raw
+
+def signECDSA (curve : HaclStar.ECDSA.Curve) (key content : ByteArray)
+    (entropy : Entropy) : Except String ByteArray := do
+  let some nonce := entropy.nonce | throw s!"{curve.name} signing requires a per-connection nonce"
+  unless HaclStar.ECDSA.validScalar curve nonce do
+    throw s!"{curve.name} signing nonce is not a valid scalar"
+  let hash := curve.signingHash
+  let digest := hash.digest content
+  unless digest.size == hash.length do throw s!"{curve.name} signing digest has invalid width"
+  let some raw := HaclStar.ECDSA.signDigest curve key digest nonce
+    | throw s!"{curve.name} signing failed"
+  encodeECDSASignature curve raw
+
+/-- Sign the complete TLS CertificateVerify content. P-256 uses SHA-256
+internally even when that content contains a SHA-384 transcript digest. A
+fresh nonce is required for each P-256 signing call; it is never derived from
+the ECDHE key or the transcript. Private inputs are borrowed by the primitives. -/
+def signRaw (key : Key) (scheme : Scheme) (content : ByteArray)
+    (entropy : Entropy) (allowWeakRSA : Bool := false) : Except String ByteArray := do
+  match key with
+  | .p224 _ => throw "P-224 is not supported for TLS 1.3 CertificateVerify"
+  | .ed25519 seed =>
+    let signature := HaclStar.Signature.ed25519Sign seed content
+    unless signature.size == 64 do throw "Ed25519 signing failed"
+    pure signature
+  | .p256 scalar =>
+    let some nonce := entropy.nonce | throw "P-256 signing requires a per-connection nonce"
+    unless validNonce nonce do throw "P-256 signing nonce is not a valid scalar"
+    let some raw := HaclStar.Signature.ecdsaP256Sha256Sign scalar content nonce
+      | throw "P-256 signing failed"
+    encodeP256Signature raw
+  | .p384 scalar => signECDSA .p384 scalar content entropy
+  | .p521 scalar => signECDSA .p521 scalar content entropy
+  | .rsa material =>
+    unless allowWeakRSA || rsaBits material ≥ 1024 do throw "RSA signing key is smaller than 1024 bits"
+    let some hash := scheme.rsaHash? | throw "RSA signing requires PSS"
+    let some pool := entropy.nonce | throw "RSA signing requires a salt pool"
+    unless pool.size == 64 do throw "RSA salt pool must contain 64 bytes"
+    let some blind := entropy.blind | throw "RSA signing requires explicit blinding"
+    let salt := pool.extract 0 hash.length
+    let encoded ← TLS13.X509.RSA.encodePSS hash (hash.digest content) salt (rsaBits material - 1)
+    let input ← TLS13.X509.RSA.i2osp (TLS13.X509.RSA.os2ip encoded) material.n.size
+    let some signature := HaclStar.RSA.privateOp material input blind | throw "RSA private operation failed"
+    unless signature.size == material.n.size do throw "RSA signature width mismatch"
+    pure signature
+
+/-- Checked publication keeps all supported key kinds on one actual path. -/
+def sign (key : Key) (scheme : Scheme) (content : ByteArray)
+    (entropy : Entropy) (allowWeakRSA : Bool := false) : Except String ByteArray := do
+  unless key.inputValid do throw "TLS signing key has invalid component widths"
+  unless key.supports scheme do throw "TLS signing scheme is incompatible with the key"
+  let signature ← signRaw key scheme content entropy allowWeakRSA
+  unless signature.size ≤ key.signatureBound do throw "TLS signature width exceeds key bound"
+  return signature
+
+end Tls.Signing

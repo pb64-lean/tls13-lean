@@ -24,7 +24,49 @@ private def check (label : String) (got : ByteArray) (wantHex : String) : IO Uni
   unless g == wantHex do
     throw (IO.userError s!"{label}:\n  got  {g}\n  want {wantHex}")
 
+/-- Fixed SHA384 values generated independently with the pinned OpenSSL 3.3.3
+HKDF provider, through a temporary Lean/Bazel tool. Inputs and label bytes were
+constructed in that tool without importing this schedule. These are new SHA384
+fixtures, not mislabeled RFC 8448 vectors. -/
+private def sha384Schedule : IO Unit := do
+  let prk := Hkdf.extractSha384 (h "000102030405060708090a0b0c") ⟨Array.replicate 22 0x0b⟩
+  check "hkdf384-fixed-extract" prk
+    "704b39990779ce1dc548052c7dc39f303570dd13fb39f7acc564680bef80e8dec70ee9a7e1f3e293ef68eceb072a5ade"
+  check "hkdf384-fixed-multiblock-expand"
+    (Hkdf.expandSha384 prk (h "f0f1f2f3f4f5f6f7f8f9") 82)
+    "9b5097a86038b805309076a44b3a9f38063e25b516dcbf369f394cfab43685f748b6457763e4f0204fc5d95d1da3e62587b22eb8943d0fab6bb631a2fe9df1a68c6ce5d56116a52005b3f122b88b39b7251f"
+  let hash := TLS13.KeySchedule.Hash.sha384
+  let emptyHash := hash.digest ByteArray.empty
+  let transcript := hash.digest "client hello | server hello".toUTF8
+  check "sha384-selected-empty-hash" emptyHash
+    "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"
+  check "sha384-selected-transcript-hash" transcript
+    "1e49ce70c328169010a7dab592b0797744eb002767a40629836673e0da775153b4e8c366daf54f2f29cfc53cfa3e5fdb"
+  let early := TLS13.KeySchedule.earlySecretFor hash
+  let derived := TLS13.KeySchedule.deriveSecretFor hash early "derived" emptyHash
+  let handshake := TLS13.KeySchedule.handshakeSecretFor hash early ⟨Array.replicate 32 1⟩ emptyHash
+  let master := TLS13.KeySchedule.masterSecretFor hash handshake emptyHash
+  let traffic := TLS13.KeySchedule.deriveSecretFor hash handshake "c hs traffic" transcript
+  let app := TLS13.KeySchedule.deriveSecretFor hash master "s ap traffic" transcript
+  for (name, value, expected) in [
+      ("early",early,"7ee8206f5570023e6dc7519eb1073bc4e791ad37b5c382aa10ba18e2357e716971f9362f2c2fe2a76bfd78dfec4ea9b5"),
+      ("derived",derived,"1591dac5cbbf0330a4a84de9c753330e92d01f0a88214b4464972fd668049e93e52f2b16fad922fdc0584478428f282b"),
+      ("handshake",handshake,"51665ea128382942fc70249f539982d2a8524990e51ccbcea665855cf19c8631639e7c2ef1eaee08f9ce662152274c1a"),
+      ("master",master,"a09e9aab4b648c332d0e84c4b3b4dc03a815902dc436f2c5aa95f2686c7682394ff5b0b57ee9997168068066ed89b9f3"),
+      ("traffic",traffic,"c1d94ea47536bf8f909173cf42336fbbacd9232d0e18820e24076ea8b84d0ebdfa8d91f5a9eec773902410681177f253"),
+      ("application",app,"b55ec75851ff6d199f871b4bbdb191dcf8228da200e855d4a624d0dae56d7b2ff6ec6a0fe43d802c28a5c536288ee6b9")] do
+    check s!"tls13-sha384-{name}" value expected
+  for (name, length, expected) in [
+      ("key",16,"67aa64e0640e3b1bdee41cf7b6894bbc"),
+      ("key",32,"9f69387d6ae6102d7ffe7c2fe7cc3c7a99282ece6fb659064dd63947cee9fb37"),
+      ("iv",12,"04b91dd7a4999be602c9fed4"),
+      ("finished",48,"c17ee0b6ea8308fa003292649b63995fdb499f6de71af13091b4ea4889a4c03080cbb280908b759e326a1a33bad395cb"),
+      ("traffic upd",48,"2941de91209e0c47d8b03174652c0d6ecf94dcb0aed33ad235fa5a5b87b7e6b9ba2fe496cf064084a17db69cb708a48b")] do
+    check s!"tls13-sha384-{name}-{length}"
+      (TLS13.KeySchedule.expandLabelFor hash app name ByteArray.empty length) expected
+
 def main : IO Unit := do
+  sha384Schedule
   -- SHA-256 — FIPS 180-2, "abc"
   check "sha256" (sha256 "abc".toUTF8)
     "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -41,6 +83,22 @@ def main : IO Unit := do
   check "hmac-sha256" (hmacSha256 "Jefe".toUTF8 "what do ya want for nothing?".toUTF8)
     "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
 
+  -- RFC 4231 test cases 2 and 6, including an over-block-size HMAC key.
+  check "hmac-sha384" (hmacSha384 "Jefe".toUTF8 "what do ya want for nothing?".toUTF8)
+    ("af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42e" ++
+     "c3736322445e8e2240ca5e69e2c78b3239ecfab21649")
+  check "hmac-sha384-long-key"
+    (hmacSha384 ⟨Array.replicate 131 0xaa⟩
+      "Test Using Larger Than Block-Size Key - Hash Key First".toUTF8)
+    ("4ece084485813e9088d2c63a041bc5b44f9ef1012a2b588f3cd" ++
+     "11f05033ac4c60c2ef6ab4030fe8296248df163f44952")
+  -- RFC 5869 Extract is precisely HMAC(salt, IKM); the RFC 4231 value is
+  -- independent fixed evidence for the new extract binding as well.
+  check "hkdf-extract-sha384"
+    (Hkdf.extractSha384 "Jefe".toUTF8 "what do ya want for nothing?".toUTF8)
+    ("af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42e" ++
+     "c3736322445e8e2240ca5e69e2c78b3239ecfab21649")
+
   -- HKDF-SHA256 — RFC 5869 test case 1
   let prk := Hkdf.extractSha256 (h "000102030405060708090a0b0c")
     (h "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")
@@ -53,6 +111,26 @@ def main : IO Unit := do
     throw (IO.userError "hkdf-expand: rejected the RFC 5869 maximum length")
   unless (Hkdf.expandSha256 prk ByteArray.empty 8161).isEmpty do
     throw (IO.userError "hkdf-expand: accepted a length above the RFC 5869 maximum")
+  let prk384 := Hkdf.extractSha384 ByteArray.empty "key material".toUTF8
+  for (name, expand, maximum, key) in [
+      ("sha256", Hkdf.expandSha256, (8160 : UInt32), prk),
+      ("sha384", Hkdf.expandSha384, (12240 : UInt32), prk384)] do
+    unless (expand key ByteArray.empty 0).isEmpty do
+      throw (IO.userError s!"hkdf-{name}: zero output must be empty")
+    unless (expand key ByteArray.empty maximum).size == maximum.toNat do
+      throw (IO.userError s!"hkdf-{name}: rejected maximum expansion")
+    unless (expand key ByteArray.empty (maximum + 1)).isEmpty do
+      throw (IO.userError s!"hkdf-{name}: accepted excessive expansion")
+    unless (expand key ⟨Array.replicate 514 0x7a⟩ 17).size == 17 do
+      throw (IO.userError s!"hkdf-{name}: rejected maximal TLS info")
+    unless (expand key ⟨Array.replicate 515 0x7a⟩ 17).isEmpty do
+      throw (IO.userError s!"hkdf-{name}: accepted excessive TLS info")
+    unless (expand key ⟨Array.replicate 1000000 0x7a⟩ 17).isEmpty do
+      throw (IO.userError s!"hkdf-{name}: did not guard large info before native VLA")
+
+  check "tls13-sha384-hkdf-label"
+    (TLS13.KeySchedule.hkdfLabel 48 "derived".toUTF8 ByteArray.empty)
+    "00300d746c733133206465726976656400"
 
   -- X25519 — RFC 7748 §6.1
   let alicePriv := h "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"

@@ -10,12 +10,16 @@ OpenSSL chain fixtures and pure path-validation policy tests.
 
 open TLS13.X509
 
+private def resolveFixture (path : String) : IO String := do
+  if ← System.FilePath.pathExists path then pure path
+  else pure ("../tls13-lean+/" ++ path)
+
 private def check (label : String) (condition : Bool) : IO Unit := do
   unless condition do
     throw (IO.userError s!"{label}: assertion failed")
 
 private def readCertificate (name : String) : IO Certificate := do
-  let path := s!"Test/Fixtures/Chain/{name}.pem"
+  let path := (← resolveFixture s!"Test/Fixtures/Chain/{name}.pem")
   let text ← IO.FS.readFile path
   match Certificate.decodePEM text with
   | .ok certificates =>
@@ -114,8 +118,8 @@ private def withSubject
 
 private def testTrustStorePEM (validRoot pathLenRoot : Certificate) :
     IO Unit := do
-  let first ← IO.FS.readFile "Test/Fixtures/Chain/valid-root.pem"
-  let second ← IO.FS.readFile "Test/Fixtures/Chain/pathlen-root.pem"
+  let first ← IO.FS.readFile (← resolveFixture "Test/Fixtures/Chain/valid-root.pem")
+  let second ← IO.FS.readFile (← resolveFixture "Test/Fixtures/Chain/pathlen-root.pem")
   let store ←
     match Chain.TrustStore.decodePEM (first ++ "\n" ++ second) with
     | .ok store => pure store

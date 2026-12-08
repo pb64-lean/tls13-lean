@@ -458,46 +458,56 @@ socket sessions for gRPC-over-TLS and a minimal HTTPS JSON endpoint.
 ## The FFI pipeline
 
 ```
-@hacl (http_archive, pinned)          hacl-star dist/gcc-compatible/*.c
-    │  cc_library  (third_party/hacl/hacl.BUILD)
+@hacl (http_archive, pinned)          hacl-star C + Vale SHA-NI / AES-GCM (x86_64)
+@bearssl (http_archive, pinned)       BearSSL 0.6 constant-time aes_ct64 + ghash_ctmul64 fallback
+@fiat_crypto (http_archive, pinned)   MIT Fiat-Crypto Coq-verified P-224/P-384/P-521 arithmetic
+@mlkem_native (http_archive, pinned)  mlkem-native v2.0.0 deterministic portable C90 ML-KEM-768
+    │  cc_library overlays (third_party/*/*.BUILD)
     ▼
-HaclStar:hacl_shim (cc_library)       shim/*.c  — ByteArray <-> uint8_t*
-    │  deps: @hacl + :lean_runtime_headers
+HaclStar:hacl_shim (cc_library)       HaclStar/shim/*.c — ByteArray <-> flat C buffers
+    │  deps: @hacl + @bearssl + @fiat_crypto + @mlkem_native + :lean_runtime_headers
     ▼
-HaclStar:haclstar (lean_library)      @[extern] opaque decls
+HaclStar:haclstar (lean_library)      @[extern] opaque decls (zero system OpenSSL)
     │
     ▼
 TLS13 / Tls / Test                    pure Lean
 ```
 
-- HACL\* is pinned by `http_archive` to commit
-  `504c2987452f87fe44bce9b9f12e19d6e051761f` (sha256-verified), using the
-  karamel-extracted `dist/gcc-compatible` tree. Fifteen portable-C
-  translation units are compiled; Vale assembly, EverCrypt CPU
-  autodetection, bignum, and SIMD variants are deliberately excluded.
-- The shims (`HaclStar/shim/hacl_shim.c`,
-  `HaclStar/shim/signature_shim.c`, about 400 lines total) are the only
-  hand-written C: they marshal Lean `ByteArray`s
-  to flat buffers, enforce length preconditions before entering HACL\*, and
-  zero transient signature buffers. The `lean_runtime_headers` rule from
-  `rules_lean` supplies `<lean/lean.h>` from the registered toolchain,
-  including when another Bazel module depends on this repo.
-- Bindings are `@[extern] opaque` pure functions: `ByteArray` in,
-  `ByteArray` (or `Option ByteArray` for fallible ECDH / AEAD-open /
-  signature verify) out.
+- **HACL\* / Vale** (`hacl-star@504c2987452f87fe44bce9b9f12e19d6e051761f`, sha256-verified)
+  supplies SHA-256/384/512, HMAC-SHA256/384, HKDF-SHA256/384, X25519, Ed25519,
+  P-256 ECDH/ECDSA, ChaCha20-Poly1305, constant-time 64-bit bignums
+  (`Hacl_Bignum64`, used for blinded raw/CRT RSA private ops and EC scalar
+  arithmetic), plus runtime-dispatched Vale SHA-NI and Vale AES-GCM assembly on
+  Linux and macOS x86_64 (with `--define tls13_force_scalar=true` to force the
+  portable scalar backends in tests).
+- **BearSSL 0.6** (MIT, sha256-verified) supplies the constant-time portable
+  64-bit bitsliced AES (`aes_ct64`) and Karatsuba GHASH (`ghash_ctmul64`)
+  fallback for AES-128-GCM and AES-256-GCM on ARM64 and older x86_64 CPUs.
+- **MIT Fiat-Crypto** (`5899c99a657329d6453530345e23d5898f96dcf4`, sha256-verified)
+  supplies Coq-verified constant-time 64-bit field arithmetic for NIST P-224,
+  P-384, and P-521, paired in `HaclStar/shim/nist_ec_shim.c` with complete
+  Renes–Costello–Batina homogeneous projective curve formulas (`a = -3`,
+  cofactor 1) and fixed-window constant-time scalar multiplication.
+- **mlkem-native v2.0.0** (`d1b2fe782888bdb761a50336012923180be7f502`, sha256-verified)
+  supplies CBMC + HOL-Light verified deterministic portable C90 ML-KEM-768 with
+  zero RNG dependency.
+- All hand-written C lives in `HaclStar/shim/*.c`, compiled with
+  `-std=gnu11 -Wall -Wextra -Werror`. Every shim validates lengths and shapes
+  before entering native code, consumes explicit caller-owned nonces/blinding/seeds
+  (no hidden RNG), and wipes secret stack buffers before return.
 
 ## Trusted computing base
 
-An assurance-minded reader should count, beyond the Lean protocol code
-itself: the two C shims; the fifteen pinned HACL\* translation units (the
-agile HMAC core links the full hash family, so MD5/SHA-1/Blake2/SHA-3
-objects are present though unused); the Lean compiler and runtime, including
-the `Nat` big-integer backend used by the pure-Lean RSA verifier (public
-operands only — it is deliberately exact-and-clear rather than
-constant-time); and the Bazel/Nix toolchain pins. Secret-bearing state has
-no `Repr` instance, handshake secrets and scalars are dropped from state on
-completion, and Finished verification is constant-time — but there is no
-zeroization of Lean-side key material.
+An assurance-minded reader should count, beyond the Lean protocol code itself:
+the `HaclStar/shim/*.c` FFI adapters; the four pinned, self-contained C/ASM
+crypto archives (`@hacl`, `@bearssl`, `@fiat_crypto`, `@mlkem_native`, with
+zero system OpenSSL dependency); the Lean compiler and runtime, including the
+`Nat` big-integer backend used by the pure-Lean RSA verifier (public operands
+only — deliberately exact-and-clear rather than constant-time); and the
+Bazel/Nix toolchain pins. Secret-bearing state has no `Repr` instance,
+handshake secrets and scalars are dropped from state on completion, and
+Finished verification is constant-time — but there is no zeroization of
+Lean-side heap allocations.
 
 ### Nothing inside the proofs
 
@@ -533,7 +543,7 @@ test binary is built, so a violation is a red target, not a stale README:
 
 | Target | What it certifies |
 | --- | --- |
-| `//HaclStar:haclstar_assurance` | The trusted C boundary: the 16 `@[extern] opaque` bindings are accounted for and no proof hole exists in the FFI package |
+| `//HaclStar:haclstar_assurance` | The trusted C boundary: every `@[extern]` declaration, opaque binding, and pinned native target is accounted for with exact policy and zero proof holes |
 | `//TLS13:tls13_assurance` | Key-schedule refinement, DER retention and canonical decoding, selected certificate-path validity, issuer signatures, purpose and key usage, and hostname identity evidence |
 | `//Tls:tls_assurance` | Record framing and protection, finite nonce traces, handshake codecs, state-machine invariants, key-schedule refinement, and conditional complete-run peer authentication and application origin |
 
@@ -617,3 +627,51 @@ The §7.1 branches without executable support (PSK binders, early data, exporter
 and resumption secrets) have a specification but no refinement. The authentication
 model is symbolic and conditional; it supplies no computational probability
 bound, general confidentiality theorem, C-shim proof, or timing guarantee.
+
+## Application client-certificate trust
+
+`Tls.PeerTrust.verify` supplies the separate application `clientAuth` verifier.
+It takes the received leaf, intermediate pool, trust roots, and an explicit
+nanosecond clock, returning a leaf-to-root path or the receiving verifier error.
+The existing strict `TLS13.X509.Chain` TLS identity profile remains separate.
+
+The application verifier follows the pinned Go 1.24.8 path-search order,
+AKI/SKI preference, 100-signature-check budget, cross-signature loop identity,
+CA/path constraints, certificate-policy graph, nested client EKU, and SAN name
+constraints. It uses the original signed TBS bytes and the existing audited
+RSA, ECDSA, and Ed25519 primitives. Revocation and AIA network fetching are not
+performed by this verifier, matching the reference verification operation.
+
+Receiving parsing has its own compatibility rules for extension defaults,
+empty/repeated EKUs, name encodings, and UTC times. Raw T61 name bytes remain
+available through `NameAttribute.peerTextBytes` for application identity;
+display strings do not replace policy-lookup or parent-user bytes. Name-constraint
+diagnostics use the pinned Unicode quoting tables and normalized URI rendering,
+while escaped host, userinfo, and path bytes retain malformed UTF-8 distinctions. All effects,
+trust-root loading, and clock sampling remain the caller's responsibility.
+
+`//Test:peer_trust_test` exercises signed chains, validity boundaries, EKU,
+name/URI constraints, path length, and public diagnostics. The existing exact
+assurance targets audit the connected parser and verifier gate statements;
+cryptographic arithmetic/native providers and environment assumptions retain
+separate validation. The algorithms adapted from the Go source retain their
+BSD notice in `GO-LICENSE`.
+
+The receiving URI parser retains a single byte-valued result for authority,
+userinfo, decoded/raw paths and fragments, and query fields. Certificate
+admission and name-constraint matching use those same fields. Main-URL errors
+precede fragment errors; host errors precede userinfo and path errors. The
+diagnostic context preserves Go's distinction between fragment-free and full
+input. `PeerIP` implements the receiving IP grammar and host/port splitting,
+including raw zone bytes and their error precedence. These modules introduce
+no native boundary.
+
+`//Test:peer_uri_test` compares 2946 frozen pinned-Go parse/render vectors,
+including all byte values in URI components, and exact matching diagnostics.
+`//Test:peer_ip_test` adapts the Go IP and host/port vectors. Exact proofs cover
+IP widths and source dispatch, URI error-phase context and retained host bytes,
+checked raw rendering, and the source rules for empty/nonempty URI constraints.
+The verifier's policy proofs additionally expose actual candidate membership,
+successful policy checks and first eligible selection. They remain scoped
+properties of the executable definitions, not a general parser-equivalence or
+native-correctness theorem.

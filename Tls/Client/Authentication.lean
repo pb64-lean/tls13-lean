@@ -7,6 +7,8 @@ import all Tls.Client
 import all Tls.Client.Laws
 import all Tls.Client.CertificateLaws
 
+set_option backward.do.legacy true
+
 public section
 
 namespace Tls.Client
@@ -52,7 +54,7 @@ def ServerSignatureAccepted (state : State) (message : Handshake.Message) : Prop
     state.leafPublicKey? = some key ∧
     TLS13.X509.Signature.certificateVerifySchemeCompatible scheme key = true ∧
     TLS13.X509.Signature.verifyServerCertificateVerify scheme key
-      (HaclStar.sha256 state.transcript) verify.signature = true
+      (state.suite.hash.digest state.transcript) verify.signature state.suite.hash = true
 
 /-- Source-level authentication history. Administrative state changes retain
 all handshake fields; the other constructors record successful executable
@@ -500,22 +502,14 @@ private theorem acceptServerHello_authentication_phase {state next : State}
   obtain ⟨_, _, h⟩ := except_bind_ok_inv h
   obtain ⟨_, _, h⟩ := except_bind_ok_inv h
   split at h
-  · split at h
-    · split at h
-      · obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-        obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-        cases h; exact ⟨rfl, rfl, initial⟩
-      · cases h
-    · cases h
-  · split at h
-    · split at h
-      · split at h
-        · obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-          obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-          cases h; exact ⟨rfl, rfl, initial⟩
-        · cases h
-      · cases h
-    · cases h
+  · obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+    obtain ⟨_, h⟩ := unless_ok h
+    obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+    obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+    cases h
+    exact ⟨rfl, rfl, initial⟩
+  · cases h
+
 
 /-- The certificate parsing step that selected this state's credentials. -/
 def CertificateSelection (config : Config) (state : State) : Prop :=
@@ -640,11 +634,17 @@ private theorem start_peerAuth {config : Config} {out : Output}
                   first
                     | (obtain ⟨_, _, h⟩ := except_bind_ok_inv h
                        obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+                       obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+                       obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+                       obtain ⟨_, _, h⟩ := except_bind_ok_inv h
                        cases h; rfl)
                     | (split at h <;>
                         first
                           | cases h
                           | (obtain ⟨_, h⟩ := unless_ok h
+                             obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+                             obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+                             obtain ⟨_, _, h⟩ := except_bind_ok_inv h
                              obtain ⟨_, _, h⟩ := except_bind_ok_inv h
                              obtain ⟨_, _, h⟩ := except_bind_ok_inv h
                              cases h; rfl))))
@@ -656,11 +656,17 @@ private theorem start_peerAuth {config : Config} {out : Output}
                  first
                    | (obtain ⟨_, _, h⟩ := except_bind_ok_inv h
                       obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+                      obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+                      obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+                      obtain ⟨_, _, h⟩ := except_bind_ok_inv h
                       cases h; rfl)
                    | (split at h <;>
                        first
                          | cases h
                          | (obtain ⟨_, h⟩ := unless_ok h
+                            obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+                            obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+                            obtain ⟨_, _, h⟩ := except_bind_ok_inv h
                             obtain ⟨_, _, h⟩ := except_bind_ok_inv h
                             obtain ⟨_, _, h⟩ := except_bind_ok_inv h
                             cases h; rfl))))
@@ -713,6 +719,7 @@ def HelloSelection (config : Config) (state : State) : Prop :=
     state.handshakeSecret? = next.handshakeSecret? ∧
     state.clientHandshakeTrafficSecret? = next.clientHandshakeTrafficSecret? ∧
     state.serverHandshakeTrafficSecret? = next.serverHandshakeTrafficSecret? ∧
+    state.suite = next.suite ∧
     ∃ following : List Handshake.Message,
       (∀ message ∈ following, Handshake.frame message.msgType message.body = .ok message) ∧
       state.transcript = next.transcript ++ transcriptMessages following
@@ -722,13 +729,14 @@ private theorem HelloSelection.append {config : Config} {state next : State}
     (handshake : next.handshakeSecret? = state.handshakeSecret?)
     (client : next.clientHandshakeTrafficSecret? = state.clientHandshakeTrafficSecret?)
     (server : next.serverHandshakeTrafficSecret? = state.serverHandshakeTrafficSecret?)
+    (suite : next.suite = state.suite)
     (transcript : next.transcript = state.transcript ++ message.encoded)
     (canonical : Handshake.frame message.msgType message.body = .ok message) :
     HelloSelection config next := by
-  obtain ⟨before, hello, after, history, accepted, framed, hs, hc, hv,
+  obtain ⟨before, hello, after, history, accepted, framed, hs, hc, hv, suites,
     following, canonicalFollowing, bytes⟩ := selection
   refine ⟨before, hello, after, history, accepted, framed, handshake.trans hs,
-    client.trans hc, server.trans hv, following ++ [message], ?_, ?_⟩
+    client.trans hc, server.trans hv, suite.trans suites, following ++ [message], ?_, ?_⟩
   · intro candidate member
     rcases List.mem_append.mp member with previous | last
     · exact canonicalFollowing candidate previous
@@ -746,29 +754,29 @@ theorem AuthenticationHistory.hello_selection {config : Config} {state : State}
   | start accepted => exact False.elim (started (start_phase accepted))
   | administrative prior same _ ih =>
       have phase := congrArg State.phase same
-      obtain ⟨before, message, next, history, accepted, framed, hs, hc, hv,
+      obtain ⟨before, message, next, history, accepted, framed, hs, hc, hv, suites,
         following, canonical, bytes⟩ :=
         ih (fun hp => started (phase.trans hp)) (fun hp => unfinished (phase.trans hp))
       exact ⟨before, message, next, history, accepted, framed,
         (congrArg State.handshakeSecret? same).trans hs,
         (congrArg State.clientHandshakeTrafficSecret? same).trans hc,
         (congrArg State.serverHandshakeTrafficSecret? same).trans hv,
-        following, canonical, (congrArg State.transcript same).trans bytes⟩
+        (congrArg State.suite same).trans suites, following, canonical, (congrArg State.transcript same).trans bytes⟩
   | opened prior _ _ ih => exact ih started unfinished
   | keyUpdate prior phase accepted _ ih =>
       have same := congrArg State.phase (acceptKeyUpdate_authenticationView accepted)
       exact False.elim (unfinished (same.trans phase))
   | hello prior accepted framed ih =>
-      exact ⟨_, _, _, prior, accepted, framed, rfl, rfl, rfl, [], by simp,
+      exact ⟨_, _, _, prior, accepted, framed, rfl, rfl, rfl, rfl, [], by simp,
         (ByteArray.append_empty).symm⟩
   | extensions prior phase _ _ framed ih =>
-      exact (ih (by rw [phase]; decide) (by rw [phase]; decide)).append rfl rfl rfl rfl framed
+      exact (ih (by rw [phase]; decide) (by rw [phase]; decide)).append rfl rfl rfl rfl rfl framed
   | request prior phase _ framed ih =>
-      exact (ih (by rw [phase]; decide) (by rw [phase]; decide)).append rfl rfl rfl rfl framed
+      exact (ih (by rw [phase]; decide) (by rw [phase]; decide)).append rfl rfl rfl rfl rfl framed
   | certificate prior phase _ framed ih =>
-      exact (ih (by rw [phase]; decide) (by rw [phase]; decide)).append rfl rfl rfl rfl framed
+      exact (ih (by rw [phase]; decide) (by rw [phase]; decide)).append rfl rfl rfl rfl rfl framed
   | signature prior phase _ framed ih =>
-      exact (ih (by rw [phase]; decide) (by rw [phase]; decide)).append rfl rfl rfl rfl framed
+      exact (ih (by rw [phase]; decide) (by rw [phase]; decide)).append rfl rfl rfl rfl rfl framed
   | finished prior phase accepted _ ih =>
       exact False.elim (unfinished (completeServerHandshake_phase accepted))
 
@@ -811,14 +819,15 @@ theorem HelloSelection.start_origin {config : Config} {state : State}
       state.handshakeSecret? = next.handshakeSecret? ∧
       state.clientHandshakeTrafficSecret? = next.clientHandshakeTrafficSecret? ∧
       state.serverHandshakeTrafficSecret? = next.serverHandshakeTrafficSecret? ∧
+      state.suite = next.suite ∧
       ∃ following : List Handshake.Message,
         (∀ message ∈ following, Handshake.frame message.msgType message.body = .ok message) ∧
         state.transcript = (initial.state.transcript ++ message.encoded) ++ transcriptMessages following := by
-  obtain ⟨before, message, next, history, accepted, framed, hs, hc, hv,
+  obtain ⟨before, message, next, history, accepted, framed, hs, hc, hv, suites,
     following, canonical, bytes⟩ := selection
   obtain ⟨initial, started, same⟩ := history.waiting_hello_origin
     (acceptServerHello_authentication_phase accepted).2.2
-  refine ⟨initial, before, message, next, started, same, accepted, framed, hs, hc, hv,
+  refine ⟨initial, before, message, next, started, same, accepted, framed, hs, hc, hv, suites,
     following, canonical, ?_⟩
   have sourceTranscript := congrArg State.transcript same
   change before.transcript = initial.state.transcript at sourceTranscript
@@ -967,7 +976,8 @@ theorem PeerAuthentication.signature_verified {config : Config} {state : State}
         authentication.parsed[0]!.tbsCertificate.subjectPublicKeyInfo = true ∧
       TLS13.X509.Signature.verifyServerCertificateVerify scheme
         authentication.parsed[0]!.tbsCertificate.subjectPublicKeyInfo
-        (HaclStar.sha256 authentication.signatureBefore.transcript) verify.signature = true := by
+        (authentication.signatureBefore.suite.hash.digest authentication.signatureBefore.transcript)
+        verify.signature authentication.signatureBefore.suite.hash = true := by
   obtain ⟨verify, scheme, key, parsed, _, selected, compatible, checked⟩ :=
     authentication.signatureAccepted
   have keyEq := Option.some.inj (selected.symm.trans authentication.selectedLeaf)
@@ -979,9 +989,10 @@ constant-time comparator, with the exact pre-Finished transcript. -/
 theorem PeerAuthentication.finished_verified {config : Config} {state : State}
     (authentication : PeerAuthentication config state) :
     ∃ finished secret,
-      Handshake.parseFinished authentication.finishedMessage = .ok finished ∧
+      Handshake.parseFinished authentication.finishedMessage authentication.finishedBefore.suite.hash = .ok finished ∧
       authentication.finishedBefore.serverHandshakeTrafficSecret? = some secret ∧
-      finishedVerifyData secret (HaclStar.sha256 authentication.finishedBefore.transcript) =
+      finishedVerifyData secret (authentication.finishedBefore.suite.hash.digest authentication.finishedBefore.transcript)
+        authentication.finishedBefore.suite.hash =
         finished.verifyData := by
   obtain ⟨finished, secret, parsed, selected, checked⟩ :=
     completeServerHandshake_verified authentication.completed

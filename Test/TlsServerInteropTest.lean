@@ -10,11 +10,15 @@ data in both directions.
 
 open Tls
 
+private def resolveFixture (path : String) : IO String := do
+  if ← System.FilePath.pathExists path then pure path
+  else pure ("../tls13-lean+/" ++ path)
+
 private def expect (label : String) (condition : Bool) : IO Unit := do
   unless condition do
     throw (IO.userError s!"{label}: assertion failed")
 
-private def expectEq [BEq α] (label : String) (actual expected : α) : IO Unit :=
+@[nospecialize] private def expectEq [BEq α] (label : String) (actual expected : α) : IO Unit :=
   expect label (actual == expected)
 
 private def clientResult (result : Except Client.Error α) : IO α :=
@@ -166,7 +170,7 @@ private def hex (encoded : String) : ByteArray :=
   | none => panic! "invalid embedded test hex"
 
 def main : IO Unit := do
-  let pem ← IO.FS.readFile "Test/Fixtures/Tls/server_cert.pem"
+  let pem ← IO.FS.readFile (← resolveFixture "Test/Fixtures/Tls/server_cert.pem")
   let certificates ← x509Result (TLS13.X509.PEM.decodeCertificates pem)
   let certificateDer ← match certificates[0]? with
     | some der => pure der
@@ -186,7 +190,7 @@ def main : IO Unit := do
     serverRandom := fill 32 0x33
     x25519Private := fill 32 0x44
     certificateChain := #[certificateDer]
-    signingKey
+    signingKey := .ed25519 signingKey
     alpnProtocols := ["h2"]
   }
 
@@ -221,7 +225,7 @@ def main : IO Unit := do
   -- justify the Ed25519 CertificateVerify operation, even if the private-key
   -- fixture itself has the right shape.
   let noDigitalSignaturePem ←
-    IO.FS.readFile "Test/Fixtures/Chain/valid-root.pem"
+    IO.FS.readFile (← resolveFixture "Test/Fixtures/Chain/valid-root.pem")
   let noDigitalSignatureCertificates ← x509Result
     (TLS13.X509.PEM.decodeCertificates noDigitalSignaturePem)
   let noDigitalSignatureDer ← match noDigitalSignatureCertificates[0]? with
@@ -239,7 +243,7 @@ def main : IO Unit := do
     "leaf certificate KeyUsage does not permit TLS digital signatures"
     (Server.feed (Server.start noDigitalSignatureServerConfig)
       clientHello.wireBytes)
-  let rsaLeafPem ← IO.FS.readFile "Test/Fixtures/Chain/valid-leaf.pem"
+  let rsaLeafPem ← IO.FS.readFile (← resolveFixture "Test/Fixtures/Chain/valid-leaf.pem")
   let rsaLeafCertificates ← x509Result
     (TLS13.X509.PEM.decodeCertificates rsaLeafPem)
   let rsaLeafDer ← match rsaLeafCertificates[0]? with
@@ -256,6 +260,11 @@ def main : IO Unit := do
     "leaf certificate public key is not compatible with Ed25519 CertificateVerify"
     (Server.feed (Server.start incompatibleLeafServerConfig)
       clientHello.wireBytes)
+  expectServerInvalidConfig
+    "disabling local purpose policy bypassed certificate/key algorithm check"
+    "leaf certificate public key is not compatible with Ed25519 CertificateVerify"
+    (Server.feed (Server.start { noDigitalSignatureServerConfig with
+      enforceLeafPurpose := false }) clientHello.wireBytes)
   let emptyPlaintextHandshake ← recordResult
     (Record.encodePlaintext .handshake ByteArray.empty)
   expectClientUnexpectedRecord

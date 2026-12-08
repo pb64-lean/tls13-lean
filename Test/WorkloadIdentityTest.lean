@@ -3,6 +3,14 @@ import Tls.Server
 
 open Tls
 
+private def resolveFixture (path : String) : IO String := do
+  if ← System.FilePath.pathExists path then pure path
+  else pure ("../tls13-lean+/" ++ path)
+
+-- Keep comparisons generic to avoid importing private specialization IR in 4.35.
+@[nospecialize] private def same [BEq α] (left right : α) : Bool := BEq.beq left right
+local infix:50 (priority := high) " == " => same
+
 private def check (label : String) (ok : Bool) : IO Unit :=
   unless ok do throw (IO.userError label)
 
@@ -17,13 +25,13 @@ private def rejected (label : String) (result : Except ε α) : IO Unit :=
   | .ok _ => throw (IO.userError (label ++ " unexpectedly succeeded"))
 
 private def load (name : String) : IO (ByteArray × TLS13.X509.Certificate) := do
-  let pem ← IO.FS.readFile s!"Test/Fixtures/Identity/{name}.pem"
+  let pem ← IO.FS.readFile (← resolveFixture s!"Test/Fixtures/Identity/{name}.pem")
   let certs ← get (TLS13.X509.PEM.decodeCertificates pem)
   let der := certs[0]!
   pure (der, ← get (TLS13.X509.Certificate.decode der))
 
 private def key (name : String) : IO ByteArray := do
-  let der ← IO.FS.readBinFile s!"Test/Fixtures/Identity/{name}-key.der"
+  let der ← IO.FS.readBinFile (← resolveFixture s!"Test/Fixtures/Identity/{name}-key.der")
   check "test key is an Ed25519 PKCS8 seed" (der.size == 48)
   pure (der.extract 16 48)
 
@@ -80,7 +88,7 @@ def main : IO Unit := do
     serverRandom := bytes 3
     x25519Private := bytes 4
     certificateChain := #[serverDer, rootDer]
-    signingKey := serverKey
+    signingKey := .ed25519 serverKey
     clientAuth := some { trustStore := trust, now } }
   let hello ← get (Client.start config)
   rejected "identity without server verification" (Client.start { config with peerAuth := none })

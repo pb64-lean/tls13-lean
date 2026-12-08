@@ -10,6 +10,10 @@ Pure libpq-style server-name verification tests.
 
 open TLS13.X509
 
+private def resolveFixture (path : String) : IO String := do
+  if ← System.FilePath.pathExists path then pure path
+  else pure ("../tls13-lean+/" ++ path)
+
 private def check (label : String) (condition : Bool) : IO Unit := do
   unless condition do
     throw (IO.userError s!"{label}: assertion failed")
@@ -165,12 +169,12 @@ private def testInvalidHosts (rsa : Certificate) : IO Unit := do
   expectFailure "non-ASCII host" "éxample.test" rsa .nonASCIIHost
 
 def main : IO Unit := do
-  let rsa ← readCertificate "Test/Fixtures/X509/rsa2048.pem"
-  let p256 ← readCertificate "Test/Fixtures/X509/p256.pem"
+  let rsa ← readCertificate (← resolveFixture "Test/Fixtures/X509/rsa2048.pem")
+  let p256 ← readCertificate (← resolveFixture "Test/Fixtures/X509/p256.pem")
   let expiredLeaf ←
-    readCertificate "Test/Fixtures/Chain/expired-leaf.pem"
+    readCertificate (← resolveFixture "Test/Fixtures/Chain/expired-leaf.pem")
   let commonNameOnly ←
-    readCertificate "Test/Fixtures/Signature/rsa-pss.pem"
+    readCertificate (← resolveFixture "Test/Fixtures/Signature/rsa-pss.pem")
 
   testDNSNames rsa
   testIPAddresses rsa p256

@@ -4,6 +4,18 @@ load("@rules_lean//lean:defs.bzl", "lean_assurance_test", "lean_library")
 load("//:assurance.bzl", "TLS13_LEAN_ALLOWED_AXIOMS", "TLS13_LEAN_NATIVE_TARGETS")
 load("//:assurance_types.bzl", "TLS13_PRINCIPAL_TYPES")
 
+_HASH_PRINCIPAL_TYPES = {
+    "TLS13.KeySchedule.haclFor_implements": "∀ (hash : TLS13.KeySchedule.Hash), TLS13.KeySchedule.ImplementsFor hash (TLS13.KeySchedule.haclFor hash)",
+    "TLS13.KeySchedule.zerosFor_size": "∀ (hash : TLS13.KeySchedule.Hash), (TLS13.KeySchedule.zerosFor hash).size = hash.length",
+    "TLS13.KeySchedule.sha256_api_eq": "TLS13.KeySchedule.hashLen = TLS13.KeySchedule.Hash.sha256.length ∧ TLS13.KeySchedule.zeros = TLS13.KeySchedule.zerosFor .sha256 ∧ TLS13.KeySchedule.expandLabel = TLS13.KeySchedule.expandLabelFor .sha256 ∧ TLS13.KeySchedule.deriveSecret = TLS13.KeySchedule.deriveSecretFor .sha256 ∧ (fun psk => TLS13.KeySchedule.earlySecret psk) = (fun psk => TLS13.KeySchedule.earlySecretFor .sha256 psk) ∧ TLS13.KeySchedule.handshakeSecret = TLS13.KeySchedule.handshakeSecretFor .sha256 ∧ TLS13.KeySchedule.masterSecret = TLS13.KeySchedule.masterSecretFor .sha256",
+    "TLS13.KeySchedule.expandLabelFor_spec": "∀ {hash : TLS13.KeySchedule.Hash} {H : TLS13.KeySchedule.Spec.Hkdf}, TLS13.KeySchedule.ImplementsFor hash H → ∀ (secret : ByteArray) (label : TLS13.KeySchedule.Spec.Label) (context : ByteArray) (length : Nat), TLS13.KeySchedule.expandLabelFor hash secret label.text context length = TLS13.KeySchedule.Spec.expandLabel H secret label context length",
+    "TLS13.KeySchedule.deriveSecretFor_spec": "∀ {hash : TLS13.KeySchedule.Hash} {H : TLS13.KeySchedule.Spec.Hkdf}, TLS13.KeySchedule.ImplementsFor hash H → ∀ (secret : ByteArray) (label : TLS13.KeySchedule.Spec.Label) (transcriptHash : ByteArray), TLS13.KeySchedule.deriveSecretFor hash secret label.text transcriptHash = TLS13.KeySchedule.Spec.deriveSecret H secret label transcriptHash",
+    "TLS13.KeySchedule.earlySecretFor_spec": "∀ {hash : TLS13.KeySchedule.Hash} {H : TLS13.KeySchedule.Spec.Hkdf}, TLS13.KeySchedule.ImplementsFor hash H → ∀ (inp : TLS13.KeySchedule.Spec.Inputs), TLS13.KeySchedule.earlySecretFor hash inp.psk = TLS13.KeySchedule.Spec.earlySecret H inp",
+    "TLS13.KeySchedule.handshakeSecretFor_spec": "∀ {hash : TLS13.KeySchedule.Hash} {H : TLS13.KeySchedule.Spec.Hkdf}, TLS13.KeySchedule.ImplementsFor hash H → ∀ (inp : TLS13.KeySchedule.Spec.Inputs), TLS13.KeySchedule.handshakeSecretFor hash (TLS13.KeySchedule.earlySecretFor hash inp.psk) inp.ecdhe (inp.hash TLS13.KeySchedule.Spec.Transcript.empty) = TLS13.KeySchedule.Spec.handshakeSecret H inp",
+    "TLS13.KeySchedule.masterSecretFor_spec": "∀ {hash : TLS13.KeySchedule.Hash} {H : TLS13.KeySchedule.Spec.Hkdf}, TLS13.KeySchedule.ImplementsFor hash H → ∀ (inp : TLS13.KeySchedule.Spec.Inputs), TLS13.KeySchedule.masterSecretFor hash (TLS13.KeySchedule.Spec.handshakeSecret H inp) (inp.hash TLS13.KeySchedule.Spec.Transcript.empty) = TLS13.KeySchedule.Spec.masterSecret H inp",
+    "TLS13.KeySchedule.derivedFor_spec": "∀ {hash : TLS13.KeySchedule.Hash} {H : TLS13.KeySchedule.Spec.Hkdf}, TLS13.KeySchedule.ImplementsFor hash H → ∀ (inp : TLS13.KeySchedule.Spec.Inputs) (d : TLS13.KeySchedule.Spec.Derived), TLS13.KeySchedule.deriveSecretFor hash (TLS13.KeySchedule.Spec.secret H inp d.parent) d.label.text (inp.hash d.context) = TLS13.KeySchedule.Spec.derived H inp d",
+}
+
 # Pure-Lean TLS 1.3 key-schedule specification/refinement and X.509 stack,
 # built on the HaclStar crypto bindings. The record layer, handshake codecs,
 # and client/server state machines live in //Tls.
@@ -21,6 +33,12 @@ lean_library(
         "X509/Hostname.lean",
         "X509/OID.lean",
         "X509/PEM.lean",
+        "X509/PeerIP.lean",
+        "X509/PeerURI.lean",
+        "X509/PeerNames.lean",
+        "X509/PeerQuote.lean",
+        "X509/PeerUnicode.lean",
+        "X509/PeerPolicies.lean",
         "X509/RSA.lean",
         "X509/Signature.lean",
         "X509/Time.lean",
@@ -33,6 +51,7 @@ lean_library(
     srcs = [
         "X509/Chain/Laws.lean",
         "X509/Hostname/Laws.lean",
+        "X509/RSA/Laws.lean",
     ],
     deps = [":tls13"],
 )
@@ -61,6 +80,40 @@ lean_assurance_test(
     policy_mode = "exact",
     unaudited_module_prefixes = ["HaclStar"],
     principal_theorems = [
+        "TLS13.X509.PeerIP.address_error_bytes",
+        "TLS13.X509.PeerIP.address_width",
+        "TLS13.X509.PeerIP.ipv4_zone_empty",
+        "TLS13.X509.PeerIP.parse_ipv4_source",
+        "TLS13.X509.PeerIP.parse_ipv6_source",
+        "TLS13.X509.PeerNames.matchParsedURI_empty",
+        "TLS13.X509.PeerNames.matchParsedURI_source",
+        "TLS13.X509.PeerURI.escapedPart_checked",
+        "TLS13.X509.PeerURI.parse_fragment_failure",
+        "TLS13.X509.PeerURI.parse_host_source",
+        "TLS13.X509.PeerURI.parse_main_failure",
+
+        "TLS13.X509.PeerPolicies.constrain_le",
+        "TLS13.X509.PeerPolicies.finish_required",
+        "TLS13.X509.PeerPolicies.valid_source",
+        "TLS13.X509.PeerPolicies.anchor_only",
+
+        "TLS13.X509.Certificate.decodePeer_encoded",
+
+        "TLS13.X509.RSA.verifyPeerPSS_guard",
+        "TLS13.X509.RSA.verifyPeerPSS_source",
+        "TLS13.X509.Certificate.parseECPublicKey_p224",
+        "TLS13.X509.Signature.verify_p224_source",
+        "TLS13.X509.RSA.encode_checks",
+        "TLS13.X509.RSA.hash_length",
+        "TLS13.KeySchedule.haclFor_implements",
+        "TLS13.KeySchedule.zerosFor_size",
+        "TLS13.KeySchedule.sha256_api_eq",
+        "TLS13.KeySchedule.expandLabelFor_spec",
+        "TLS13.KeySchedule.deriveSecretFor_spec",
+        "TLS13.KeySchedule.earlySecretFor_spec",
+        "TLS13.KeySchedule.handshakeSecretFor_spec",
+        "TLS13.KeySchedule.masterSecretFor_spec",
+        "TLS13.KeySchedule.derivedFor_spec",
         "TLS13.X509.Chain.validate_authenticated_path",
         "TLS13.X509.Chain.ValidationEvidence.path_endpoints",
         "TLS13.X509.Chain.ValidationEvidence.all_valid",
@@ -98,7 +151,7 @@ lean_assurance_test(
         "TLS13.X509.Chain.checkIssuer_verifies",
         "TLS13.X509.Chain.validate_leaf_keyUsage",
     ],
-    principal_theorem_types = TLS13_PRINCIPAL_TYPES,
+    principal_theorem_types = TLS13_PRINCIPAL_TYPES | _HASH_PRINCIPAL_TYPES,
     expected_unsafe_constants = [],
     expected_partial_definitions = [],
     expected_opaque_constants = [],

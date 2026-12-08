@@ -1,10 +1,14 @@
 module
 
 public import Tls.Server
+public import Tls.Server.SessionLaws
 public import Tls.Record.Laws
+public import Tls.Signing.Laws
 public import TLS13.KeySchedule.Refinement
 import all Tls.Server
 import all Tls.Record
+import all Tls.Server.SessionLaws
+import all Tls.Record.Laws
 
 set_option backward.do.legacy true
 
@@ -107,6 +111,26 @@ private theorem byteArray_eq_of_beq {a b : ByteArray} (h : (a == b) = true) :
   have hd : a.data = b.data := eq_of_beq h'
   cases a; cases b; simp_all
 
+/-- The actual retry validator retains the original legacy version even though
+that field does not select TLS 1.3 when supported_versions is present. -/
+theorem checkRetryClientHello_legacyVersion {first second : Handshake.ClientHello}
+    {group : Handshake.NamedGroup} {hash : TLS13.KeySchedule.Hash}
+    (checked : checkRetryClientHello first second group hash = .ok ()) :
+    second.legacyVersion = first.legacyVersion := by
+  unfold checkRetryClientHello at checked
+  obtain ⟨version, _⟩ := unless_ok checked
+  exact eq_of_beq version
+
+/-- A changed retry legacy version fails before any later retry or binder
+checks, without normalizing either original ClientHello. -/
+theorem checkRetryClientHello_legacyVersion_changed (first second : Handshake.ClientHello)
+    (group : Handshake.NamedGroup) (hash : TLS13.KeySchedule.Hash)
+    (changed : second.legacyVersion ≠ first.legacyVersion) :
+    checkRetryClientHello first second group hash =
+      .error (.invalidRetryClientHello "legacy_version changed") := by
+  simp [checkRetryClientHello, changed]
+  rfl
+
 /-- **The retry comparison is a byte comparison.** RFC 8446 §4.1.2 requires a
 second ClientHello to repeat the first one unchanged except for a short list of
 permitted edits. `checkRetryClientHello` enforces that by comparing the *parsed*
@@ -124,16 +148,18 @@ its `key_share`, drops `early_data`, updates a PSK binder or changes padding
 changes the extension list on purpose, and then the bodies legitimately differ —
 `checkRetryClientHello` still pins every *other* field, `retryStableExtensions`
 included. -/
-theorem checkRetryClientHello_body_eq {msg₁ msg₂ : Handshake.Message}
+theorem checkRetryClientHello_body_eq {hash : TLS13.KeySchedule.Hash}
+    {msg₁ msg₂ : Handshake.Message}
     {ch₁ ch₂ : Handshake.ClientHello} {group : Handshake.NamedGroup}
     (h₁ : Handshake.parseClientHello msg₁ = .ok ch₁)
     (h₂ : Handshake.parseClientHello msg₂ = .ok ch₂)
     (h13 : ch₁.offersTls13 = true)
-    (hcheck : checkRetryClientHello ch₁ ch₂ group = .ok ())
+    (hcheck : checkRetryClientHello ch₁ ch₂ group hash = .ok ())
     (hexts : ch₁.extensions = ch₂.extensions) :
     msg₁.body = msg₂.body := by
   unfold checkRetryClientHello at hcheck
   simp only [pure_bind] at hcheck
+  obtain ⟨hversion, hcheck⟩ := unless_ok hcheck
   obtain ⟨hrandom, hcheck⟩ := unless_ok hcheck
   obtain ⟨hsid, hcheck⟩ := unless_ok hcheck
   obtain ⟨hcs, hcheck⟩ := unless_ok hcheck
@@ -143,6 +169,7 @@ theorem checkRetryClientHello_body_eq {msg₁ msg₂ : Handshake.Message}
     (byteArray_eq_of_beq hsid).symm
     (eq_of_beq hcs).symm
     hexts
+    (eq_of_beq hversion).symm
 
 
 /-- The write side of one engine step: how the connection's own `seal` calls
@@ -169,6 +196,22 @@ private theorem sealHandshakeFlight_write {keys keys' : Record.TrafficKeys}
   decreasing_by
     have : 0 < Record.maxPlaintextLength := by decide
     omega
+
+private theorem issueTicketFlight_write {state : State} {hello : Handshake.ClientHello}
+    {master transcript expectedFinished : ByteArray} {keys next : Record.TrafficKeys} {wire : ByteArray}
+    (issued : issueTicketFlight state hello master transcript expectedFinished keys = .ok (next, wire)) :
+    Record.Extends (some keys) (some next) := by
+  rcases issueTicketFlight_source issued with ⟨rfl, _⟩ | ⟨_, _, _, _, _, _, _, _, sealed⟩
+  · exact Record.Extends.refl _
+  · exact sealHandshakeFlight_write sealed
+
+private theorem issueTicketFlight_protects {H : TLS13.KeySchedule.Spec.Hkdf}
+    {state : State} {hello : Handshake.ClientHello} {master transcript expectedFinished secret : ByteArray}
+    {keys next : Record.TrafficKeys} {wire : ByteArray}
+    (issued : issueTicketFlight state hello master transcript expectedFinished keys = .ok (next, wire))
+    (protects : keys.ProtectsWith H secret) : next.ProtectsWith H secret := by
+  obtain ⟨hs, hk, hiv, hsu⟩ := issueTicketFlight_fields issued
+  simpa only [Record.TrafficKeys.ProtectsWith, hs, hk, hiv, hsu] using protects
 
 private theorem sealChunks_write {keys keys' : Record.TrafficKeys}
     {plaintext : ByteArray} {offset : Nat} {records records' : Array ByteArray}
@@ -348,7 +391,14 @@ private theorem completeClientHello_write {state next : State}
   simp only [pure_bind] at h
   obtain ⟨exchanged, _, h⟩ := except_bind_ok_inv h
   obtain ⟨serverPublic, sharedSecret⟩ := exchanged
+  unfold completeCertificateFlight at h
+  dsimp only at h
+  simp only [pure_bind] at h
+  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
   obtain ⟨_, h⟩ := unless_ok h
+  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+  split at h
+  case h_2 => cases h
   obtain ⟨serverHello, _, h⟩ := except_bind_ok_inv h
   obtain ⟨serverWriteKeys, _, h⟩ := except_bind_ok_inv h
   obtain ⟨clientReadKeys, _, h⟩ := except_bind_ok_inv h
@@ -357,7 +407,7 @@ private theorem completeClientHello_write {state next : State}
   obtain ⟨certificate, _, h⟩ := except_bind_ok_inv h
   split at h
   case h_2 => cases h
-  obtain ⟨_, h⟩ := unless_ok h
+  obtain ⟨signature, _, h⟩ := except_bind_ok_inv h
   obtain ⟨certVerify, _, h⟩ := except_bind_ok_inv h
   obtain ⟨serverFinished, _, h⟩ := except_bind_ok_inv h
   obtain ⟨serverApplicationKeys, _, h⟩ := except_bind_ok_inv h
@@ -370,10 +420,51 @@ private theorem completeClientHello_write {state next : State}
       (Record.Extends.trans (sealHandshakeFlight_write hflight)
         (Record.Extends.rekey flightKeys serverApplicationKeys))
   split at h
-  · cases h; exact hgoal
+  · obtain ⟨⟨ticketKeys, ticketWire⟩, hticket, h⟩ := except_bind_ok_inv h
+    cases h; exact Record.Extends.trans hgoal (issueTicketFlight_write hticket)
   · obtain ⟨ccsWire, _, h⟩ := except_bind_ok_inv h
+    obtain ⟨⟨ticketKeys, ticketWire⟩, hticket, h⟩ := except_bind_ok_inv h
     cases h
-    exact hgoal
+    exact Record.Extends.trans hgoal (issueTicketFlight_write hticket)
+
+private theorem completeResumedClientHello_write {state next : State}
+    {hello : Handshake.ClientHello} {group : Handshake.NamedGroup}
+    {transcriptPrefix serverPublic sharedSecret wire : ByteArray} {selection : SessionTicket.Selection}
+    (h : completeResumedClientHello state hello group transcriptPrefix serverPublic sharedSecret selection =
+      .ok (next, wire)) : WriteEffect state next := by
+  unfold completeResumedClientHello at h
+  simp only [pure_bind] at h
+  obtain ⟨_, h⟩ := unless_ok h
+  obtain ⟨_, h⟩ := unless_ok h
+  obtain ⟨serverHello, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨serverWriteKeys, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨clientReadKeys, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨encryptedExtensions, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨serverFinished, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨serverApplicationKeys, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨clientApplicationKeys, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨⟨flightKeys, sealedFlight⟩, hflight, h⟩ := except_bind_ok_inv h
+  obtain ⟨helloWire, _, h⟩ := except_bind_ok_inv h
+  have initial : Record.Extends state.writeKeys? (some serverApplicationKeys) :=
+    Record.Extends.trans (extends_fresh state.writeKeys? serverWriteKeys)
+      (Record.Extends.trans (sealHandshakeFlight_write hflight)
+        (Record.Extends.rekey flightKeys serverApplicationKeys))
+  split at h
+  · obtain ⟨ccsWire, _, h⟩ := except_bind_ok_inv h
+    obtain ⟨⟨ticketKeys, ticketWire⟩, issued, h⟩ := except_bind_ok_inv h
+    cases h
+    exact Record.Extends.trans initial (issueTicketFlight_write issued)
+  · obtain ⟨⟨ticketKeys, ticketWire⟩, issued, h⟩ := except_bind_ok_inv h
+    cases h
+    exact Record.Extends.trans initial (issueTicketFlight_write issued)
+
+private theorem completeSelectedClientHello_write {state next : State}
+    {hello : Handshake.ClientHello} {group : Handshake.NamedGroup} {transcriptPrefix wire : ByteArray}
+    (h : completeSelectedClientHello state hello group transcriptPrefix = .ok (next, wire)) :
+    WriteEffect state next := by
+  obtain ⟨_, _, _, full | ⟨_, _, resumed⟩⟩ := completeSelectedClientHello_source h
+  · exact completeClientHello_write full.2
+  · exact completeResumedClientHello_write resumed
 
 private theorem sendHelloRetryRequest_write {state next : State}
     {message : Handshake.Message} {hello : Handshake.ClientHello}
@@ -396,25 +487,11 @@ private theorem acceptClientHello_write {state next : State}
     {message : Handshake.Message} {wire : ByteArray}
     (h : acceptClientHello state message = .ok (next, wire)) :
     WriteEffect state next := by
-  unfold acceptClientHello at h
-  obtain ⟨hello, _, h⟩ := except_bind_ok_inv h
-  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-  split at h <;>
-    first
-      | (obtain ⟨group, _, h⟩ := except_bind_ok_inv h
-         split at h
-         · exact completeClientHello_write h
-         · exact sendHelloRetryRequest_write h)
-      | (split at h <;>
-          first
-            | cases h
-            | (split at h <;>
-                first
-                  | cases h
-                  | (obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-                     exact completeClientHello_write h)))
-      | cases h
+  obtain ⟨hello, _, dispatch⟩ := acceptedHello_source h
+  rcases dispatch with ⟨_, suite, group, _, completed | retry⟩ | ⟨_, group, completed⟩
+  · exact (completeSelectedClientHello_write completed : Record.Extends _ _)
+  · exact (sendHelloRetryRequest_write retry : Record.Extends _ _)
+  · exact completeSelectedClientHello_write completed
 
 private theorem acceptClientFinished_write {state next : State}
     {message : Handshake.Message}
@@ -471,6 +548,14 @@ private theorem prepareClientFlight_frame {state next : State}
   · cases h
     exact ⟨rfl, rfl, rfl, rfl⟩
 
+private theorem finishRequestedTicket_write {state next : State} {wire : ByteArray}
+    (issued : finishRequestedTicket state = .ok (next, wire)) : WriteEffect state next := by
+  rcases finishRequestedTicket_source issued with ⟨rfl, _⟩ | ⟨_, _, _, _, _, _, present, sealed, rfl⟩
+  · exact Record.Extends.refl _
+  · unfold WriteEffect
+    simp only [present]
+    exact issueTicketFlight_write sealed
+
 private theorem processProtectedRecord_write {state next : State}
     {record : Record.RawRecord} {plain wire : ByteArray}
     (h : processProtectedRecord state record = .ok (next, plain, wire)) :
@@ -490,15 +575,21 @@ private theorem processProtectedRecord_write {state next : State}
            cases h
            exact Record.Extends.refl _)
         | (obtain ⟨_, h⟩ := if_throw_ok h
+           obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+           obtain ⟨requested, hrequested, h⟩ := except_bind_ok_inv h
+           obtain ⟨⟨ticketed, ticketWire⟩, hticketed, h⟩ := except_bind_ok_inv h
            obtain ⟨prepared, hprepared, h⟩ := except_bind_ok_inv h
            obtain ⟨pair, hpb, h⟩ := except_bind_ok_inv h
            obtain ⟨stateH, wireH⟩ := pair
            cases h
-           have hw := processHandshakeBuffer_write hpb
+           have hw := processHandshakeBuffer_write (processHandshakeAfterTicket_ok hpb)
            have hf := (prepareClientFlight_frame hprepared).2.2.1
            unfold WriteEffect at hw ⊢
            rw [hf] at hw
-           exact hw)
+           have ht : Record.Extends requested.writeKeys? stateH.writeKeys? :=
+             Record.Extends.trans (finishRequestedTicket_write hticketed) hw
+           rw [(prepareRequestedClientFlight_frame hrequested).2.2.1] at ht
+           exact ht)
         | (obtain ⟨_, h⟩ := unless_ok h
            obtain ⟨pair, hpa, h⟩ := except_bind_ok_inv h
            obtain ⟨stateA, wireA⟩ := pair
@@ -514,6 +605,7 @@ private theorem feedPlaintextClientHello_write {state next : State}
   unfold feedPlaintextClientHello at h
   simp only [pure_bind] at h
   obtain ⟨_, h⟩ := if_throw_ok h
+  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
   have hw := processHandshakeBuffer_write h
   exact hw
 
@@ -565,6 +657,14 @@ private theorem processRecords_write {state : State}
           have h2 := ih h
           exact Record.Extends.trans h1 h2
 
+/-- Error normalization may install a fresh handshake epoch after publishing a
+protected signing-failure prefix. Ordinary failures preserve the latest epoch.
+The prefix's actual sealing provenance is covered separately by FailureLaws. -/
+private theorem failureFromError_write (state : State) (error : Error)
+    (pending : ByteArray) : WriteEffect state (failureFromError state error pending).state := by
+  cases error <;> simp only [WriteEffect, failureFromError]
+  all_goals first | exact Record.Extends.refl _ | exact extends_fresh _ _
+
 private theorem processRecords_write_error {state : State}
     {records : List Record.RawRecord} {plaintext wireBytes : ByteArray}
     {failure : Failure}
@@ -578,7 +678,7 @@ private theorem processRecords_write_error {state : State}
       · cases h
       · split at h
         · cases h
-          exact Record.Extends.refl _
+          exact failureFromError_write _ _ _
         · rename_i stateN cleartext outbound hpr
           have h1 := processRecord_write hpr
           have h2 := ih h
@@ -882,7 +982,14 @@ private theorem completeClientHello_wellFormed {state next : State}
   simp only [pure_bind] at h
   obtain ⟨exchanged, _, h⟩ := except_bind_ok_inv h
   obtain ⟨serverPublic, sharedSecret⟩ := exchanged
+  unfold completeCertificateFlight at h
+  dsimp only at h
+  simp only [pure_bind] at h
+  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
   obtain ⟨_, h⟩ := unless_ok h
+  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+  split at h
+  case h_2 => cases h
   obtain ⟨serverHello, _, h⟩ := except_bind_ok_inv h
   obtain ⟨serverWriteKeys, _, h⟩ := except_bind_ok_inv h
   obtain ⟨clientReadKeys, _, h⟩ := except_bind_ok_inv h
@@ -891,7 +998,7 @@ private theorem completeClientHello_wellFormed {state next : State}
   obtain ⟨certificate, _, h⟩ := except_bind_ok_inv h
   split at h
   case h_2 => cases h
-  obtain ⟨_, h⟩ := unless_ok h
+  obtain ⟨signature, _, h⟩ := except_bind_ok_inv h
   obtain ⟨certVerify, _, h⟩ := except_bind_ok_inv h
   obtain ⟨serverFinished, _, h⟩ := except_bind_ok_inv h
   obtain ⟨serverApplicationKeys, _, h⟩ := except_bind_ok_inv h
@@ -900,13 +1007,34 @@ private theorem completeClientHello_wellFormed {state next : State}
   obtain ⟨flightKeys, sealedFlight⟩ := flightSealed
   obtain ⟨serverHelloWire, _, h⟩ := except_bind_ok_inv h
   split at h
-  · cases h
-    exact ⟨fun hc => (by cases hc), fun _ => rfl,
-      fun hp => (by rcases hp with hp | hp <;> cases hp)⟩
-  · obtain ⟨ccsWire, _, h⟩ := except_bind_ok_inv h
+  · obtain ⟨⟨ticketKeys, ticketWire⟩, hticket, h⟩ := except_bind_ok_inv h
     cases h
     exact ⟨fun hc => (by cases hc), fun _ => rfl,
       fun hp => (by rcases hp with hp | hp <;> cases hp)⟩
+  · obtain ⟨ccsWire, _, h⟩ := except_bind_ok_inv h
+    obtain ⟨⟨ticketKeys, ticketWire⟩, hticket, h⟩ := except_bind_ok_inv h
+    cases h
+    exact ⟨fun hc => (by cases hc), fun _ => rfl,
+      fun hp => (by rcases hp with hp | hp <;> cases hp)⟩
+
+private theorem completeResumedClientHello_wellFormed {state next : State}
+    {hello : Handshake.ClientHello} {group : Handshake.NamedGroup}
+    {transcriptPrefix serverPublic sharedSecret wire : ByteArray} {selection : SessionTicket.Selection}
+    (h : completeResumedClientHello state hello group transcriptPrefix serverPublic sharedSecret selection =
+      .ok (next, wire)) : next.WellFormed := by
+  unfold completeResumedClientHello at h
+  simp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at h
+  repeat' first | (split at h) | (cases h)
+  all_goals exact ⟨fun hc => (by cases hc), fun _ => rfl,
+    fun hp => (by rcases hp with hp | hp <;> cases hp)⟩
+
+private theorem completeSelectedClientHello_wellFormed {state next : State}
+    {hello : Handshake.ClientHello} {group : Handshake.NamedGroup} {transcriptPrefix wire : ByteArray}
+    (h : completeSelectedClientHello state hello group transcriptPrefix = .ok (next, wire)) :
+    next.WellFormed := by
+  obtain ⟨_, _, _, full | ⟨_, _, resumed⟩⟩ := completeSelectedClientHello_source h
+  · exact completeClientHello_wellFormed full.2
+  · exact completeResumedClientHello_wellFormed resumed
 
 private theorem sendHelloRetryRequest_wellFormed {state next : State}
     {message : Handshake.Message} {hello : Handshake.ClientHello}
@@ -933,25 +1061,11 @@ private theorem acceptClientHello_wellFormed {state next : State}
     (h : acceptClientHello state message = .ok (next, wire))
     (hkeys : state.readKeys? = none ∧ state.writeKeys? = none) :
     next.WellFormed := by
-  unfold acceptClientHello at h
-  obtain ⟨hello, _, h⟩ := except_bind_ok_inv h
-  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-  split at h <;>
-    first
-      | (obtain ⟨group, _, h⟩ := except_bind_ok_inv h
-         split at h
-         · exact completeClientHello_wellFormed h
-         · exact sendHelloRetryRequest_wellFormed h hkeys)
-      | (split at h <;>
-          first
-            | cases h
-            | (split at h <;>
-                first
-                  | cases h
-                  | (obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-                     exact completeClientHello_wellFormed h)))
-      | cases h
+  obtain ⟨hello, _, dispatch⟩ := acceptedHello_source h
+  rcases dispatch with ⟨_, suite, group, _, completed | retry⟩ | ⟨_, group, completed⟩
+  · exact completeSelectedClientHello_wellFormed completed
+  · exact sendHelloRetryRequest_wellFormed retry hkeys
+  · exact completeSelectedClientHello_wellFormed completed
 
 /-- **The server becomes connected only by verifying the client Finished**
 against the value it computed when it built its own flight. This is the only
@@ -960,7 +1074,7 @@ theorem acceptClientFinished_verified {state next : State}
     {message : Handshake.Message}
     (h : acceptClientFinished state message = .ok next) :
     ∃ finished expected,
-      Handshake.parseFinished message = .ok finished ∧
+      Handshake.parseFinished message state.suite.hash = .ok finished ∧
         state.expectedClientFinished? = some expected ∧
         constantTimeEq expected finished.verifyData = true := by
   unfold acceptClientFinished at h
@@ -970,7 +1084,7 @@ theorem acceptClientFinished_verified {state next : State}
   · rename_i expected hexp
     split at h
     · rename_i hverify
-      exact ⟨finished, expected, liftHandshake_ok hfin, hexp, hverify⟩
+      exact ⟨finished, expected, liftFinishedHandshake_ok hfin, hexp, hverify⟩
     · cases h
   · cases h
 
@@ -1022,6 +1136,32 @@ private theorem processHandshakeBuffer_wellFormed {state next : State}
 private theorem phase_eq_of_beq {p q : Phase} (h : (p == q) = true) : p = q := by
   cases p <;> cases q <;> first | rfl | exact absurd h (by decide)
 
+private theorem prepareRequestedClientFlight_wellFormed {state next : State}
+    (prepared : prepareRequestedClientFlight state = .ok next)
+    (hinv : state.WellFormed) : next.WellFormed := by
+  unfold prepareRequestedClientFlight at prepared
+  split at prepared
+  · rename_i enabled
+    have hphase : state.phase = .waitingClientFinished := by
+      have hp : (state.phase == .waitingClientFinished) = true := by
+        cases e : state.phase == .waitingClientFinished <;> simp_all
+      exact phase_eq_of_beq hp
+    obtain ⟨⟨auth, buffer⟩, _, prepared⟩ := except_bind_ok_inv prepared
+    cases prepared
+    refine ⟨?_, ?_, ?_⟩
+    · intro hc; simp_all
+    · intro _; exact hinv.2.1 (.inl hphase)
+    · intro hc; simp_all
+  · cases prepared; exact hinv
+
+private theorem finishRequestedTicket_wellFormed {state next : State} {wire : ByteArray}
+    (issued : finishRequestedTicket state = .ok (next, wire))
+    (hinv : state.WellFormed) : next.WellFormed := by
+  rcases finishRequestedTicket_source issued with ⟨rfl, _⟩ | ⟨_, _, _, _, _, _, present, _, rfl⟩
+  · exact hinv
+  · exact wellFormed_transfer hinv rfl (.inl rfl) rfl rfl
+      (.inr ⟨⟨_, rfl⟩, by simp [present]⟩)
+
 private theorem prepareClientFlight_wellFormed {state next : State}
     (h : prepareClientFlight state = .ok next)
     (hinv : state.WellFormed) : next.WellFormed := by
@@ -1066,12 +1206,17 @@ private theorem processProtectedRecord_wellFormed {state next : State}
            cases h
            exact hinv')
         | (obtain ⟨_, h⟩ := if_throw_ok h
+           obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+           obtain ⟨requested, hrequested, h⟩ := except_bind_ok_inv h
+           obtain ⟨⟨ticketed, ticketWire⟩, hticketed, h⟩ := except_bind_ok_inv h
            obtain ⟨prepared, hprepared, h⟩ := except_bind_ok_inv h
            obtain ⟨pair, hpb, h⟩ := except_bind_ok_inv h
            obtain ⟨stateH, wireH⟩ := pair
            cases h
-           exact processHandshakeBuffer_wellFormed hpb
-             (prepareClientFlight_wellFormed hprepared hinv'))
+           exact processHandshakeBuffer_wellFormed (processHandshakeAfterTicket_ok hpb)
+             (prepareClientFlight_wellFormed hprepared
+               (finishRequestedTicket_wellFormed hticketed
+                 (prepareRequestedClientFlight_wellFormed hrequested hinv'))))
         | (obtain ⟨_, h⟩ := unless_ok h
            obtain ⟨pair, hpa, h⟩ := except_bind_ok_inv h
            obtain ⟨stateA, wireA⟩ := pair
@@ -1086,6 +1231,7 @@ private theorem feedPlaintextClientHello_wellFormed {state next : State}
   unfold feedPlaintextClientHello at h
   simp only [pure_bind] at h
   obtain ⟨_, h⟩ := if_throw_ok h
+  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
   exact processHandshakeBuffer_wellFormed h
     (wellFormed_transfer hinv rfl (.inl rfl) rfl rfl (.inl rfl))
 
@@ -1347,13 +1493,18 @@ private theorem processProtectedRecord_plaintext {state next : State}
       cases h
       exact phase_eq_of_beq hph
     · obtain ⟨_, h⟩ := if_throw_ok h
+      obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+      obtain ⟨requested, hrequested, h⟩ := except_bind_ok_inv h
+      obtain ⟨⟨ticketed, ticketWire⟩, hticketed, h⟩ := except_bind_ok_inv h
       obtain ⟨prepared, hprepared, h⟩ := except_bind_ok_inv h
       obtain ⟨pair, hpb, h⟩ := except_bind_ok_inv h
       obtain ⟨stateH, wireH⟩ := pair
       cases h
       rcases hp with hc | hne
-      · exact processHandshakeBuffer_connected hpb
-          ((prepareClientFlight_frame hprepared).1.trans hc)
+      · exact processHandshakeBuffer_connected (processHandshakeAfterTicket_ok hpb)
+          ((prepareClientFlight_frame hprepared).1.trans
+            ((finishRequestedTicket_frame hticketed).1.trans
+              ((prepareRequestedClientFlight_frame hrequested).1.trans hc)))
       · exact absurd hne (by decide)
     · obtain ⟨_, h⟩ := unless_ok h
       obtain ⟨pair, hpa, h⟩ := except_bind_ok_inv h
@@ -1710,9 +1861,9 @@ theorem sendHelloRetryRequest_messageHash {state next : State}
     {group : Handshake.NamedGroup} {wire : ByteArray}
     (h : sendHelloRetryRequest state message hello group = .ok (next, wire)) :
     ∃ retry messageHash,
-      Handshake.encodeHelloRetryRequest hello.legacySessionId group = .ok retry ∧
+      Handshake.encodeHelloRetryRequest hello.legacySessionId group state.suite.code = .ok retry ∧
         Handshake.frame Handshake.messageHashType
-            (HaclStar.sha256 message.encoded) = .ok messageHash ∧
+            (state.suite.hash.digest message.encoded) = .ok messageHash ∧
         next.transcript = messageHash.encoded ++ retry.encoded ∧
         next.retryHello? = some hello := by
   unfold sendHelloRetryRequest at h
@@ -1736,7 +1887,7 @@ theorem acceptKeyUpdate_epoch {state next : State}
     {message : Handshake.Message} {wire : ByteArray}
     (h : acceptKeyUpdate state message = .ok (next, wire)) :
     ∃ keys keys', state.readKeys? = some keys ∧ next.readKeys? = some keys' ∧
-      Record.updateTrafficSecret keys.secret = .ok keys'.secret ∧
+      Record.updateTrafficSecret keys.secret keys.suite = .ok keys'.secret ∧
       keys'.seq = 0 := by
   unfold acceptKeyUpdate at h
   obtain ⟨update, _, h⟩ := except_bind_ok_inv h
@@ -1944,18 +2095,188 @@ open TLS13.KeySchedule
 /-- **The Finished MAC is keyed by RFC 8446 §4.4.4's `finished_key`**:
 `HKDF-Expand-Label(BaseKey, "finished", "", Hash.length)` — an *empty* context,
 not a transcript hash — and the transcript hash is the HMAC message. -/
-theorem finishedVerifyData_spec {H : Spec.Hkdf} (hi : Implements H)
-    (trafficSecret transcriptHash : ByteArray) :
-    finishedVerifyData trafficSecret transcriptHash =
-      HaclStar.hmacSha256 (Spec.finishedKey H trafficSecret) transcriptHash := by
-  have he : expandLabel trafficSecret (Spec.Label.finished).text ByteArray.empty
-      hashLen = Spec.finishedKey H trafficSecret := by
-    rw [show (hashLen : Nat) = H.hashLen from hi.hashLen_eq.symm]
-    exact expandLabel_spec hi trafficSecret .finished ByteArray.empty H.hashLen
-  exact congrArg (fun k => HaclStar.hmacSha256 k transcriptHash) he
+theorem finishedVerifyData_spec {hash : Hash} {H : Spec.Hkdf}
+    (hi : ImplementsFor hash H) (trafficSecret transcriptHash : ByteArray) :
+    finishedVerifyData trafficSecret transcriptHash hash =
+      hash.hmac (Spec.finishedKey H trafficSecret) transcriptHash := by
+  have he : expandLabelFor hash trafficSecret (Spec.Label.finished).text ByteArray.empty
+      hash.length = Spec.finishedKey H trafficSecret := by
+    rw [show hash.length = H.hashLen from hi.hashLen_eq.symm]
+    exact expandLabelFor_spec hi trafficSecret .finished ByteArray.empty H.hashLen
+  exact congrArg (fun k => hash.hmac k transcriptHash) he
+
+/-- Both emitted server flights retain the selected suite and publish its wire
+identifier. The retry flight does not choose another suite. -/
+theorem sendHelloRetryRequest_suite {state next : State} {message : Handshake.Message}
+    {hello : Handshake.ClientHello} {group : Handshake.NamedGroup} {wire : ByteArray}
+    (called : sendHelloRetryRequest state message hello group = .ok (next, wire)) :
+    next.suite = state.suite ∧ next.cipherSuiteSelected = some state.suite.code := by
+  unfold sendHelloRetryRequest at called
+  simp only [pure_bind] at called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  split at called
+  · obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+    cases called
+    exact ⟨rfl, rfl⟩
+  · cases called
+    exact ⟨rfl, rfl⟩
+
+theorem completeClientHello_suite {state next : State} {hello : Handshake.ClientHello}
+    {group : Handshake.NamedGroup} {transcriptPrefix wire : ByteArray}
+    (called : completeClientHello state hello group transcriptPrefix = .ok (next, wire)) :
+    next.suite = state.suite ∧ next.cipherSuiteSelected = some state.suite.code := by
+  unfold completeClientHello at called
+  simp only [pure_bind] at called
+  obtain ⟨⟨_, _⟩, _, called⟩ := except_bind_ok_inv called
+  unfold completeCertificateFlight at called
+  dsimp only at called
+  simp only [pure_bind] at called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, called⟩ := unless_ok called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  split at called
+  case h_2 => cases called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  split at called
+  case h_2 => cases called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨⟨_, _⟩, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  split at called
+  · obtain ⟨⟨ticketKeys, ticketWire⟩, hticket, called⟩ := except_bind_ok_inv called
+    cases called
+    exact ⟨rfl, rfl⟩
+  · obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+    obtain ⟨⟨ticketKeys, ticketWire⟩, hticket, called⟩ := except_bind_ok_inv called
+    cases called
+    exact ⟨rfl, rfl⟩
+
+/-- A retry keeps the same private signing material for the eventual flight.
+It has not invoked the signing operation. -/
+theorem sendHelloRetryRequest_signing_preserved {state next : State}
+    {message : Handshake.Message} {hello : Handshake.ClientHello}
+    {group : Handshake.NamedGroup} {wire : ByteArray}
+    (called : sendHelloRetryRequest state message hello group = .ok (next, wire)) :
+    next.signingKey = state.signingKey ∧ next.signingEntropy = state.signingEntropy ∧
+      next.signatureSchemeSelected = state.signatureSchemeSelected := by
+  unfold sendHelloRetryRequest at called
+  simp only [pure_bind] at called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  split at called
+  · obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+    cases called
+    exact ⟨rfl, rfl, rfl⟩
+  · cases called
+    exact ⟨rfl, rfl, rfl⟩
+
+/-- A successful signed flight removes the private key and one-use signing
+entropy from the retained state, while retaining a public signature scheme. -/
+theorem completeClientHello_signing_erased {state next : State}
+    {hello : Handshake.ClientHello} {group : Handshake.NamedGroup}
+    {transcriptPrefix wire : ByteArray}
+    (called : completeClientHello state hello group transcriptPrefix = .ok (next, wire)) :
+    next.signingKey = none ∧ next.signingEntropy = {} ∧
+      next.signatureSchemeSelected.isSome = true := by
+  unfold completeClientHello at called
+  simp only [pure_bind] at called
+  obtain ⟨⟨_, _⟩, _, called⟩ := except_bind_ok_inv called
+  unfold completeCertificateFlight at called
+  dsimp only at called
+  simp only [pure_bind] at called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, called⟩ := unless_ok called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  split at called
+  case h_2 => cases called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  split at called
+  case h_2 => cases called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨⟨_, _⟩, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  split at called
+  · obtain ⟨⟨ticketKeys, ticketWire⟩, hticket, called⟩ := except_bind_ok_inv called
+    cases called
+    exact ⟨rfl, rfl, rfl⟩
+  · obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+    obtain ⟨⟨ticketKeys, ticketWire⟩, hticket, called⟩ := except_bind_ok_inv called
+    cases called
+    exact ⟨rfl, rfl, rfl⟩
+
+theorem completeClientHello_signature_offered {state next : State}
+    {hello : Handshake.ClientHello} {group : Handshake.NamedGroup}
+    {transcriptPrefix wire : ByteArray}
+    (called : completeClientHello state hello group transcriptPrefix = .ok (next, wire)) :
+    ∃ scheme, next.signatureSchemeSelected = some scheme ∧
+      hello.signatureAlgorithms.contains scheme.code = true := by
+  unfold completeClientHello at called
+  simp only [pure_bind] at called
+  obtain ⟨⟨_, _⟩, _, called⟩ := except_bind_ok_inv called
+  unfold completeCertificateFlight at called
+  dsimp only at called
+  simp only [pure_bind] at called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, called⟩ := unless_ok called
+  obtain ⟨scheme, checked, called⟩ := except_bind_ok_inv called
+  have offered : hello.signatureAlgorithms.contains scheme.code = true := by
+    unfold checkSignatureOffer at checked
+    obtain ⟨_, checked⟩ := unless_ok checked
+    split at checked
+    case h_2 => cases checked
+    split at checked
+    case h_2 => cases checked
+    cases checked
+    exact Signing.selectScheme_offered ‹_›
+  split at called
+  case h_2 => cases called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  split at called
+  case h_2 => cases called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨⟨_, _⟩, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  split at called
+  · obtain ⟨⟨ticketKeys, ticketWire⟩, hticket, called⟩ := except_bind_ok_inv called
+    cases called
+    exact ⟨scheme, rfl, offered⟩
+  · obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+    obtain ⟨⟨ticketKeys, ticketWire⟩, hticket, called⟩ := except_bind_ok_inv called
+    cases called
+    exact ⟨scheme, rfl, offered⟩
 
 /-- **Answering a ClientHello installs the RFC 8446 §7.1 epochs.** There is an
-(EC)DHE shared secret of hash length and a server flight — ServerHello,
+(EC)DHE 32-byte shared secret and a server flight — ServerHello,
 EncryptedExtensions, Certificate, CertificateVerify, Finished — such that, for
 any key-schedule inputs with no PSK, that shared secret, and the transcript
 hashes of exactly those two message sequences, the epochs the server installs
@@ -1976,38 +2297,45 @@ Note which transcript goes where: the `"derived"` steps feeding the Handshake
 and Master Secrets bind the **empty** message sequence, the handshake-traffic
 secrets bind ClientHello…ServerHello, and the application-traffic secrets bind
 the longer ClientHello…server Finished sequence. -/
-theorem completeClientHello_keySchedule {H : Spec.Hkdf} (hi : Implements H)
-    {state next : State} {hello : Handshake.ClientHello}
+theorem completeClientHello_keySchedule {H : Spec.Hkdf}
+    {state next : State} (hi : ImplementsFor state.suite.hash H) {hello : Handshake.ClientHello}
     {group : Handshake.NamedGroup} {transcriptPrefix wire : ByteArray}
     (h : completeClientHello state hello group transcriptPrefix = .ok (next, wire)) :
     ∃ (ecdhe requestBytes : ByteArray) (serverHello encryptedExtensions certificate certVerify
         serverFinished : Handshake.Message),
-      ecdhe.size = hashLen ∧
+      ecdhe.size = group.sharedBytes ∧
       ∀ inp : Spec.Inputs,
-        inp.psk = zeros →
+        inp.psk = zerosFor state.suite.hash →
         inp.ecdhe = ecdhe →
-        inp.hash .empty = HaclStar.sha256 ByteArray.empty →
+        inp.hash .empty = state.suite.hash.digest ByteArray.empty →
         inp.hash .serverHello =
-          HaclStar.sha256 (transcriptPrefix ++ serverHello.encoded) →
+          state.suite.hash.digest (transcriptPrefix ++ serverHello.encoded) →
         inp.hash .serverFinished =
-          HaclStar.sha256 (transcriptPrefix ++ serverHello.encoded ++
+          state.suite.hash.digest (transcriptPrefix ++ serverHello.encoded ++
             encryptedExtensions.encoded ++ requestBytes ++ certificate.encoded ++ certVerify.encoded ++
             serverFinished.encoded) →
         (∃ rk, next.readKeys? = some rk ∧
           Record.TrafficKeys.DerivedFrom H rk (Spec.derived H inp .cHsTraffic)) ∧
         (∃ wk, next.writeKeys? = some wk ∧
-          Record.TrafficKeys.DerivedFrom H wk (Spec.derived H inp .sApTraffic)) ∧
+          Record.TrafficKeys.ProtectsWith H wk (Spec.derived H inp .sApTraffic)) ∧
         (∃ ck, next.clientApplicationKeys? = some ck ∧
           Record.TrafficKeys.DerivedFrom H ck (Spec.derived H inp .cApTraffic)) ∧
         next.expectedClientFinished? =
-          some (HaclStar.hmacSha256
+          some (state.suite.hash.hmac
             (Spec.finishedKey H (Spec.derived H inp .cHsTraffic))
             (inp.hash .serverFinished)) := by
   unfold completeClientHello at h
   simp only [pure_bind] at h
   obtain ⟨exchanged, _, h⟩ := except_bind_ok_inv h
   obtain ⟨serverPublic, sharedSecret⟩ := exchanged
+  unfold completeCertificateFlight at h
+  dsimp only at h
+  simp only [pure_bind] at h
+  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
   obtain ⟨hsize, h⟩ := unless_ok h
+  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+  split at h
+  case h_2 => cases h
   obtain ⟨serverHello, _, h⟩ := except_bind_ok_inv h
   obtain ⟨serverWriteKeys, _, h⟩ := except_bind_ok_inv h
   obtain ⟨clientReadKeys, hcrk, h⟩ := except_bind_ok_inv h
@@ -2016,7 +2344,7 @@ theorem completeClientHello_keySchedule {H : Spec.Hkdf} (hi : Implements H)
   obtain ⟨certificate, _, h⟩ := except_bind_ok_inv h
   split at h
   case h_2 => cases h
-  obtain ⟨_, h⟩ := unless_ok h
+  obtain ⟨signature, _, h⟩ := except_bind_ok_inv h
   obtain ⟨certVerify, _, h⟩ := except_bind_ok_inv h
   obtain ⟨serverFinished, _, h⟩ := except_bind_ok_inv h
   obtain ⟨serverApplicationKeys, hsak, h⟩ := except_bind_ok_inv h
@@ -2025,11 +2353,11 @@ theorem completeClientHello_keySchedule {H : Spec.Hkdf} (hi : Implements H)
   obtain ⟨flightKeys, sealedFlight⟩ := flightSealed
   obtain ⟨serverHelloWire, _, h⟩ := except_bind_ok_inv h
   have hderiv : ∀ inp : Spec.Inputs,
-      inp.psk = zeros → inp.ecdhe = sharedSecret →
-      inp.hash .empty = HaclStar.sha256 ByteArray.empty →
-      inp.hash .serverHello = HaclStar.sha256 (transcriptPrefix ++ serverHello.encoded) →
+      inp.psk = zerosFor state.suite.hash → inp.ecdhe = sharedSecret →
+      inp.hash .empty = state.suite.hash.digest ByteArray.empty →
+      inp.hash .serverHello = state.suite.hash.digest (transcriptPrefix ++ serverHello.encoded) →
       inp.hash .serverFinished =
-        HaclStar.sha256 (transcriptPrefix ++ serverHello.encoded ++
+        state.suite.hash.digest (transcriptPrefix ++ serverHello.encoded ++
           encryptedExtensions.encoded ++ requestBytes ++ certificate.encoded ++ certVerify.encoded ++
           serverFinished.encoded) →
       Record.TrafficKeys.DerivedFrom H clientReadKeys (Spec.derived H inp .cHsTraffic) ∧
@@ -2038,20 +2366,20 @@ theorem completeClientHello_keySchedule {H : Spec.Hkdf} (hi : Implements H)
       Record.TrafficKeys.DerivedFrom H clientApplicationKeys
         (Spec.derived H inp .cApTraffic) ∧
       finishedVerifyData
-          (deriveSecret (handshakeSecret earlySecret sharedSecret
-            (HaclStar.sha256 ByteArray.empty)) "c hs traffic"
-            (HaclStar.sha256 (transcriptPrefix ++ serverHello.encoded)))
-          (HaclStar.sha256 (transcriptPrefix ++ serverHello.encoded ++
+          (deriveSecretFor state.suite.hash (handshakeSecretFor state.suite.hash (earlySecretFor state.suite.hash) sharedSecret
+            (state.suite.hash.digest ByteArray.empty)) "c hs traffic"
+            (state.suite.hash.digest (transcriptPrefix ++ serverHello.encoded)))
+          (state.suite.hash.digest (transcriptPrefix ++ serverHello.encoded ++
             encryptedExtensions.encoded ++ requestBytes ++ certificate.encoded ++ certVerify.encoded ++
-            serverFinished.encoded)) =
-        HaclStar.hmacSha256 (Spec.finishedKey H (Spec.derived H inp .cHsTraffic))
+            serverFinished.encoded)) state.suite.hash =
+        state.suite.hash.hmac (Spec.finishedKey H (Spec.derived H inp .cHsTraffic))
           (inp.hash .serverFinished) := by
     intro inp hpsk hecdhe hempty hsh hfin
-    have hhs := handshakeSecret_node_spec hi inp hpsk hecdhe hempty
-    have hchs := deriveSecret_node_spec hi inp .cHsTraffic hhs hsh
-    have hms := masterSecret_node_spec hi inp hhs hempty
-    have hsap := deriveSecret_node_spec hi inp .sApTraffic hms hfin
-    have hcap := deriveSecret_node_spec hi inp .cApTraffic hms hfin
+    have hhs := handshakeSecretFor_node_spec hi inp hpsk hecdhe hempty
+    have hchs := deriveSecretFor_node_spec hi inp .cHsTraffic hhs hsh
+    have hms := masterSecretFor_node_spec hi inp hhs hempty
+    have hsap := deriveSecretFor_node_spec hi inp .sApTraffic hms hfin
+    have hcap := deriveSecretFor_node_spec hi inp .cApTraffic hms hfin
     refine ⟨?_, ?_, ?_, ?_⟩
     · rw [← hchs]; exact Record.deriveTrafficKeys_spec hi (liftRecord_ok hcrk)
     · rw [← hsap]; exact Record.deriveTrafficKeys_spec hi (liftRecord_ok hsak)
@@ -2059,28 +2387,30 @@ theorem completeClientHello_keySchedule {H : Spec.Hkdf} (hi : Implements H)
     · refine Eq.trans (finishedVerifyData_spec hi _ _) ?_
       rw [← hfin]
       exact congrArg
-        (fun s => HaclStar.hmacSha256 (Spec.finishedKey H s) (inp.hash .serverFinished))
+        (fun s => state.suite.hash.hmac (Spec.finishedKey H s) (inp.hash .serverFinished))
         hchs
   refine ⟨sharedSecret, requestBytes, serverHello, encryptedExtensions, certificate, certVerify,
     serverFinished, eq_of_beq hsize, fun inp h1 h2 h3 h4 h5 => ?_⟩
   obtain ⟨a, b, c, d⟩ := hderiv inp h1 h2 h3 h4 h5
   split at h
-  · cases h
-    exact ⟨⟨_, rfl, a⟩, ⟨_, rfl, b⟩, ⟨_, rfl, c⟩, congrArg some d⟩
-  · obtain ⟨ccsWire, _, h⟩ := except_bind_ok_inv h
+  · obtain ⟨⟨ticketKeys, ticketWire⟩, hticket, h⟩ := except_bind_ok_inv h
     cases h
-    exact ⟨⟨_, rfl, a⟩, ⟨_, rfl, b⟩, ⟨_, rfl, c⟩, congrArg some d⟩
+    exact ⟨⟨_, rfl, a⟩, ⟨_, rfl, issueTicketFlight_protects hticket b.protectsWith⟩, ⟨_, rfl, c⟩, congrArg some d⟩
+  · obtain ⟨ccsWire, _, h⟩ := except_bind_ok_inv h
+    obtain ⟨⟨ticketKeys, ticketWire⟩, hticket, h⟩ := except_bind_ok_inv h
+    cases h
+    exact ⟨⟨_, rfl, a⟩, ⟨_, rfl, issueTicketFlight_protects hticket b.protectsWith⟩, ⟨_, rfl, c⟩, congrArg some d⟩
 
 /-- **A KeyUpdate installs the RFC 8446 §7.2 successor epoch.** The new read
 epoch's secret is `HKDF-Expand-Label(old, "traffic upd", "", Hash.length)` —
 empty context, not a transcript hash — and its key, IV and sequence number are
 that secret's §7.3 record-protection state. -/
-theorem acceptKeyUpdate_keySchedule {H : Spec.Hkdf} (hi : Implements H)
+theorem acceptKeyUpdate_keySchedule {H : CipherSuite → Spec.Hkdf} (hi : ∀ suite, ImplementsFor suite.hash (H suite))
     {state next : State} {message : Handshake.Message} {wire : ByteArray}
     (h : acceptKeyUpdate state message = .ok (next, wire)) :
     ∃ keys keys', state.readKeys? = some keys ∧ next.readKeys? = some keys' ∧
-      Record.TrafficKeys.DerivedFrom H keys'
-        (Spec.nextTrafficSecret H keys.secret) := by
+      Record.TrafficKeys.DerivedFrom (H keys.suite) keys'
+        (Spec.nextTrafficSecret (H keys.suite) keys.secret) := by
   unfold acceptKeyUpdate at h
   obtain ⟨update, _, h⟩ := except_bind_ok_inv h
   obtain ⟨readKeys, hread, h⟩ := except_bind_ok_inv h
@@ -2091,7 +2421,7 @@ theorem acceptKeyUpdate_keySchedule {H : Spec.Hkdf} (hi : Implements H)
     | none => rw [hs] at hread; cases hread
     | some k => rw [hs] at hread; cases hread; rfl
   refine ⟨readKeys, updated, hread', ?_,
-    Record.TrafficKeys.update_spec hi (liftRecord_ok hupd)⟩
+    Record.TrafficKeys.update_spec (hi _) (liftRecord_ok hupd)⟩
   split at h
   · cases h; rfl
   · simp only [] at h
@@ -2106,7 +2436,7 @@ the structural fact that the server's epochs are not arbitrary:
 `completeClientHello` derives `server_handshake_traffic_secret` and then
 `server_application_traffic_secret_0` from the RFC 8446 §7.1 diagram, and every
 KeyUpdate advances the latter under `"traffic upd"`. The epoch descriptors of a
-run therefore form a strictly increasing schedule trace (`Spec.Epoch.Lt`).
+run therefore form a strictly increasing schedule trace (`Record.Epoch.Lt`).
 
 `run_nonce_trace_spec` returns that schedule witness and traffic-secret
 `WriteRun` alongside an `AeadWriteRun` over the actual key--nonce pairs; the two
@@ -2125,12 +2455,12 @@ its write epoch exactly once, in `completeClientHello`, and what it *stores*
 there is already `server_application_traffic_secret_0`: the handshake flight is
 sealed inside that same transition, under a `"s hs traffic"` epoch that no
 reachable state ever carries. -/
-def State.WriteEpoch (H : Spec.Hkdf) (state : State) (o : Option Spec.Epoch) : Prop :=
+def State.WriteEpoch (H : CipherSuite → Spec.Hkdf) (state : State) (o : Option Record.Epoch) : Prop :=
   Record.EpochOf H o state.writeKeys? ∧
     ∀ e, o = some e → e.label = Spec.Label.sApTraffic
 
-theorem State.WriteEpoch.valid {H : Spec.Hkdf} {state : State}
-    {o : Option Spec.Epoch} (h : state.WriteEpoch H o) :
+theorem State.WriteEpoch.valid {H : CipherSuite → Spec.Hkdf} {state : State}
+    {o : Option Record.Epoch} (h : state.WriteEpoch H o) :
     ∀ e, o = some e → e.Valid := by
   intro e he
   show e.label ≠ Spec.Label.trafficUpd
@@ -2141,12 +2471,12 @@ theorem State.WriteEpoch.valid {H : Spec.Hkdf} {state : State}
 /-- The write side of one engine step, refined by the key schedule: it maps the
 epoch the connection was in to the epoch it ends in, and the epochs it abandoned
 on the way join the run's epoch list in strictly increasing order. -/
-def SpecEffect (H : Spec.Hkdf) (before after : State) : Prop :=
+def SpecEffect (H : CipherSuite → Spec.Hkdf) (before after : State) : Prop :=
   ∀ o, before.WriteEpoch H o →
     ∃ o', after.WriteEpoch H o' ∧
       Record.SpecExtends H o o' before.writeKeys? after.writeKeys?
 
-theorem SpecEffect.trans {H : Spec.Hkdf} {a b c : State}
+theorem SpecEffect.trans {H : CipherSuite → Spec.Hkdf} {a b c : State}
     (h1 : SpecEffect H a b) (h2 : SpecEffect H b c) : SpecEffect H a c := by
   intro o ho
   obtain ⟨o', ho', hx⟩ := h1 o ho
@@ -2154,7 +2484,7 @@ theorem SpecEffect.trans {H : Spec.Hkdf} {a b c : State}
   exact ⟨o'', ho'', hx.trans hx'⟩
 
 /-- A step that protects records but installs no epoch. -/
-theorem SpecEffect.within {H : Spec.Hkdf} {before after : State}
+theorem SpecEffect.within {H : CipherSuite → Spec.Hkdf} {before after : State}
     (hx : Record.WithinEpoch H before.writeKeys? after.writeKeys?) :
     SpecEffect H before after := by
   intro o ho
@@ -2162,7 +2492,7 @@ theorem SpecEffect.within {H : Spec.Hkdf} {before after : State}
   exact ⟨o, ⟨ha, ho.2⟩, hs⟩
 
 /-- Prefix a step with a state change that leaves the write keys alone. -/
-theorem SpecEffect.of_eq {H : Spec.Hkdf} {a b c : State} (h : SpecEffect H b c)
+theorem SpecEffect.of_eq {H : CipherSuite → Spec.Hkdf} {a b c : State} (h : SpecEffect H b c)
     (hw : b.writeKeys? = a.writeKeys?) : SpecEffect H a c := by
   intro o ho
   have ho' : b.WriteEpoch H o := ⟨by rw [hw]; exact ho.1, ho.2⟩
@@ -2170,7 +2500,7 @@ theorem SpecEffect.of_eq {H : Spec.Hkdf} {a b c : State} (h : SpecEffect H b c)
   rw [hw] at hx
   exact ⟨o', ho'', hx⟩
 
-private theorem sealHandshakeFlight_epochs {H : Spec.Hkdf}
+private theorem sealHandshakeFlight_epochs {H : CipherSuite → Spec.Hkdf}
     {keys keys' : Record.TrafficKeys} {flight : ByteArray} {offset : Nat}
     {wireBytes wireOut : ByteArray}
     (h : sealHandshakeFlight keys flight offset wireBytes = .ok (keys', wireOut)) :
@@ -2189,7 +2519,7 @@ private theorem sealHandshakeFlight_epochs {H : Spec.Hkdf}
     have : 0 < Record.maxPlaintextLength := by decide
     omega
 
-private theorem sealChunks_epochs {H : Spec.Hkdf} {keys keys' : Record.TrafficKeys}
+private theorem sealChunks_epochs {H : CipherSuite → Spec.Hkdf} {keys keys' : Record.TrafficKeys}
     {plaintext : ByteArray} {offset : Nat} {records records' : Array ByteArray}
     (h : sealChunks keys plaintext offset records = .ok (keys', records')) :
     Record.WithinEpoch H (some keys) (some keys') := by
@@ -2207,7 +2537,7 @@ private theorem sealChunks_epochs {H : Spec.Hkdf} {keys keys' : Record.TrafficKe
     have : 0 < Record.maxPlaintextLength := by decide
     omega
 
-theorem sealApplication_epochs {H : Spec.Hkdf} {state : State} {plaintext : ByteArray}
+theorem sealApplication_epochs {H : CipherSuite → Spec.Hkdf} {state : State} {plaintext : ByteArray}
     {out : Output} (h : sealApplication state plaintext = .ok out) :
     SpecEffect H state out.state := by
   unfold sealApplication at h
@@ -2227,7 +2557,7 @@ theorem sealApplication_epochs {H : Spec.Hkdf} {state : State} {plaintext : Byte
         exact sealChunks_epochs hs
   · cases h
 
-private theorem emitCloseNotify_epochs {H : Spec.Hkdf} {state next : State}
+private theorem emitCloseNotify_epochs {H : CipherSuite → Spec.Hkdf} {state next : State}
     {wire : ByteArray} (h : emitCloseNotify state = .ok (next, wire)) :
     SpecEffect H state next := by
   unfold emitCloseNotify at h
@@ -2242,7 +2572,7 @@ private theorem emitCloseNotify_epochs {H : Spec.Hkdf} {state next : State}
     rw [requireWriteKeys_ok hk]
     exact Record.WithinEpoch.of_seal (liftRecord_ok hs)
 
-theorem closeNotify_epochs {H : Spec.Hkdf} {state : State} {out : Output}
+theorem closeNotify_epochs {H : CipherSuite → Spec.Hkdf} {state : State} {out : Output}
     (h : closeNotify state = .ok out) : SpecEffect H state out.state := by
   unfold closeNotify at h
   simp only [pure_bind] at h
@@ -2253,7 +2583,7 @@ theorem closeNotify_epochs {H : Spec.Hkdf} {state : State} {out : Output}
   cases h
   exact emitCloseNotify_epochs hp
 
-theorem sealFatalAlert_epochs {H : Spec.Hkdf} {state : State} {description : UInt8}
+theorem sealFatalAlert_epochs {H : CipherSuite → Spec.Hkdf} {state : State} {description : UInt8}
     {out : Output} (h : sealFatalAlert state description = .ok out) :
     SpecEffect H state out.state := by
   unfold sealFatalAlert at h
@@ -2275,7 +2605,7 @@ theorem sealFatalAlert_epochs {H : Spec.Hkdf} {state : State} {description : UIn
       cases h
       exact SpecEffect.within (Record.WithinEpoch.refl _)
 
-private theorem processAlert_epochs {H : Spec.Hkdf} {state next : State}
+private theorem processAlert_epochs {H : CipherSuite → Spec.Hkdf} {state next : State}
     {fragment : ByteArray} {duringHandshake : Bool} {wire : ByteArray}
     (h : processAlert state fragment duringHandshake = .ok (next, wire)) :
     SpecEffect H state next := by
@@ -2295,9 +2625,9 @@ private theorem processAlert_epochs {H : Spec.Hkdf} {state next : State}
 
 /-- **A KeyUpdate response moves the write side to the §7.2 successor epoch.**
 The reciprocal KeyUpdate is sealed under the old epoch, and only then is the
-traffic secret rolled forward to `HKDF-Expand-Label(old, "traffic upd", "", 32)`
+traffic secret rolled forward to `HKDF-Expand-Label(old, "traffic upd", "", Hash.length)`
 — a strictly later node of the schedule. -/
-private theorem sendKeyUpdateResponse_epochs {H : Spec.Hkdf} (hi : Implements H)
+private theorem sendKeyUpdateResponse_epochs {H : CipherSuite → Spec.Hkdf} (hi : ∀ suite, ImplementsFor suite.hash (H suite))
     {state next : State} {wire : ByteArray}
     (h : sendKeyUpdateResponse state = .ok (next, wire)) :
     SpecEffect H state next := by
@@ -2312,21 +2642,25 @@ private theorem sendKeyUpdateResponse_epochs {H : Spec.Hkdf} (hi : Implements H)
     intro o ho
     have hw : state.writeKeys? = some keys := requireWriteKeys_ok hk
     have hE : Record.EpochOf H o (some keys) := by rw [← hw]; exact ho.1
-    obtain ⟨e, rfl, hsec⟩ := Record.EpochOf.some_inv hE
+    obtain ⟨e, rfl, hsec, hsuite⟩ := Record.EpochOf.some_inv hE
     have hadv : advancedKeys.secret = e.secret H := by
       rw [Record.seal_secret_eq (liftRecord_ok hs)]; exact hsec
-    have hupd := Record.TrafficKeys.update_spec hi (liftRecord_ok hu)
-    refine ⟨some e.next, ⟨Record.EpochOf.intro ?_, fun e' he' => ?_⟩, ?_⟩
-    · rw [hupd.secret_eq, hadv, Spec.Epoch.secret_next]
+    have hadvSuite : advancedKeys.suite = e.suite := by
+      rw [Record.seal_keys (liftRecord_ok hs)]
+      exact hsuite
+    have hupd := Record.TrafficKeys.update_spec (hi _) (liftRecord_ok hu)
+    refine ⟨some e.next, ⟨Record.EpochOf.intro ?_ ?_, fun e' he' => ?_⟩, ?_⟩
+    · rw [hupd.secret_eq, hadv, hadvSuite, Record.Epoch.secret_next]
+    · exact (Record.TrafficKeys.update_suite (liftRecord_ok hu)).trans hadvSuite
     · cases he'
       exact ho.2 e rfl
     · rw [hw]
       exact (Record.SpecExtends.of_seal (liftRecord_ok hs)).trans
-        (Record.SpecExtends.rekey hadv (ho.valid e rfl) (Spec.Epoch.lt_next e))
+        (Record.SpecExtends.rekey hadv (ho.valid e rfl) (Record.Epoch.lt_next e))
   · cases h
     exact SpecEffect.within (Record.WithinEpoch.refl _)
 
-private theorem acceptKeyUpdate_epochs {H : Spec.Hkdf} (hi : Implements H)
+private theorem acceptKeyUpdate_epochs {H : CipherSuite → Spec.Hkdf} (hi : ∀ suite, ImplementsFor suite.hash (H suite))
     {state next : State} {message : Handshake.Message} {wire : ByteArray}
     (h : acceptKeyUpdate state message = .ok (next, wire)) :
     SpecEffect H state next := by
@@ -2344,13 +2678,49 @@ private theorem acceptKeyUpdate_epochs {H : Spec.Hkdf} (hi : Implements H)
     · have hw := sendKeyUpdateResponse_epochs hi h
       exact SpecEffect.of_eq hw rfl
 
+private theorem freshFlight_epochs {H : CipherSuite → Spec.Hkdf}
+    (hi : ∀ suite, ImplementsFor suite.hash (H suite)) {state : State}
+    (hnone : state.writeKeys? = none) :
+    ∀ (p₁ c₁ p₂ c₂ : ByteArray) (swk sak fk finalKeys : Record.TrafficKeys)
+      (n : State),
+      Record.deriveTrafficKeys
+        (TLS13.KeySchedule.deriveSecretFor state.suite.hash p₁ "s hs traffic" c₁) state.suite = .ok swk →
+      Record.deriveTrafficKeys
+        (TLS13.KeySchedule.deriveSecretFor state.suite.hash p₂ "s ap traffic" c₂) state.suite = .ok sak →
+      Record.WithinEpoch H (some swk) (some fk) →
+      Record.WithinEpoch H (some sak) (some finalKeys) →
+      n.writeKeys? = some finalKeys → SpecEffect H state n := by
+    intro p₁ c₁ p₂ c₂ swk sak fk finalKeys n hd₁ hd₂ hfl hticket hwk o ho
+    have ho' : o = none := Record.EpochOf.none_inv (by rw [← hnone]; exact ho.1)
+    subst ho'
+    have hswk' : swk.secret = (⟨p₁, .sHsTraffic, c₁, 0, state.suite⟩ : Record.Epoch).secret H :=
+      (Record.deriveTrafficKeys_spec (hi state.suite) hd₁).secret_eq.trans
+        (TLS13.KeySchedule.deriveSecretFor_spec (hi state.suite) p₁ .sHsTraffic c₁)
+    have hstep := hfl.apply (Record.EpochOf.intro hswk' (Record.deriveTrafficKeys_suite hd₁))
+    have hlt : (⟨p₁, Spec.Label.sHsTraffic, c₁, 0, state.suite⟩ : Record.Epoch).Lt
+        ⟨p₂, Spec.Label.sApTraffic, c₂, 0, state.suite⟩ :=
+      Or.inl (by exact (by decide : (1 : Nat) < 2))
+    have appEpoch : Record.EpochOf H (some ⟨p₂, .sApTraffic, c₂, 0, state.suite⟩) (some sak) :=
+      Record.EpochOf.intro
+        ((Record.deriveTrafficKeys_spec (hi state.suite) hd₂).secret_eq.trans
+          (TLS13.KeySchedule.deriveSecretFor_spec (hi state.suite) p₂ .sApTraffic c₂))
+        (Record.deriveTrafficKeys_suite hd₂)
+    have ticketStep := hticket.apply appEpoch
+    refine ⟨some ⟨p₂, .sApTraffic, c₂, 0, state.suite⟩, ⟨?_, fun e he => by cases he; rfl⟩, ?_⟩
+    · rw [hwk]
+      exact ticketStep.1
+    · rw [hnone, hwk]
+      exact Record.SpecExtends.install.trans
+        (hstep.2.trans ((Record.SpecExtends.rekey (Record.EpochOf.secret_eq hstep.1)
+          (by intro hc; cases hc) hlt).trans ticketStep.2))
+
 /-- **The server's flight installs the connection's first two epochs, in the
 schedule's order.** The flight is protected under `"s hs traffic"`, and the
 epoch the state keeps is `"s ap traffic"` — a strictly later node
 (`Spec.Label.stage`). That the server held no epoch beforehand is the
 `waitingClientHello` clause of `State.WellFormed`, and it is what rules out an
 epoch being revisited here. -/
-private theorem completeClientHello_epochs {H : Spec.Hkdf} (hi : Implements H)
+private theorem completeClientHello_epochs {H : CipherSuite → Spec.Hkdf} (hi : ∀ suite, ImplementsFor suite.hash (H suite))
     {state next : State} {hello : Handshake.ClientHello}
     {group : Handshake.NamedGroup} {transcriptPrefix wire : ByteArray}
     (h : completeClientHello state hello group transcriptPrefix = .ok (next, wire))
@@ -2359,7 +2729,14 @@ private theorem completeClientHello_epochs {H : Spec.Hkdf} (hi : Implements H)
   simp only [pure_bind] at h
   obtain ⟨exchanged, _, h⟩ := except_bind_ok_inv h
   obtain ⟨serverPublic, sharedSecret⟩ := exchanged
+  unfold completeCertificateFlight at h
+  dsimp only at h
+  simp only [pure_bind] at h
+  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
   obtain ⟨_, h⟩ := unless_ok h
+  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+  split at h
+  case h_2 => cases h
   obtain ⟨serverHello, _, h⟩ := except_bind_ok_inv h
   obtain ⟨serverWriteKeys, hswk, h⟩ := except_bind_ok_inv h
   obtain ⟨clientReadKeys, _, h⟩ := except_bind_ok_inv h
@@ -2368,7 +2745,7 @@ private theorem completeClientHello_epochs {H : Spec.Hkdf} (hi : Implements H)
   obtain ⟨certificate, _, h⟩ := except_bind_ok_inv h
   split at h
   case h_2 => cases h
-  obtain ⟨_, h⟩ := unless_ok h
+  obtain ⟨signature, _, h⟩ := except_bind_ok_inv h
   obtain ⟨certVerify, _, h⟩ := except_bind_ok_inv h
   obtain ⟨serverFinished, _, h⟩ := except_bind_ok_inv h
   obtain ⟨serverApplicationKeys, hsak, h⟩ := except_bind_ok_inv h
@@ -2376,43 +2753,57 @@ private theorem completeClientHello_epochs {H : Spec.Hkdf} (hi : Implements H)
   obtain ⟨flightSealed, hflight, h⟩ := except_bind_ok_inv h
   obtain ⟨flightKeys, sealedFlight⟩ := flightSealed
   obtain ⟨serverHelloWire, _, h⟩ := except_bind_ok_inv h
-  have hgoal : ∀ (p₁ c₁ p₂ c₂ : ByteArray) (swk sak fk : Record.TrafficKeys)
-      (n : State),
-      Record.deriveTrafficKeys
-        (TLS13.KeySchedule.deriveSecret p₁ "s hs traffic" c₁) = .ok swk →
-      Record.deriveTrafficKeys
-        (TLS13.KeySchedule.deriveSecret p₂ "s ap traffic" c₂) = .ok sak →
-      Record.WithinEpoch H (some swk) (some fk) →
-      n.writeKeys? = some sak → SpecEffect H state n := by
-    intro p₁ c₁ p₂ c₂ swk sak fk n hd₁ hd₂ hfl hwk o ho
-    have ho' : o = none := Record.EpochOf.none_inv (by rw [← hnone]; exact ho.1)
-    subst ho'
-    have hswk' : swk.secret = (⟨p₁, .sHsTraffic, c₁, 0⟩ : Spec.Epoch).secret H :=
-      (Record.deriveTrafficKeys_spec hi hd₁).secret_eq.trans
-        (TLS13.KeySchedule.deriveSecret_spec hi p₁ .sHsTraffic c₁)
-    have hstep := hfl.apply (Record.EpochOf.intro hswk')
-    have hlt : (⟨p₁, Spec.Label.sHsTraffic, c₁, 0⟩ : Spec.Epoch).Lt
-        ⟨p₂, Spec.Label.sApTraffic, c₂, 0⟩ :=
-      Or.inl (by exact (by decide : (1 : Nat) < 2))
-    refine ⟨some ⟨p₂, .sApTraffic, c₂, 0⟩, ⟨?_, fun e he => by cases he; rfl⟩, ?_⟩
-    · rw [hwk]
-      exact Record.EpochOf.intro
-        ((Record.deriveTrafficKeys_spec hi hd₂).secret_eq.trans
-          (TLS13.KeySchedule.deriveSecret_spec hi p₂ .sApTraffic c₂))
-    · rw [hnone, hwk]
-      exact Record.SpecExtends.install.trans
-        (hstep.2.trans (Record.SpecExtends.rekey (Record.EpochOf.secret_eq hstep.1)
-          (by intro hc; cases hc) hlt))
   split at h
-  · cases h
-    exact hgoal _ _ _ _ _ _ _ _ (liftRecord_ok hswk) (liftRecord_ok hsak)
-      (sealHandshakeFlight_epochs hflight) rfl
-  · obtain ⟨ccsWire, _, h⟩ := except_bind_ok_inv h
+  · obtain ⟨⟨ticketKeys, ticketWire⟩, hticket, h⟩ := except_bind_ok_inv h
     cases h
-    exact hgoal _ _ _ _ _ _ _ _ (liftRecord_ok hswk) (liftRecord_ok hsak)
-      (sealHandshakeFlight_epochs hflight) rfl
+    exact freshFlight_epochs hi hnone _ _ _ _ _ _ _ _ _ (liftRecord_ok hswk) (liftRecord_ok hsak)
+      (sealHandshakeFlight_epochs hflight) (issueTicketFlight_within hticket) rfl
+  · obtain ⟨ccsWire, _, h⟩ := except_bind_ok_inv h
+    obtain ⟨⟨ticketKeys, ticketWire⟩, hticket, h⟩ := except_bind_ok_inv h
+    cases h
+    exact freshFlight_epochs hi hnone _ _ _ _ _ _ _ _ _ (liftRecord_ok hswk) (liftRecord_ok hsak)
+      (sealHandshakeFlight_epochs hflight) (issueTicketFlight_within hticket) rfl
 
-private theorem sendHelloRetryRequest_epochs {H : Spec.Hkdf} {state next : State}
+private theorem completeResumedClientHello_epochs {H : CipherSuite → Spec.Hkdf}
+    (hi : ∀ suite, ImplementsFor suite.hash (H suite)) {state next : State}
+    {hello : Handshake.ClientHello} {group : Handshake.NamedGroup}
+    {transcriptPrefix serverPublic sharedSecret wire : ByteArray} {selection : SessionTicket.Selection}
+    (h : completeResumedClientHello state hello group transcriptPrefix serverPublic sharedSecret selection =
+      .ok (next, wire)) (hnone : state.writeKeys? = none) : SpecEffect H state next := by
+  unfold completeResumedClientHello at h
+  simp only [pure_bind] at h
+  obtain ⟨_, h⟩ := unless_ok h
+  obtain ⟨_, h⟩ := unless_ok h
+  obtain ⟨serverHello, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨serverWriteKeys, hswk, h⟩ := except_bind_ok_inv h
+  obtain ⟨clientReadKeys, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨encryptedExtensions, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨serverFinished, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨serverApplicationKeys, hsak, h⟩ := except_bind_ok_inv h
+  obtain ⟨clientApplicationKeys, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨⟨flightKeys, sealedFlight⟩, hflight, h⟩ := except_bind_ok_inv h
+  obtain ⟨helloWire, _, h⟩ := except_bind_ok_inv h
+  split at h
+  · obtain ⟨ccsWire, _, h⟩ := except_bind_ok_inv h
+    obtain ⟨⟨ticketKeys, ticketWire⟩, issued, h⟩ := except_bind_ok_inv h
+    cases h
+    exact freshFlight_epochs hi hnone _ _ _ _ _ _ _ _ _ (liftRecord_ok hswk) (liftRecord_ok hsak)
+      (sealHandshakeFlight_epochs hflight) (issueTicketFlight_within issued) rfl
+  · obtain ⟨⟨ticketKeys, ticketWire⟩, issued, h⟩ := except_bind_ok_inv h
+    cases h
+    exact freshFlight_epochs hi hnone _ _ _ _ _ _ _ _ _ (liftRecord_ok hswk) (liftRecord_ok hsak)
+      (sealHandshakeFlight_epochs hflight) (issueTicketFlight_within issued) rfl
+
+private theorem completeSelectedClientHello_epochs {H : CipherSuite → Spec.Hkdf}
+    (hi : ∀ suite, ImplementsFor suite.hash (H suite)) {state next : State}
+    {hello : Handshake.ClientHello} {group : Handshake.NamedGroup} {transcriptPrefix wire : ByteArray}
+    (h : completeSelectedClientHello state hello group transcriptPrefix = .ok (next, wire))
+    (hnone : state.writeKeys? = none) : SpecEffect H state next := by
+  obtain ⟨_, _, _, full | ⟨_, _, resumed⟩⟩ := completeSelectedClientHello_source h
+  · exact completeClientHello_epochs hi full.2 hnone
+  · exact completeResumedClientHello_epochs hi resumed hnone
+
+private theorem sendHelloRetryRequest_epochs {H : CipherSuite → Spec.Hkdf} {state next : State}
     {message : Handshake.Message} {hello : Handshake.ClientHello}
     {group : Handshake.NamedGroup} {wire : ByteArray}
     (h : sendHelloRetryRequest state message hello group = .ok (next, wire)) :
@@ -2429,31 +2820,17 @@ private theorem sendHelloRetryRequest_epochs {H : Spec.Hkdf} {state next : State
   · cases h
     exact SpecEffect.within (Record.WithinEpoch.refl _)
 
-private theorem acceptClientHello_epochs {H : Spec.Hkdf} (hi : Implements H)
+private theorem acceptClientHello_epochs {H : CipherSuite → Spec.Hkdf} (hi : ∀ suite, ImplementsFor suite.hash (H suite))
     {state next : State} {message : Handshake.Message} {wire : ByteArray}
     (h : acceptClientHello state message = .ok (next, wire))
     (hnone : state.writeKeys? = none) : SpecEffect H state next := by
-  unfold acceptClientHello at h
-  obtain ⟨hello, _, h⟩ := except_bind_ok_inv h
-  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-  split at h <;>
-    first
-      | (obtain ⟨group, _, h⟩ := except_bind_ok_inv h
-         split at h
-         · exact completeClientHello_epochs hi h hnone
-         · exact sendHelloRetryRequest_epochs h)
-      | (split at h <;>
-          first
-            | cases h
-            | (split at h <;>
-                first
-                  | cases h
-                  | (obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-                     exact completeClientHello_epochs hi h hnone)))
-      | cases h
+  obtain ⟨hello, _, dispatch⟩ := acceptedHello_source h
+  rcases dispatch with ⟨_, suite, group, _, completed | retry⟩ | ⟨_, group, completed⟩
+  · exact SpecEffect.of_eq (completeSelectedClientHello_epochs hi completed hnone) rfl
+  · exact SpecEffect.of_eq (sendHelloRetryRequest_epochs retry) rfl
+  · exact completeSelectedClientHello_epochs hi completed hnone
 
-private theorem acceptClientFinished_epochs {H : Spec.Hkdf} {state next : State}
+private theorem acceptClientFinished_epochs {H : CipherSuite → Spec.Hkdf} {state next : State}
     {message : Handshake.Message}
     (h : acceptClientFinished state message = .ok next) :
     SpecEffect H state next := by
@@ -2463,7 +2840,7 @@ private theorem acceptClientFinished_epochs {H : Spec.Hkdf} {state next : State}
   repeat' first | (split at h) | (cases h)
   all_goals exact SpecEffect.within (Record.WithinEpoch.refl _)
 
-private theorem processHandshakeBuffer_epochs {H : Spec.Hkdf} (hi : Implements H)
+private theorem processHandshakeBuffer_epochs {H : CipherSuite → Spec.Hkdf} (hi : ∀ suite, ImplementsFor suite.hash (H suite))
     {state next : State} {wire : ByteArray}
     (h : processHandshakeBuffer state = .ok (next, wire))
     (hinv : state.WellFormed) : SpecEffect H state next := by
@@ -2495,7 +2872,7 @@ private theorem processHandshakeBuffer_epochs {H : Spec.Hkdf} (hi : Implements H
         exact SpecEffect.of_eq (acceptKeyUpdate_epochs hi h) rfl
       · cases h
 
-private theorem processProtectedRecord_epochs {H : Spec.Hkdf} (hi : Implements H)
+private theorem processProtectedRecord_epochs {H : CipherSuite → Spec.Hkdf} (hi : ∀ suite, ImplementsFor suite.hash (H suite))
     {state next : State} {record : Record.RawRecord} {plain wire : ByteArray}
     (h : processProtectedRecord state record = .ok (next, plain, wire))
     (hinv : state.WellFormed) : SpecEffect H state next := by
@@ -2518,13 +2895,20 @@ private theorem processProtectedRecord_epochs {H : Spec.Hkdf} (hi : Implements H
            cases h
            exact SpecEffect.within (Record.WithinEpoch.refl _))
         | (obtain ⟨_, h⟩ := if_throw_ok h
+           obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+           obtain ⟨requested, hrequested, h⟩ := except_bind_ok_inv h
+           obtain ⟨⟨ticketed, ticketWire⟩, hticketed, h⟩ := except_bind_ok_inv h
            obtain ⟨prepared, hprepared, h⟩ := except_bind_ok_inv h
            obtain ⟨pair, hpb, h⟩ := except_bind_ok_inv h
            obtain ⟨stateH, wireH⟩ := pair
            cases h
-           have hw := processHandshakeBuffer_epochs hi hpb
-             (prepareClientFlight_wellFormed hprepared hinv')
-           exact SpecEffect.of_eq hw (prepareClientFlight_frame hprepared).2.2.1)
+           have hw := processHandshakeBuffer_epochs hi (processHandshakeAfterTicket_ok hpb)
+             (prepareClientFlight_wellFormed hprepared
+               (finishRequestedTicket_wellFormed hticketed
+                 (prepareRequestedClientFlight_wellFormed hrequested hinv')))
+           have ht := SpecEffect.trans (SpecEffect.within (finishRequestedTicket_within hticketed))
+             (SpecEffect.of_eq hw (prepareClientFlight_frame hprepared).2.2.1)
+           exact SpecEffect.of_eq ht (prepareRequestedClientFlight_frame hrequested).2.2.1)
         | (obtain ⟨_, h⟩ := unless_ok h
            obtain ⟨pair, hpa, h⟩ := except_bind_ok_inv h
            obtain ⟨stateA, wireA⟩ := pair
@@ -2533,18 +2917,19 @@ private theorem processProtectedRecord_epochs {H : Spec.Hkdf} (hi : Implements H
            exact hw)
         | cases h
 
-private theorem feedPlaintextClientHello_epochs {H : Spec.Hkdf} (hi : Implements H)
+private theorem feedPlaintextClientHello_epochs {H : CipherSuite → Spec.Hkdf} (hi : ∀ suite, ImplementsFor suite.hash (H suite))
     {state next : State} {fragment wire : ByteArray}
     (h : feedPlaintextClientHello state fragment = .ok (next, wire))
     (hinv : state.WellFormed) : SpecEffect H state next := by
   unfold feedPlaintextClientHello at h
   simp only [pure_bind] at h
   obtain ⟨_, h⟩ := if_throw_ok h
+  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
   have hw := processHandshakeBuffer_epochs hi h
     (wellFormed_transfer hinv rfl (.inl rfl) rfl rfl (.inl rfl))
   exact SpecEffect.of_eq hw rfl
 
-private theorem processRecord_epochs {H : Spec.Hkdf} (hi : Implements H)
+private theorem processRecord_epochs {H : CipherSuite → Spec.Hkdf} (hi : ∀ suite, ImplementsFor suite.hash (H suite))
     {state next : State} {record : Record.RawRecord} {plain wire : ByteArray}
     (h : processRecord state record = .ok (next, plain, wire))
     (hinv : state.WellFormed) : SpecEffect H state next := by
@@ -2570,7 +2955,7 @@ private theorem processRecord_epochs {H : Spec.Hkdf} (hi : Implements H)
       | exact processProtectedRecord_epochs hi h hinv
       | cases h
 
-private theorem processRecords_epochs {H : Spec.Hkdf} (hi : Implements H)
+private theorem processRecords_epochs {H : CipherSuite → Spec.Hkdf} (hi : ∀ suite, ImplementsFor suite.hash (H suite))
     {records : List Record.RawRecord} :
     ∀ {state : State} {plaintext wireBytes : ByteArray} {out : Output},
       processRecords state records plaintext wireBytes = .ok out →
@@ -2594,7 +2979,7 @@ private theorem processRecords_epochs {H : Spec.Hkdf} (hi : Implements H)
           have h2 := ih h (processRecord_wellFormed hpr hinv)
           exact SpecEffect.trans h1 h2
 
-theorem feedWithFailure_epochs {H : Spec.Hkdf} (hi : Implements H)
+theorem feedWithFailure_epochs {H : CipherSuite → Spec.Hkdf} (hi : ∀ suite, ImplementsFor suite.hash (H suite))
     {initial : State} {chunk : ByteArray} {out : Output}
     (h : feedWithFailure initial chunk = .ok out) (hinv : initial.WellFormed) :
     SpecEffect H initial out.state := by
@@ -2608,7 +2993,7 @@ theorem feedWithFailure_epochs {H : Spec.Hkdf} (hi : Implements H)
         ⟨fun hc => hinv.1 hc, fun hp => hinv.2.1 hp, fun hp => hinv.2.2 hp⟩
       exact SpecEffect.of_eq hw rfl
 
-theorem feed_epochs {H : Spec.Hkdf} (hi : Implements H) {state : State}
+theorem feed_epochs {H : CipherSuite → Spec.Hkdf} (hi : ∀ suite, ImplementsFor suite.hash (H suite)) {state : State}
     {chunk : ByteArray} {out : Output} (h : feed state chunk = .ok out)
     (hinv : state.WellFormed) : SpecEffect H state out.state := by
   unfold feed at h
@@ -2620,7 +3005,7 @@ theorem feed_epochs {H : Spec.Hkdf} (hi : Implements H) {state : State}
       cases h
       exact feedWithFailure_epochs hi hf hinv
 
-theorem step_epochs {H : Spec.Hkdf} (hi : Implements H) {state : State} {op : Op}
+theorem step_epochs {H : CipherSuite → Spec.Hkdf} (hi : ∀ suite, ImplementsFor suite.hash (H suite)) {state : State} {op : Op}
     {out : Output} (h : step state op = .ok out) (hinv : state.WellFormed) :
     SpecEffect H state out.state := by
   unfold step at h
@@ -2632,7 +3017,7 @@ theorem step_epochs {H : Spec.Hkdf} (hi : Implements H) {state : State} {op : Op
 
 /-- **Every epoch a run installs is a strictly later node of the RFC 8446 §7.1 /
 §7.2 key schedule than the one it replaces.** -/
-theorem run_epochs {H : Spec.Hkdf} (hi : Implements H) {ops : List Op} :
+theorem run_epochs {H : CipherSuite → Spec.Hkdf} (hi : ∀ suite, ImplementsFor suite.hash (H suite)) {ops : List Op} :
     ∀ {state : State} {out : Output}, run state ops = .ok out →
       state.WellFormed → SpecEffect H state out.state := by
   induction ops with
@@ -2655,7 +3040,7 @@ theorem run_epochs {H : Spec.Hkdf} (hi : Implements H) {ops : List Op} :
           exact SpecEffect.trans h1 h2
 
 /-- A server that has not yet answered a ClientHello is in no epoch at all. -/
-private theorem writeEpoch_start {H : Spec.Hkdf} {state : State}
+private theorem writeEpoch_start {H : CipherSuite → Spec.Hkdf} {state : State}
     (hinv : state.WellFormed)
     (hph : state.phase = .waitingClientHello ∨
       state.phase = .waitingSecondClientHello) :
@@ -2669,7 +3054,7 @@ from `start` — the traffic-secret tags form a strictly increasing RFC 8446
 AEAD key used with every nonce. The traces have the same nonce sequence, and
 the actual `(key, nonce)` pairs are duplicate-free under the explicit finite-run
 condition `aeadKeys.Nodup`. -/
-theorem run_nonce_trace_spec {H : Spec.Hkdf} (hi : Implements H)
+theorem run_nonce_trace_spec {H : CipherSuite → Spec.Hkdf} (hi : ∀ suite, ImplementsFor suite.hash (H suite))
     {ops : List Op} {state : State}
     {out : Output} (hinv : state.WellFormed)
     (hph : state.phase = .waitingClientHello ∨
@@ -2686,7 +3071,7 @@ theorem run_nonce_trace_spec {H : Spec.Hkdf} (hi : Implements H)
 
 /-- `run_nonce_trace_spec` for a single `feed` — which for a server covers the
 entire handshake. -/
-theorem feed_nonce_trace_spec {H : Spec.Hkdf} (hi : Implements H)
+theorem feed_nonce_trace_spec {H : CipherSuite → Spec.Hkdf} (hi : ∀ suite, ImplementsFor suite.hash (H suite))
     {state : State} {chunk : ByteArray}
     {out : Output} (hinv : state.WellFormed)
     (hph : state.phase = .waitingClientHello ∨
@@ -2702,7 +3087,7 @@ theorem feed_nonce_trace_spec {H : Spec.Hkdf} (hi : Implements H)
   exact hx.finite_nonce_trace ho'.1 ho'.valid
 
 /-- The finite, schedule-refined nonce trace for a server driven from `start`. -/
-theorem start_run_nonce_trace_spec {H : Spec.Hkdf} (hi : Implements H)
+theorem start_run_nonce_trace_spec {H : CipherSuite → Spec.Hkdf} (hi : ∀ suite, ImplementsFor suite.hash (H suite))
     {config : Config} {ops : List Op}
     {out : Output} (h : run (start config) ops = .ok out) :
     ∃ secrets taggedNonces aeadKeys keyNonces,

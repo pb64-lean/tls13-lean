@@ -7,6 +7,8 @@ import all Tls.Server
 import Init.Data.Range.Lemmas
 import Init.Data.List.Monadic
 
+set_option backward.do.legacy true
+
 public section
 
 namespace Tls.Authentication

@@ -11,6 +11,10 @@ that a certificate parser must never accept.
 
 open TLS13.X509
 
+private def resolveFixture (path : String) : IO String := do
+  if ← System.FilePath.pathExists path then pure path
+  else pure ("../tls13-lean+/" ++ path)
+
 private def hexDigitValue? (char : Char) : Option UInt8 :=
   if '0' ≤ char ∧ char ≤ '9' then some (UInt8.ofNat (char.toNat - '0'.toNat))
   else if 'a' ≤ char ∧ char ≤ 'f' then some (UInt8.ofNat (char.toNat - 'a'.toNat + 10))
@@ -293,7 +297,7 @@ private def testCanonical : IO Unit := do
       (DER.encodeHeader tlv.tag tlv.contents.size ++ tlv.contents) bytes
   for path in #["Test/Fixtures/X509/rsa2048.pem", "Test/Fixtures/X509/p256.pem",
       "Test/Fixtures/X509/ed25519.pem"] do
-    let text ← IO.FS.readFile path
+    let text ← IO.FS.readFile (← resolveFixture path)
     let ders ← expectOk path (PEM.decodeCertificates text)
     for der in ders do
       let tlv ← expectOk path (DER.decode der)

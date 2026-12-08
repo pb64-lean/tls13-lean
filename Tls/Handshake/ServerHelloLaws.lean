@@ -3,6 +3,8 @@ module
 public import Tls.Handshake
 import all Tls.Handshake
 
+set_option backward.do.legacy true
+
 public section
 
 namespace Tls.Handshake
@@ -36,12 +38,13 @@ private theorem parseServerKeyShare_checked {g : NamedGroup} {k : ByteArray}
 
 /-- An accepted ServerHello contains precisely the group and public share
 written by its encoder. Successful parsing supplies all validation checks. -/
-theorem encodeServerHello_parsed_keyShare {random legacySessionIdEcho : ByteArray}
+theorem encodeServerHello_parsed_fields {random legacySessionIdEcho : ByteArray}
     {group : NamedGroup} {keyExchange : ByteArray} {cipherSuite : UInt16}
     {msg : Message} {hello : ServerHello}
     (h : encodeServerHello random legacySessionIdEcho group keyExchange cipherSuite = .ok msg)
     (parsed : parseServerHello msg = .ok hello) :
-    hello.selectedGroup = group ∧ hello.keyExchange = keyExchange := by
+    hello.selectedGroup = group ∧ hello.keyExchange = keyExchange ∧
+      hello.cipherSuite = cipherSuite := by
   unfold encodeServerHello at h
   obtain ⟨hc32, h⟩ | ⟨hc32, h⟩ := ite_ok_cases h
   case inr => obtain ⟨_, hu, _⟩ := bind_ok_ex h
@@ -227,6 +230,22 @@ theorem encodeServerHello_parsed_keyShare {random legacySessionIdEcho : ByteArra
     cases checkedValue
     simp only [checked] at parsed
     cases parsed
-    exact ⟨rfl, rfl⟩
+    exact ⟨rfl, rfl, rfl⟩
+
+theorem encodeServerHello_parsed_keyShare {random legacySessionIdEcho : ByteArray}
+    {group : NamedGroup} {keyExchange : ByteArray} {cipherSuite : UInt16}
+    {msg : Message} {hello : ServerHello}
+    (h : encodeServerHello random legacySessionIdEcho group keyExchange cipherSuite = .ok msg)
+    (parsed : parseServerHello msg = .ok hello) :
+    hello.selectedGroup = group ∧ hello.keyExchange = keyExchange :=
+  let fields := encodeServerHello_parsed_fields h parsed
+  ⟨fields.1, fields.2.1⟩
+
+theorem encodeServerHello_parsed_suite {random legacySessionIdEcho : ByteArray}
+    {group : NamedGroup} {keyExchange : ByteArray} {cipherSuite : UInt16}
+    {msg : Message} {hello : ServerHello}
+    (h : encodeServerHello random legacySessionIdEcho group keyExchange cipherSuite = .ok msg)
+    (parsed : parseServerHello msg = .ok hello) : hello.cipherSuite = cipherSuite :=
+  (encodeServerHello_parsed_fields h parsed).2.2
 
 end Tls.Handshake

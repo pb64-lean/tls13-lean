@@ -18,6 +18,9 @@ import all Tls.Client.Authentication
 import all Tls.Server.Authentication
 import all Tls.Record.Authentication
 import all Tls.Authentication.Delivery
+import all Tls.Authentication.Primitives
+
+set_option backward.do.legacy true
 
 public section
 
@@ -96,29 +99,30 @@ theorem server_delivery {config : Server.Config} (delivery : Server.Authenticati
 
 /-- An actual server signing operation registered with its public credential.
 Its signature-history entry uses the operation's exact unhashed transcript. -/
-structure ServerSigning (keyPair : ByteArray → TLS13.X509.PublicKey → Prop) where
+structure ServerSigning (keyPair : Tls.Signing.Key → TLS13.X509.PublicKey → Prop) where
   registered : Peers.RegisteredServer
   reachable : Agreement.ServerSource registered.call
   emission : Signing.ServerEmission registered.call
   finished : ServerFinishedEmission registered.call
   publicKey : TLS13.X509.PublicKey
-  paired : keyPair registered.call.before.signingKey publicKey
+  paired : keyPair emission.key publicKey
 
-def ServerSigning.event {keyPair : ByteArray → TLS13.X509.PublicKey → Prop}
+def ServerSigning.event {keyPair : Tls.Signing.Key → TLS13.X509.PublicKey → Prop}
     (signing : ServerSigning keyPair) : SignatureEmission where
   principal := signing.registered.principal
   session := signing.registered.session
   role := .server
-  scheme := .ed25519
+  scheme := signing.emission.scheme.signatureScheme
   publicKey := signing.publicKey
   transcript := signing.emission.transcript
   signature := signing.emission.signature
+  hash := signing.registered.call.before.suite.hash
 
 /-- Finite signature integrity and transcript binding select a concrete
 registered server call, rather than an assumed identity for the receive key. -/
 theorem client_signing_source {config : Client.Config} {view : Client.State}
     {source : ClientKeySource config view} (authentication : ClientAuthentication source)
-    {keyPair : ByteArray → TLS13.X509.PublicKey → Prop}
+    {keyPair : Tls.Signing.Key → TLS13.X509.PublicKey → Prop}
     (signings : List (ServerSigning keyPair)) (queries : List SignatureQuery)
     (uncompromised : TLS13.X509.PublicKey → Prop)
     (integrity : SignatureIntegrity (signings.map ServerSigning.event) queries uncompromised)
@@ -128,7 +132,7 @@ theorem client_signing_source {config : Client.Config} {view : Client.State}
     ∃ signing ∈ signings,
       signing.publicKey = authentication.signature.query.publicKey ∧
       signing.emission.transcript = authentication.authentication.signatureBefore.transcript := by
-  obtain ⟨event, eventMember, _, key, _, transcript⟩ :=
+  obtain ⟨event, eventMember, _, key, _, transcript, _⟩ :=
     signature_has_peer_origin integrity binding queried secret authentication.signature.accepted
   obtain ⟨signing, sourceMember, equal⟩ := List.mem_map.mp eventMember
   subst event
@@ -136,7 +140,7 @@ theorem client_signing_source {config : Client.Config} {view : Client.State}
 
 theorem client_signing_principal {config : Client.Config} {view : Client.State}
     {source : ClientKeySource config view} (authentication : ClientAuthentication source)
-    {keyPair : ByteArray → TLS13.X509.PublicKey → Prop}
+    {keyPair : Tls.Signing.Key → TLS13.X509.PublicKey → Prop}
     (signings : List (ServerSigning keyPair)) (queries : List SignatureQuery)
     (uncompromised : TLS13.X509.PublicKey → Prop)
     (owns : Nat → TLS13.X509.PublicKey → Prop) (principal : Nat)
@@ -166,7 +170,7 @@ def client_call {config : Client.Config} {view : Client.State}
 
 /-- A client signing event retains its complete source handshake, including
 the generated ClientHello and the authenticated server Finished. -/
-structure ClientSigning (keyPair : ByteArray → TLS13.X509.PublicKey → Prop) where
+structure ClientSigning (keyPair : Tls.Signing.Key → TLS13.X509.PublicKey → Prop) where
   config : Client.Config
   view : Client.State
   source : ClientKeySource config view
@@ -178,9 +182,9 @@ structure ClientSigning (keyPair : ByteArray → TLS13.X509.PublicKey → Prop) 
   emission : Signing.ClientEmission source.finishedBefore
     (source.finishedBefore.transcript ++ source.finishedMessage.encoded) bytes
   publicKey : TLS13.X509.PublicKey
-  paired : keyPair emission.identity.signingKey publicKey
+  paired : keyPair (.ed25519 emission.identity.signingKey) publicKey
 
-def ClientSigning.event {keyPair : ByteArray → TLS13.X509.PublicKey → Prop}
+def ClientSigning.event {keyPair : Tls.Signing.Key → TLS13.X509.PublicKey → Prop}
     (signing : ClientSigning keyPair) : SignatureEmission where
   principal := signing.principal
   session := signing.session
@@ -190,11 +194,12 @@ def ClientSigning.event {keyPair : ByteArray → TLS13.X509.PublicKey → Prop}
   transcript := (signing.source.finishedBefore.transcript ++ signing.source.finishedMessage.encoded) ++
     signing.emission.certificate.encoded
   signature := signing.emission.signature
+  hash := signing.source.finishedBefore.suite.hash
 
 theorem server_signing_source {config : Server.Config} {view : Server.Authentication.View}
     {source : ServerKeySource config view} {policy : Server.ClientAuthPolicy}
     (peer : Peers.ServerEvidence.Peer config source.finishedBefore policy)
-    {keyPair : ByteArray → TLS13.X509.PublicKey → Prop}
+    {keyPair : Tls.Signing.Key → TLS13.X509.PublicKey → Prop}
     (signings : List (ClientSigning keyPair)) (queries : List SignatureQuery)
     (uncompromised : TLS13.X509.PublicKey → Prop)
     (integrity : SignatureIntegrity (signings.map ClientSigning.event) queries uncompromised)
@@ -202,7 +207,7 @@ theorem server_signing_source {config : Server.Config} {view : Server.Authentica
     (queried : peer.query ∈ queries) (secret : uncompromised peer.query.publicKey) :
     ∃ signing ∈ signings,
       signing.publicKey = peer.query.publicKey ∧ signing.event.transcript = peer.signatureBefore.transcript := by
-  obtain ⟨event, eventMember, _, key, _, transcript⟩ :=
+  obtain ⟨event, eventMember, _, key, _, transcript, _⟩ :=
     signature_has_peer_origin integrity binding queried secret peer.accepted
   obtain ⟨signing, sourceMember, equal⟩ := List.mem_map.mp eventMember
   subst event
@@ -211,7 +216,7 @@ theorem server_signing_source {config : Server.Config} {view : Server.Authentica
 theorem server_signing_principal {config : Server.Config} {view : Server.Authentication.View}
     {source : ServerKeySource config view} {policy : Server.ClientAuthPolicy}
     (peer : Peers.ServerEvidence.Peer config source.finishedBefore policy)
-    {keyPair : ByteArray → TLS13.X509.PublicKey → Prop}
+    {keyPair : Tls.Signing.Key → TLS13.X509.PublicKey → Prop}
     (signings : List (ClientSigning keyPair)) (queries : List SignatureQuery)
     (uncompromised : TLS13.X509.PublicKey → Prop)
     (owns : Nat → TLS13.X509.PublicKey → Prop) (principal : Nat)
@@ -231,8 +236,8 @@ theorem server_signing_principal {config : Server.Config} {view : Server.Authent
 
 def serverFinishedDerivation {config : Client.Config} {view : Client.State}
     (source : ClientKeySource config view) : KeyDerivation :=
-  ((handshakeDerivation source.shared).label "s hs traffic"
-    (HaclStar.sha256 (source.helloBefore.transcript ++ source.helloMessage.encoded))).label
+  ((handshakeDerivation source.shared source.helloAfter.suite).label "s hs traffic"
+    (source.helloAfter.suite.hash.digest (source.helloBefore.transcript ++ source.helloMessage.encoded))).label
       "finished" ByteArray.empty
 
 theorem ClientAuthentication.finished_derivation {config : Client.Config} {view : Client.State}
@@ -242,8 +247,8 @@ theorem ClientAuthentication.finished_derivation {config : Client.Config} {view 
   rw [authentication.before] at selected
   have value := Option.some.inj (selected.symm.trans
     (source.serverHandshakeSecret.trans source.helloServerSecret))
-  change finishedKey authentication.finished.secret = _
-  rw [value]
+  change finishedKey authentication.finished.secret authentication.authentication.finishedBefore.suite.hash = _
+  rw [authentication.before, source.suiteRetained, value]
   rfl
 
 theorem ClientAuthentication.finished_secret {model : HaclStar.Model}
@@ -261,37 +266,42 @@ theorem ClientAuthentication.finished_key_eq_server {config : Client.Config} {vi
     (sameShared : source.shared = emission.signing.sharedSecret)
     (sameHello : source.helloMessage = emission.signing.hello)
     (samePrefix : source.initial.state.transcript = call.transcriptPrefix)
+    (sameSuite : source.finishedBefore.suite = call.before.suite)
     (principal session : Nat) :
     authentication.finished.query.key = (emission.event principal session).key := by
   rw [authentication.finished_derivation]
   have sourcePrefix := congrArg Client.State.transcript source.initialView
   change source.helloBefore.transcript = source.initial.state.transcript at sourcePrefix
-  simp only [serverFinishedDerivation, sourcePrefix, samePrefix, sameShared, sameHello]
+  have suite := source.suiteRetained.symm.trans sameSuite
+  simp only [serverFinishedDerivation, KeyDerivation.label, KeyDerivation.suite,
+    handshakeDerivation, sourcePrefix, samePrefix, sameShared, sameHello, suite]
+  rw [suite]
   rfl
 
 def serverApplicationDerivation {call : Signing.ServerCall}
     (emission : ServerFinishedEmission call) : KeyDerivation :=
   applicationDerivation emission.signing.sharedSecret
     ((emission.signing.transcript ++ emission.signing.verify.encoded) ++ emission.message.encoded)
-    "s ap traffic"
+    "s ap traffic" call.before.suite
 
 theorem ClientDelivery.key_eq_server {config : Client.Config} {delivery : Client.Delivery config}
     (session : ClientDelivery delivery) {call : Signing.ServerCall} (emission : ServerFinishedEmission call)
     (shared : session.source.shared = emission.signing.sharedSecret)
+    (suite : session.source.finishedBefore.suite = call.before.suite)
     (transcript : session.authentication.authentication.finishedBefore.transcript =
       emission.signing.transcript ++ emission.signing.verify.encoded)
     (message : session.authentication.authentication.finishedMessage = emission.message) :
     delivery.keys.key =
       (aeadKeyDerivation (trafficGeneration (serverApplicationDerivation emission) session.generation)).value .native := by
-  rw [session.refines.2]
+  rw [session.refines.2.1]
   rw [session.authentication.before] at transcript
   rw [session.authentication.message] at message
   simp only [ClientKeySource.initialDerivation, shared, transcript, message,
-    serverApplicationDerivation]
+    serverApplicationDerivation, suite]
 
 theorem ClientAuthentication.signed_prefix {config : Client.Config} {view : Client.State}
     {source : ClientKeySource config view} (authentication : ClientAuthentication source)
-    {keyPair : ByteArray → TLS13.X509.PublicKey → Prop} {signing : ServerSigning keyPair}
+    {keyPair : Tls.Signing.Key → TLS13.X509.PublicKey → Prop} {signing : ServerSigning keyPair}
     (transcript : signing.emission.transcript = authentication.authentication.signatureBefore.transcript) :
     source.finishedBefore.transcript = signing.finished.signing.transcript ++
       authentication.authentication.signatureMessage.encoded := by
@@ -311,14 +321,17 @@ theorem paired_peer_generated {model : HaclStar.Model} (ffi : model.Corresponds)
     simp only [PeerEphemeralPublic, group, HaclStar.Model.native] at generated ⊢
   · simpa only [ffi.x25519Base] using generated
   · simpa only [ffi.p256Public] using generated
+  · simpa only [ffi.ecPublic] using generated
+  · simpa only [ffi.ecPublic] using generated
+  · simpa only [ffi.x25519Base] using generated
 
-def ServerSigning.identity {keyPair : ByteArray → TLS13.X509.PublicKey → Prop}
+def ServerSigning.identity {keyPair : Tls.Signing.Key → TLS13.X509.PublicKey → Prop}
     (signing : ServerSigning keyPair) (generation : Nat) : EpochIdentity :=
   ⟨signing.registered.principal, .server, signing.registered.session, generation⟩
 
 /-- Registration of a producer's generated application epoch, before any
 association with a receiving key. -/
-def ServerSigning.epoch {keyPair : ByteArray → TLS13.X509.PublicKey → Prop}
+def ServerSigning.epoch {keyPair : Tls.Signing.Key → TLS13.X509.PublicKey → Prop}
     (signing : ServerSigning keyPair) (generation : Nat) : KeyAssignment :=
   ⟨signing.identity generation,
     (aeadKeyDerivation (trafficGeneration (serverApplicationDerivation signing.finished)
@@ -364,7 +377,7 @@ structure HandshakeContext (model : HaclStar.Model)
 
 structure ClientPeerContext (model : HaclStar.Model)
     {config : Client.Config} {delivery : Client.Delivery config} (session : ClientDelivery delivery)
-    {keyPair : ByteArray → TLS13.X509.PublicKey → Prop} (signing : ServerSigning keyPair)
+    {keyPair : Tls.Signing.Key → TLS13.X509.PublicKey → Prop} (signing : ServerSigning keyPair)
     extends HandshakeContext model session.authentication signing.finished
       signing.registered.principal signing.registered.session where
   applicationHkdf : PrimitiveSecrecy model unknown
@@ -406,9 +419,9 @@ theorem paired_finished_agreement {model : HaclStar.Model} (ffi : model.Correspo
   have samePrefix : source.initial.state.transcript = call.transcriptPrefix :=
     paired.initialHello.transcript.trans paired.transcriptPrefix.symm
   have finishedKey := authentication.finished_key_eq_server emission shared
-    paired.serverMessage samePrefix principal session
+    paired.serverMessage samePrefix paired.suite principal session
   have finishedSecret := authentication.finished_secret ffi unknownShared context.finishedHkdf
-  obtain ⟨fullTranscript, tag⟩ := client_finished_matches_source authentication.finished
+  obtain ⟨fullTranscript, tag, _⟩ := client_finished_matches_source authentication.finished
     emission context.finishedIntegrity context.finishedBinding context.finishedQueried
     finishedSecret context.finishedRegistered context.finishedSeparated context.finishedSource
     context.finishedDesignated finishedKey
@@ -417,7 +430,7 @@ theorem paired_finished_agreement {model : HaclStar.Model} (ffi : model.Correspo
 
 theorem client_paired_delivery_origin {model : HaclStar.Model} (ffi : model.Corresponds)
     {config : Client.Config} {delivery : Client.Delivery config} (session : ClientDelivery delivery)
-    {keyPair : ByteArray → TLS13.X509.PublicKey → Prop} (signing : ServerSigning keyPair)
+    {keyPair : Tls.Signing.Key → TLS13.X509.PublicKey → Prop} (signing : ServerSigning keyPair)
     (transcript : signing.emission.transcript = session.authentication.authentication.signatureBefore.transcript)
     (context : ClientPeerContext model session signing) :
     ApplicationOrigin context.prior (signing.identity session.generation)
@@ -426,7 +439,7 @@ theorem client_paired_delivery_origin {model : HaclStar.Model} (ffi : model.Corr
     signing.finished.signing (session.authentication.signed_prefix transcript)
   obtain ⟨unknownShared, shared, fullTranscript, message⟩ := paired_finished_agreement ffi
     session.authentication signing.finished paired context.toHandshakeContext
-  have sameKey := session.key_eq_server signing.finished shared fullTranscript message
+  have sameKey := session.key_eq_server signing.finished shared paired.suite fullTranscript message
   have receiving : KeyAssignment.mk (signing.identity session.generation) delivery.keys.key ∈
       context.assignments := by
     rw [sameKey]
@@ -441,7 +454,7 @@ theorem client_paired_delivery_origin {model : HaclStar.Model} (ffi : model.Corr
 integrity then establish the origin of this executable delivery. -/
 theorem client_authenticated_delivery {model : HaclStar.Model} (ffi : model.Corresponds)
     {config : Client.Config} {delivery : Client.Delivery config} (session : ClientDelivery delivery)
-    {keyPair : ByteArray → TLS13.X509.PublicKey → Prop}
+    {keyPair : Tls.Signing.Key → TLS13.X509.PublicKey → Prop}
     (signings : List (ServerSigning keyPair)) (queries : List SignatureQuery)
     (uncompromised : TLS13.X509.PublicKey → Prop)
     (integrity : SignatureIntegrity (signings.map ServerSigning.event) queries uncompromised)
@@ -462,27 +475,28 @@ theorem client_authenticated_delivery {model : HaclStar.Model} (ffi : model.Corr
   exact ⟨signing, member, context, key, client_paired_delivery_origin ffi session signing transcript context⟩
 
 theorem trafficGeneration_value_eq {model : HaclStar.Model} {first second : KeyDerivation}
-    (same : first.value model = second.value model) (generation : Nat) :
+    (same : first.value model = second.value model) (suite : first.suite = second.suite) (generation : Nat) :
     (trafficGeneration first generation).value model =
       (trafficGeneration second generation).value model := by
   induction generation with
   | zero => exact same
-  | succ n ih => simp only [trafficGeneration, KeyDerivation.label, KeyDerivation.value, ih]
+  | succ n ih => simp only [trafficGeneration, KeyDerivation.label, KeyDerivation.value, ih, trafficGeneration_suite, suite]
 
 theorem generation_refines {first second : KeyDerivation} {generation : Nat}
     {keys : Record.TrafficKeys}
-    (same : first.value .native = second.value .native)
+    (same : first.value .native = second.value .native) (suite : first.suite = second.suite)
     (refines : KeyRefines (trafficGeneration first generation) keys) :
     KeyRefines (trafficGeneration second generation) keys := by
-  have equal := trafficGeneration_value_eq same generation
-  refine ⟨refines.1.trans equal, refines.2.trans ?_⟩
-  simp only [aeadKeyDerivation, KeyDerivation.label, KeyDerivation.value, equal]
+  have equal := trafficGeneration_value_eq same suite generation
+  refine ⟨refines.1.trans equal, refines.2.1.trans ?_, ?_⟩
+  · simp only [aeadKeyDerivation, KeyDerivation.label, KeyDerivation.value, equal, trafficGeneration_suite, suite]
+  · simpa only [trafficGeneration_suite, suite] using refines.2.2
 
-def ClientSigning.identity {keyPair : ByteArray → TLS13.X509.PublicKey → Prop}
+def ClientSigning.identity {keyPair : Tls.Signing.Key → TLS13.X509.PublicKey → Prop}
     (signing : ClientSigning keyPair) (generation : Nat) : EpochIdentity :=
   ⟨signing.principal, .client, signing.session, generation⟩
 
-def ClientSigning.epoch {keyPair : ByteArray → TLS13.X509.PublicKey → Prop}
+def ClientSigning.epoch {keyPair : Tls.Signing.Key → TLS13.X509.PublicKey → Prop}
     (signing : ClientSigning keyPair) (generation : Nat) : KeyAssignment :=
   ⟨signing.identity generation,
     (aeadKeyDerivation (trafficGeneration (Agreement.clientSendingDerivation signing.source)
@@ -492,7 +506,7 @@ structure ServerPeerContext (model : HaclStar.Model)
     {config : Server.Config} {delivery : Server.Authentication.Delivery config}
     (session : ServerDelivery delivery) {policy : Server.ClientAuthPolicy}
     (peer : Peers.ServerEvidence.Peer config session.source.finishedBefore policy)
-    {keyPair : ByteArray → TLS13.X509.PublicKey → Prop} (signing : ClientSigning keyPair)
+    {keyPair : Tls.Signing.Key → TLS13.X509.PublicKey → Prop} (signing : ClientSigning keyPair)
     (authentication : ClientAuthentication signing.source)
     (bridge : Agreement.ServerPairing peer signing.source) where
   serverPrincipal : Nat
@@ -517,7 +531,7 @@ theorem server_paired_delivery_origin {model : HaclStar.Model} (ffi : model.Corr
     {config : Server.Config} {delivery : Server.Authentication.Delivery config}
     (session : ServerDelivery delivery) {policy : Server.ClientAuthPolicy}
     (peer : Peers.ServerEvidence.Peer config session.source.finishedBefore policy)
-    {keyPair : ByteArray → TLS13.X509.PublicKey → Prop} (signing : ClientSigning keyPair)
+    {keyPair : Tls.Signing.Key → TLS13.X509.PublicKey → Prop} (signing : ClientSigning keyPair)
     (authentication : ClientAuthentication signing.source)
     (bridge : Agreement.ServerPairing peer signing.source)
     (context : ServerPeerContext model session peer signing authentication bridge) :
@@ -531,14 +545,14 @@ theorem server_paired_delivery_origin {model : HaclStar.Model} (ffi : model.Corr
   have initial : KeyRefines session.source.initialDerivation session.source.initialKeys :=
     deriveTrafficKeys_refines session.source.initialDerived
   have same := initial.1.symm.trans selected.1
-  have refines := generation_refines same session.refines
+  have refines := generation_refines same (initial.2.2.symm.trans selected.2.2) session.refines
   have secret : context.handshake.unknown delivery.keys.key := by
     apply KeyRefines.secret_key ffi refines ?_ context.applicationHkdf
     rw [trafficGeneration_root]
     exact unknownShared
   have receiving : KeyAssignment.mk (signing.identity session.generation) delivery.keys.key ∈
       context.assignments := by
-    rw [refines.2]
+    rw [refines.2.1]
     exact context.epochRegistered
   exact server_delivery_origin delivery ffi
     ⟨context.prior, context.assignments, context.queries, context.handshake.unknown,
@@ -548,7 +562,7 @@ theorem server_authenticated_delivery {model : HaclStar.Model} (ffi : model.Corr
     {config : Server.Config} {delivery : Server.Authentication.Delivery config}
     (session : ServerDelivery delivery) {policy : Server.ClientAuthPolicy}
     (peer : Peers.ServerEvidence.Peer config session.source.finishedBefore policy)
-    {keyPair : ByteArray → TLS13.X509.PublicKey → Prop}
+    {keyPair : Tls.Signing.Key → TLS13.X509.PublicKey → Prop}
     (signings : List (ClientSigning keyPair)) (queries : List SignatureQuery)
     (uncompromised : TLS13.X509.PublicKey → Prop)
     (integrity : SignatureIntegrity (signings.map ClientSigning.event) queries uncompromised)
@@ -583,7 +597,7 @@ def SealedApplicationOrigin (schedule : List Record.RegisteredSeal) (position : 
     registered.session = identity.session ∧ registered.epoch = identity.epoch ∧
     registered.source.keys.key = keys.key ∧ registered.source.contentType = .applicationData ∧
     bytes = registered.source.fragment ∧
-    registered.source.wire = record.header ++ record.fragment
+    registered.source.wire = record.header ++ record.fragment ∧ registered.source.keys.suite = keys.suite
 
 theorem application_seal_origin {schedule : List Record.RegisteredSeal} {position : Nat}
     {prior : List Record.Encryption} {identity : EpochIdentity} {keys : Record.TrafficKeys}
@@ -592,16 +606,16 @@ theorem application_seal_origin {schedule : List Record.RegisteredSeal} {positio
     (origin : ApplicationOrigin prior identity keys record bytes) :
     SealedApplicationOrigin schedule position identity keys record bytes := by
   obtain ⟨event, member, offset, principal, role, session, epoch, key, _, header, ciphertext,
-    found, decoded, fragment⟩ := origin
+    found, decoded, fragment, suite⟩ := origin
   obtain ⟨registered, registeredMember, equal, contentType, bytes, wire⟩ :=
     history.origins.application_source member found decoded fragment
   rw [header, ciphertext] at wire
   subst event
-  exact ⟨registered, registeredMember, principal, role, session, epoch, key, contentType, bytes, wire⟩
+  exact ⟨registered, registeredMember, principal, role, session, epoch, key, contentType, bytes, wire, suite⟩
 
 structure ClientSecurity (model : HaclStar.Model)
     {config : Client.Config} {delivery : Client.Delivery config} (session : ClientDelivery delivery) where
-  keyPair : ByteArray → TLS13.X509.PublicKey → Prop
+  keyPair : Tls.Signing.Key → TLS13.X509.PublicKey → Prop
   signings : List (ServerSigning keyPair)
   queries : List SignatureQuery
   uncompromised : TLS13.X509.PublicKey → Prop
@@ -654,7 +668,7 @@ structure ServerSecurity (model : HaclStar.Model)
     {config : Server.Config} {delivery : Server.Authentication.Delivery config}
     (session : ServerDelivery delivery) {policy : Server.ClientAuthPolicy}
     (peer : Peers.ServerEvidence.Peer config session.source.finishedBefore policy) where
-  keyPair : ByteArray → TLS13.X509.PublicKey → Prop
+  keyPair : Tls.Signing.Key → TLS13.X509.PublicKey → Prop
   signings : List (ClientSigning keyPair)
   queries : List SignatureQuery
   uncompromised : TLS13.X509.PublicKey → Prop

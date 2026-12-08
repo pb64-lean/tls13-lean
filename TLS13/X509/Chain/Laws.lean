@@ -4,6 +4,8 @@ public import TLS13.X509.Chain
 import all TLS13.X509.Chain
 import Std.Tactic
 
+set_option backward.do.legacy true
+
 public section
 
 namespace TLS13.X509.Chain
@@ -16,7 +18,7 @@ def CertificateValid (now : Int) (certificate : Certificate) : Prop :=
     extension.critical = false
 
 /-- Number of non-self-issued intermediate CAs below the next issuer. -/
-def intermediateCACount (path : Array Certificate) : Nat :=
+noncomputable def intermediateCACount (path : Array Certificate) : Nat :=
   intermediateCAsBelow path
 
 /-- Signature authority and path-length constraints of one selected issuer. -/

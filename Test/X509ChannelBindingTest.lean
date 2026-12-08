@@ -11,6 +11,10 @@ Pure known-answer tests for RFC 5929 `tls-server-end-point`.
 
 open TLS13.X509
 
+private def resolveFixture (path : String) : IO String := do
+  if ← System.FilePath.pathExists path then pure path
+  else pure ("../tls13-lean+/" ++ path)
+
 private def check (label : String) (condition : Bool) : IO Unit := do
   unless condition do
     throw (IO.userError s!"{label}: assertion failed")
@@ -22,7 +26,7 @@ private def checkDigest
     throw (IO.userError s!"{label}: got {gotHex}, expected {expectedHex}")
 
 private def readCertificate (name : String) : IO Certificate := do
-  let path := s!"Test/Fixtures/X509/{name}.pem"
+  let path := (← resolveFixture s!"Test/Fixtures/X509/{name}.pem")
   let text ← IO.FS.readFile path
   match Certificate.decodePEM text with
   | .ok certificates =>

@@ -22,6 +22,10 @@ open Std
 open Std.Async
 open Tls
 
+private def resolveFixture (path : String) : IO String := do
+  if ← System.FilePath.pathExists path then pure path
+  else pure ("../tls13-lean+/" ++ path)
+
 private def fill (count : Nat) (octet : UInt8) : ByteArray :=
   ByteArray.mk (Array.replicate count octet)
 
@@ -108,7 +112,7 @@ private def parseArgs (args : List String) : IO (UInt16 × UInt64) := do
 
 def main (args : List String) : IO Unit := do
   let (port, readSize) ← parseArgs args
-  let pem ← IO.FS.readFile "Test/Fixtures/Tls/server_cert.pem"
+  let pem ← IO.FS.readFile (← resolveFixture "Test/Fixtures/Tls/server_cert.pem")
   let certificateDer ←
     match TLS13.X509.PEM.decodeCertificates pem with
     | .error error => throw (IO.userError s!"could not decode test certificate: {error}")
@@ -121,8 +125,8 @@ def main (args : List String) : IO Unit := do
     x25519Private := fill 32 0x44
     p256Private := some (fill 32 0x45)
     certificateChain := #[certificateDer]
-    signingKey :=
-      hex "471761974da12938977eca1b40cc0ea3d6e9c52897648a1661681e88fd31f4be"
+    signingKey := .ed25519
+      (hex "471761974da12938977eca1b40cc0ea3d6e9c52897648a1661681e88fd31f4be")
     alpnProtocols := ["http/1.1"]
   }
   let config ← match ← IO.getEnv "TLS13_TEST_CLIENT_CA" with

@@ -1,11 +1,31 @@
 # X.509 chain-validation fixtures
 
-These certificates are stable OpenSSL 3.6.2 known-answer fixtures for path
-building and validation. All keys are RSA-2048 and all certificate signatures
-are RSA PKCS#1 v1.5 with SHA-256. Key generation is intentionally random, so
-the committed PEM files—not a rerun—are the byte-exact fixtures.
+The original `51xx`–`54xx` certificates are stable OpenSSL 3.6.2 known-answer
+fixtures for path building and validation. All keys in this directory are
+RSA-2048 and all certificate signatures are RSA PKCS#1 v1.5 with SHA-256. Key
+generation is intentionally random, so the committed PEM files—not a rerun—are
+the byte-exact fixtures.
 
 Only public certificates are committed; no private keys or CSRs are retained.
+
+`uri-empty-root.pem` and `uri-raw-host-leaf.pem` are additional OpenSSL 3.5.9
+fixtures for receiving application trust. Their RSA-2048 PKCS#1/SHA256 signatures
+were generated through a Lean process runner with a disposable key. The root
+is valid from 2025 through 2040 (serial `5500`); the leaf is valid from 2025
+through 2030 (serial `5501`) and has clientAuth EKU. The root contains the critical
+NameConstraints DER `30 06 a0 04 30 02 86 00`: one empty permitted URI subtree.
+The leaf's IA5 URI SAN is `https://%FF.test/x`, whose parsed host bytes begin with
+`ff`, not UTF-8 replacement bytes.
+
+The pinned Go 1.24.8 `Certificate.Verify` operation accepted this two-certificate
+path at `2026-07-19T00:00:00Z` with `ExtKeyUsageClientAuth`. Changing the parsed
+root's permitted URI constraint to `.example.test` rejected it with
+`x509: a root or intermediate certificate is not authorized to sign for this name: x509: internal error: cannot parse domain "\xff.test"`.
+This follows `crypto/x509/verify.go`'s `matchURIConstraint` and
+`matchDomainConstraint`: empty-host and IP checks precede the empty-constraint
+acceptance, while domain-label parsing follows it. `parser.go`'s
+`domainNameValid` separately admits the raw host's byte lengths. This is a
+focused receiving-verifier fixture, not evidence of general malformed-URI parity.
 
 ## Fixture matrix
 

@@ -3,6 +3,8 @@ module
 public import Tls.Authentication.Role
 public import Tls.Handshake
 
+set_option backward.do.legacy true
+
 public section
 
 namespace Tls.Authentication

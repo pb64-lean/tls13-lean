@@ -10,6 +10,10 @@ OpenSSL fixture KATs and malformed X.509 profile tests.
 
 open TLS13.X509
 
+private def resolveFixture (path : String) : IO String := do
+  if ← System.FilePath.pathExists path then pure path
+  else pure ("../tls13-lean+/" ++ path)
+
 private def hexDigitValue? (char : Char) : Option UInt8 :=
   if '0' ≤ char ∧ char ≤ '9' then some (UInt8.ofNat (char.toNat - '0'.toNat))
   else if 'a' ≤ char ∧ char ≤ 'f' then some (UInt8.ofNat (char.toNat - 'a'.toNat + 10))
@@ -75,7 +79,7 @@ private def setAtFound (bytes needle : ByteArray) (relative : Nat) (octet : UInt
   if relative ≥ needle.size then none else some (bytes.set! (start + relative) octet)
 
 private def readFixtureDER (name : String) : IO ByteArray := do
-  let pem ← IO.FS.readFile s!"Test/Fixtures/X509/{name}.pem"
+  let pem ← IO.FS.readFile (← resolveFixture s!"Test/Fixtures/X509/{name}.pem")
   let ders ← expectOk s!"decode {name} PEM" (PEM.decodeCertificates pem)
   if ders.size != 1 then
     throw (IO.userError s!"{name}: expected one PEM certificate")
@@ -291,9 +295,9 @@ private def testTimes : IO Unit := do
   expectError "validity wrong DER tag" (parseTime 0x16 "240101000000Z")
 
 private def testPEMBundle : IO Unit := do
-  let rsa ← IO.FS.readFile "Test/Fixtures/X509/rsa2048.pem"
-  let p256 ← IO.FS.readFile "Test/Fixtures/X509/p256.pem"
-  let ed25519 ← IO.FS.readFile "Test/Fixtures/X509/ed25519.pem"
+  let rsa ← IO.FS.readFile (← resolveFixture "Test/Fixtures/X509/rsa2048.pem")
+  let p256 ← IO.FS.readFile (← resolveFixture "Test/Fixtures/X509/p256.pem")
+  let ed25519 ← IO.FS.readFile (← resolveFixture "Test/Fixtures/X509/ed25519.pem")
   let certificates ←
     expectOk "parse certificate PEM bundle"
       (Certificate.decodePEM (rsa ++ "\n" ++ p256 ++ "\n" ++ ed25519))

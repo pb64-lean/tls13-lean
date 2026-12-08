@@ -10,6 +10,14 @@ boundary from becoming coupled to the minimal in-repo client encoder.
 
 open Tls
 
+private def resolveFixture (path : String) : IO String := do
+  if ← System.FilePath.pathExists path then pure path
+  else pure ("../tls13-lean+/" ++ path)
+
+-- Keep comparisons generic to avoid importing private specialization IR in 4.35.
+@[nospecialize] private def same [BEq α] (left right : α) : Bool := BEq.beq left right
+local infix:50 (priority := high) " == " => same
+
 private def u16 (n : UInt16) : ByteArray :=
   (ByteArray.empty.push (n >>> 8).toUInt8).push n.toUInt8
 
@@ -38,9 +46,8 @@ private def pskExtension (identity : String) (age : UInt32)
   let binders := v8 (repeated 32 binderByte)
   ext Handshake.preSharedKeyExtension (v16 identities ++ v16 binders)
 
--- IANA X25519MLKEM768. It is intentionally unknown to this implementation:
--- the same ClientHello also carries a classical X25519 share.
-private def x25519Mlkem768Group : UInt16 := 0x11ec
+-- Retain the hybrid offer alongside classical fallback and unknown GREASE.
+private def x25519Mlkem768Group : UInt16 := Handshake.x25519mlkem768Group
 
 private def makeClientHello (extensions : Option ByteArray)
     (compression : ByteArray := ByteArray.empty.push 0)
@@ -111,6 +118,39 @@ private def check (label : String) (condition : Bool) : IO Unit := do
   unless condition do
     throw (IO.userError label)
 
+private def checkRetryFlight (label : String) (offered : Handshake.Message)
+    (flight : Server.Output) : IO Unit := do
+  let hello ← unwrap s!"{label}: parse offered ClientHello"
+    (Handshake.parseClientHello offered)
+  check s!"{label}: wrong retry state"
+    (flight.state.phase == .waitingSecondClientHello &&
+      flight.state.retryGroup? == some .x25519 &&
+      !flight.state.connected && flight.state.readKeys?.isNone &&
+      flight.state.writeKeys?.isNone && flight.state.compatibilityCcsSent)
+  let (decoder, records) ← unwrapRecord s!"{label}: decode retry records"
+    (({} : Record.Decoder).feed flight.wireBytes)
+  check s!"{label}: wrong retry flight or trailing bytes"
+    (decoder.buffered.isEmpty &&
+      records.map (·.contentType) == #[.handshake, .changeCipherSpec])
+  check s!"{label}: wrong compatibility CCS"
+    (records[1]!.fragment == ByteArray.mk #[1])
+  let message ← unwrap s!"{label}: decode HelloRetryRequest"
+    (Handshake.decode records[0]!.fragment)
+  check s!"{label}: response was not HelloRetryRequest"
+    (Handshake.isHelloRetryRequest message)
+  let retry ← unwrap s!"{label}: parse HelloRetryRequest"
+    (Handshake.parseHelloRetryRequest message)
+  check s!"{label}: wrong retry group, cipher, or session ID"
+    (retry.selectedGroup == .x25519 &&
+      retry.cipherSuite == Handshake.tlsChaCha20Poly1305Sha256 &&
+      retry.legacySessionIdEcho == hello.legacySessionId)
+  let (synthetic, tail) ← unwrap s!"{label}: decode retry transcript"
+    (Handshake.decodeOne flight.state.transcript)
+  check s!"{label}: retry transcript did not retain exact ClientHello hash"
+    (synthetic.msgType == Handshake.messageHashType &&
+      synthetic.body == HaclStar.sha256 offered.encoded &&
+      tail == message.encoded)
+
 private def richExtensions : ByteArray :=
   let greaseExtension := ext 0x1a1a (ByteArray.mk #[0xde, 0xad, 0xbe, 0xef, 0x01])
   let shares :=
@@ -153,9 +193,13 @@ private def testRequiredExtensionAndEmptyRecordFailures
     (makeClientHello (some noSupportedGroups))
   let noSupportedGroupsWire ← unwrapRecord "record missing supported_groups"
     (Record.encodePlaintext .handshake noSupportedGroupsMessage.encoded)
-  expectMissingExtension "server accepted missing supported_groups"
-    Handshake.supportedGroupsExtension
-    (Server.feed (Server.start serverConfig) noSupportedGroupsWire)
+  match Server.feed (Server.start serverConfig) noSupportedGroupsWire with
+  | .error .noSupportedGroup => pure ()
+  | .error error =>
+      throw (IO.userError s!"missing supported_groups: wrong error: {error}")
+  | .ok _ => throw (IO.userError "server accepted missing supported_groups")
+  check "missing supported_groups does not map to handshake_failure"
+    (Server.Error.fatalAlertDescription? .noSupportedGroup == some 40)
 
   let noKeyShare :=
     ext Handshake.supportedVersionsExtension (v8 (u16 Handshake.tls13Version)) ++
@@ -165,9 +209,9 @@ private def testRequiredExtensionAndEmptyRecordFailures
     (makeClientHello (some noKeyShare))
   let noKeyShareWire ← unwrapRecord "record missing key_share"
     (Record.encodePlaintext .handshake noKeyShareMessage.encoded)
-  expectMissingExtension "server emitted HRR for an unoffered key_share extension"
-    Handshake.keyShareExtension
+  let noKeyShareRetry ← unwrapServer "server retries absent key_share"
     (Server.feed (Server.start serverConfig) noKeyShareWire)
+  checkRetryFlight "absent key_share" noKeyShareMessage noKeyShareRetry
 
   let noSignatureAlgorithms :=
     ext Handshake.supportedVersionsExtension (v8 (u16 Handshake.tls13Version)) ++
@@ -183,11 +227,11 @@ private def testRequiredExtensionAndEmptyRecordFailures
     (Server.feed (Server.start serverConfig) noSignatureWire)
   check "missing extension does not map to missing_extension alert"
     (Server.Error.fatalAlertDescription?
-      (.missingRequiredExtension Handshake.keyShareExtension) == some 109)
+      (.missingRequiredExtension Handshake.signatureAlgorithmsExtension) == some 109)
 
 set_option maxRecDepth 2048 in
 def main : IO Unit := do
-  let certificatePem ← IO.FS.readFile "Test/Fixtures/Tls/server_cert.pem"
+  let certificatePem ← IO.FS.readFile (← resolveFixture "Test/Fixtures/Tls/server_cert.pem")
   let certificates ← unwrap "decode server certificate fixture"
     (TLS13.X509.PEM.decodeCertificates certificatePem)
   let certificateDer ← match certificates[0]? with
@@ -205,17 +249,19 @@ def main : IO Unit := do
       #[x25519Mlkem768Group, 0x2a2a,
         Handshake.secp256r1Group, Handshake.x25519Group])
   check "known supported groups were not filtered in wire order"
-    (hello.supportedGroups == #[.secp256r1, .x25519])
+    (hello.supportedGroups == #[.x25519mlkem768, .secp256r1, .x25519])
   check "unknown key share was not ignored"
-    (hello.keyShares.map (·.group) == #[.secp256r1, .x25519])
+    (hello.keyShares.map (·.group) == #[.x25519mlkem768, .secp256r1, .x25519])
   check "raw key-share group IDs were not retained"
     (hello.keyShareGroupIds ==
       #[x25519Mlkem768Group, 0x2a2a,
         Handshake.secp256r1Group, Handshake.x25519Group])
+  check "hybrid key share was not retained"
+    (hello.keyShares[0]!.keyExchange.size == 1216)
   check "variable-sized P-256 key share was not retained"
-    (hello.keyShares[0]!.keyExchange.size == 65)
+    (hello.keyShares[1]!.keyExchange.size == 65)
   check "X25519 key share was not retained"
-    (hello.keyShares[1]!.keyExchange.size == 32)
+    (hello.keyShares[2]!.keyExchange.size == 32)
   check "signature scheme list changed"
     (hello.signatureAlgorithms ==
       #[0x3a3a, Handshake.ed25519, Handshake.ecdsaSecp256r1Sha256])
@@ -227,14 +273,14 @@ def main : IO Unit := do
   -- The server must apply policy to this mainstream-shaped offer rather than
   -- assuming its own encoder's ordering. AES and GREASE precede ChaCha in the
   -- client's list, and P-256 precedes X25519 in supported_groups, but the
-  -- current server selects its first mutually implemented suite and group.
+  -- software-only server prefers ChaCha and its first mutual group.
   let richWire ← unwrapRecord "frame rich ClientHello record"
     (Record.encodePlaintext .handshake richMessage.encoded)
   let richServerConfig : Server.Config := {
     serverRandom := repeated 32 0x71
     x25519Private := repeated 32 0x72
     certificateChain := #[certificateDer]
-    signingKey := repeated 32 0x73
+    signingKey := .ed25519 (repeated 32 0x73)
     alpnProtocols := ["http/1.1", "h2"]
   }
 
@@ -312,9 +358,10 @@ def main : IO Unit := do
   check "selected ServerHello used the wrong group"
     (selectedHello.selectedGroup == .x25519)
 
+  -- AES-GCM is supported; AES-CCM (0x1304) remains outside the supported set.
   let noCipherMessage ← unwrap "frame no-overlap ClientHello"
     (makeClientHello (some richExtensions)
-      (cipherSuites := u16 0x0a0a ++ u16 0x1301))
+      (cipherSuites := u16 0x0a0a ++ u16 0x1304))
   let noCipherWire ← unwrapRecord "frame no-overlap ClientHello record"
     (Record.encodePlaintext .handshake noCipherMessage.encoded)
   expectNoCipher "server must report no cipher overlap"
@@ -422,8 +469,9 @@ def main : IO Unit := do
   check "server changed the group selected by HRR"
     (retryCompleted.state.groupSelected == some .x25519)
 
-  -- The server never selects PSK, but a well-formed ignored offer still has
-  -- mandatory placement/mode rules and restricted HRR changes.
+  -- This configuration has no ticket provider. Offers without PSK modes and
+  -- changed PSK identities after HRR fall back to certificate authentication;
+  -- the pre_shared_key extension must still be last.
   let pskModes :=
     ext Handshake.pskKeyExchangeModesExtension
       (v8 (ByteArray.empty.push 1))
@@ -434,8 +482,20 @@ def main : IO Unit := do
     ext Handshake.signatureAlgorithmsExtension (v16 (u16 Handshake.ed25519))
   let pskWithoutModes ← unwrap "frame PSK without modes"
     (makeClientHello (some (pskBase ++ pskExtension "ticket-a" 7 0x11)))
-  expectError "pre_shared_key without psk_key_exchange_modes"
+  let parsedWithoutModes ← unwrap "parse PSK without modes"
     (Handshake.parseClientHello pskWithoutModes)
+  let offerWithoutModes ← unwrap "retain PSK offer without modes"
+    (SessionTicket.parseOffer parsedWithoutModes)
+  check "PSK without modes lost its identity, age, or binder"
+    (offerWithoutModes.identities ==
+      #[{label := "ticket-a".toUTF8, obfuscatedAge := 7}] &&
+      offerWithoutModes.binders == #[repeated 32 0x11] &&
+      offerWithoutModes.modes.isEmpty && !offerWithoutModes.dhe)
+  let pskWithoutModesWire ← unwrapRecord "frame PSK without modes record"
+    (Record.encodePlaintext .handshake pskWithoutModes.encoded)
+  let pskWithoutModesRetry ← unwrapServer "retry PSK without modes"
+    (Server.feed (Server.start richServerConfig) pskWithoutModesWire)
+  checkRetryFlight "PSK without modes" pskWithoutModes pskWithoutModesRetry
   let pskNotFinal ← unwrap "frame non-final PSK"
     (makeClientHello (some
       (pskBase ++ pskModes ++ pskExtension "ticket-a" 7 0x11 ++
@@ -461,8 +521,33 @@ def main : IO Unit := do
     (makeClientHello (some pskSecondExtensions))
   let changedPskSecondWire ← unwrapRecord "frame changed PSK CH2 record"
     (Record.encodePlaintext .handshake changedPskSecond.encoded)
-  expectInvalidRetry "server accepted changed PSK identity in CH2"
+  let changedPskFlight ← unwrapServer "accept changed PSK identity in CH2"
     (Server.feed pskRetry.state changedPskSecondWire)
+  check "changed PSK identity did not produce certificate fallback"
+    (changedPskFlight.state.phase == .waitingClientFinished &&
+      !changedPskFlight.state.resumed &&
+      changedPskFlight.state.selectedIdentity.isNone &&
+      changedPskFlight.state.groupSelected == some .x25519 &&
+      !changedPskFlight.state.connected &&
+      changedPskFlight.state.readKeys?.isSome &&
+      changedPskFlight.state.clientApplicationKeys?.isSome &&
+      changedPskFlight.state.expectedClientFinished?.isSome)
+  let (changedPskDecoder, changedPskRecords) ← unwrapRecord
+    "decode changed PSK certificate flight"
+    (({} : Record.Decoder).feed changedPskFlight.wireBytes)
+  check "changed PSK fallback had wrong records or repeated CCS"
+    (changedPskDecoder.buffered.isEmpty &&
+      changedPskRecords.map (·.contentType) == #[.handshake, .applicationData])
+  let changedPskServerMessage ← unwrap "decode changed PSK ServerHello"
+    (Handshake.decode changedPskRecords[0]!.fragment)
+  let changedPskServerHello ← unwrap "parse changed PSK ServerHello"
+    (Handshake.parseServerHello changedPskServerMessage)
+  check "changed PSK fallback changed negotiation or selected a PSK"
+    (changedPskServerHello.selectedGroup == .x25519 &&
+      changedPskServerHello.cipherSuite == Handshake.tlsChaCha20Poly1305Sha256 &&
+      changedPskServerHello.legacySessionIdEcho == repeated 17 0xa5 &&
+      !changedPskServerHello.extensions.any
+        (fun extension => extension.extensionType == Handshake.preSharedKeyExtension))
 
   -- A pre-extension ClientHello remains structurally decodable but cannot
   -- negotiate TLS 1.3.
@@ -499,8 +584,10 @@ def main : IO Unit := do
     ext Handshake.keyShareExtension (v16 duplicateShareEntries)
   let duplicateShareMessage ← unwrap "frame duplicate key share"
     (makeClientHello (some duplicateShares))
-  expectError "duplicate key share"
+  let duplicates ← unwrap "duplicate key share accepted"
     (Handshake.parseClientHello duplicateShareMessage)
+  check "duplicate shares preserve wire order"
+    (duplicates.keyShares.map (·.keyExchange) == #[repeated 32 0x11, repeated 32 0x22])
 
   let outOfOrderShares :=
     keyShare Handshake.x25519Group (repeated 32 0x11) ++
@@ -513,8 +600,10 @@ def main : IO Unit := do
     ext Handshake.keyShareExtension (v16 outOfOrderShares)
   let outOfOrderMessage ← unwrap "frame out-of-order key shares"
     (makeClientHello (some outOfOrder))
-  expectError "key shares outside supported_groups order"
+  let reordered ← unwrap "key shares outside supported_groups order accepted"
     (Handshake.parseClientHello outOfOrderMessage)
+  check "out-of-order shares preserve wire order"
+    (reordered.keyShareGroupIds == #[Handshake.x25519Group, Handshake.secp256r1Group])
 
   let badCompressionMessage ← unwrap "frame bad compression"
     (makeClientHello (some richExtensions) (ByteArray.mk #[0, 1]))
