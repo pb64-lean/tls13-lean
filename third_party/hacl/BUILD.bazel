@@ -1,5 +1,8 @@
-# Marks third_party/hacl as a package so //third_party/hacl:hacl.BUILD resolves
-# as the build_file for the @hacl http_archive (see MODULE.bazel).
+# Marks third_party/hacl as a package so //third_party/hacl:hacl.BUILD and
+# //third_party/hacl:sha_ni.patch resolve for the @hacl http_archive (MODULE.bazel).
 package(default_visibility = ["//visibility:public"])
 
-exports_files(["hacl.BUILD"])
+exports_files([
+    "hacl.BUILD",
+    "sha_ni.patch",
+])

@@ -83,7 +83,7 @@ LEAN_EXPORT lean_object *tls13_hacl_sha512(b_lean_obj_arg data) {
   return out;
 }
 
-/* ---- HMAC-SHA256 ----------------------------------------------------- */
+/* ---- HMAC-SHA256/SHA384 ---------------------------------------------- */
 
 LEAN_EXPORT lean_object *tls13_hacl_hmac_sha256(b_lean_obj_arg key,
                                                 b_lean_obj_arg data) {
@@ -101,7 +101,27 @@ LEAN_EXPORT lean_object *tls13_hacl_hmac_sha256(b_lean_obj_arg key,
   return out;
 }
 
-/* ---- HKDF-SHA256 ----------------------------------------------------- */
+LEAN_EXPORT lean_object *tls13_hacl_hmac_sha384(b_lean_obj_arg key,
+                                                b_lean_obj_arg data) {
+  size_t key_len = lean_sarray_size(key);
+  size_t data_len = lean_sarray_size(data);
+  if (!tls13_fits_u32(key_len) || !tls13_fits_u32(data_len)) {
+    return tls13_empty_bytes();
+  }
+  lean_object *out = tls13_alloc_bytes(48);
+  Hacl_HMAC_compute_sha2_384(lean_sarray_cptr(out),
+                             lean_sarray_cptr(key),
+                             (uint32_t)key_len,
+                             lean_sarray_cptr(data),
+                             (uint32_t)data_len);
+  return out;
+}
+
+/* ---- HKDF-SHA256/SHA384 ---------------------------------------------- */
+
+/* TLS HkdfLabel: uint16 length plus two uint8-prefixed vectors. HACL's
+ * Expand uses an info-sized VLA, so bound it before entering native code. */
+#define TLS13_MAX_HKDF_INFO 514U
 
 LEAN_EXPORT lean_object *tls13_hacl_hkdf_extract_sha256(b_lean_obj_arg salt,
                                                         b_lean_obj_arg ikm) {
@@ -125,12 +145,47 @@ LEAN_EXPORT lean_object *tls13_hacl_hkdf_expand_sha256(b_lean_obj_arg prk,
                                                        uint32_t len) {
   size_t prk_len = lean_sarray_size(prk);
   size_t info_len = lean_sarray_size(info);
-  if (!tls13_fits_u32(prk_len) || !tls13_fits_u32(info_len) ||
+  if (!tls13_fits_u32(prk_len) || info_len > TLS13_MAX_HKDF_INFO ||
       len > 255U * 32U) {
     return tls13_empty_bytes();
   }
   lean_object *out = tls13_alloc_bytes(len);
   Hacl_HKDF_expand_sha2_256(lean_sarray_cptr(out),
+                            lean_sarray_cptr(prk),
+                            (uint32_t)prk_len,
+                            lean_sarray_cptr(info),
+                            (uint32_t)info_len,
+                            len);
+  return out;
+}
+
+LEAN_EXPORT lean_object *tls13_hacl_hkdf_extract_sha384(b_lean_obj_arg salt,
+                                                        b_lean_obj_arg ikm) {
+  size_t salt_len = lean_sarray_size(salt);
+  size_t ikm_len = lean_sarray_size(ikm);
+  if (!tls13_fits_u32(salt_len) || !tls13_fits_u32(ikm_len)) {
+    return tls13_empty_bytes();
+  }
+  lean_object *out = tls13_alloc_bytes(48);
+  Hacl_HKDF_extract_sha2_384(lean_sarray_cptr(out),
+                             lean_sarray_cptr(salt),
+                             (uint32_t)salt_len,
+                             lean_sarray_cptr(ikm),
+                             (uint32_t)ikm_len);
+  return out;
+}
+
+LEAN_EXPORT lean_object *tls13_hacl_hkdf_expand_sha384(b_lean_obj_arg prk,
+                                                       b_lean_obj_arg info,
+                                                       uint32_t len) {
+  size_t prk_len = lean_sarray_size(prk);
+  size_t info_len = lean_sarray_size(info);
+  if (!tls13_fits_u32(prk_len) || info_len > TLS13_MAX_HKDF_INFO ||
+      len > 255U * 48U) {
+    return tls13_empty_bytes();
+  }
+  lean_object *out = tls13_alloc_bytes(len);
+  Hacl_HKDF_expand_sha2_384(lean_sarray_cptr(out),
                             lean_sarray_cptr(prk),
                             (uint32_t)prk_len,
                             lean_sarray_cptr(info),

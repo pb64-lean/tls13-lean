@@ -1,0 +1,84 @@
+diff --git a/gcc-compatible/Hacl_Hash_SHA2.c b/gcc-compatible/Hacl_Hash_SHA2.c
+--- a/gcc-compatible/Hacl_Hash_SHA2.c
++++ b/gcc-compatible/Hacl_Hash_SHA2.c
+@@ -30,6 +30,42 @@
+ #include "internal/Hacl_Streaming_Types.h"
+ #include "internal/Hacl_Krmllib.h"
+ 
++/* x86_64 dispatch to the Vale SHA-NI compressor from this same pinned source.
++ * Padding, stream buffering, state words, and portable fallback stay in HACL*.
++ * The test-only build define exercises the fallback on SHA-NI machines. */
++#if defined(TLS13_HACL_SHA_NI) && !defined(TLS13_HACL_FORCE_SCALAR)
++#include <cpuid.h>
++#include <stdatomic.h>
++
++extern uint64_t
++Hacl_Hash_SHA2_sha256_update_sha_ni(uint32_t *, uint8_t *, uint64_t, const uint32_t *);
++
++static atomic_int tls13_sha256_backend = ATOMIC_VAR_INIT(0);
++#endif
++
++/* Public for backend tests. Dispatch depends only on immutable CPU ISA flags,
++ * never on input, secrets, environment, or mutable caller configuration. */
++uint32_t Hacl_Hash_SHA2_sha256_backend(void)
++{
++#if defined(TLS13_HACL_SHA_NI) && !defined(TLS13_HACL_FORCE_SCALAR)
++  int selected = atomic_load_explicit(&tls13_sha256_backend, memory_order_relaxed);
++  if (selected == 0)
++  {
++    unsigned int eax, ebx, ecx, edx;
++    bool sse = __get_cpuid(1, &eax, &ebx, &ecx, &edx)
++      && (ecx & bit_SSSE3) != 0 && (ecx & bit_SSE4_1) != 0;
++    bool sha = __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)
++      && (ebx & bit_SHA) != 0;
++    selected = sse && sha ? 2 : 1;
++    /* Concurrent initializers compute the same immutable CPU capability. */
++    atomic_store_explicit(&tls13_sha256_backend, selected, memory_order_relaxed);
++  }
++  return selected == 2 ? 1U : 0U;
++#else
++  return 0U;
++#endif
++}
++
+ void Hacl_Hash_SHA2_sha256_init(uint32_t *hash)
+ {
+   KRML_MAYBE_FOR8(i,
+@@ -150,6 +186,13 @@
+ void Hacl_Hash_SHA2_sha256_update_nblocks(uint32_t len, uint8_t *b, uint32_t *st)
+ {
+   uint32_t blocks = len / 64U;
++#if defined(TLS13_HACL_SHA_NI) && !defined(TLS13_HACL_FORCE_SCALAR)
++  if (blocks != 0U && Hacl_Hash_SHA2_sha256_backend() != 0U)
++  {
++    (void)Hacl_Hash_SHA2_sha256_update_sha_ni(st, b, (uint64_t)blocks, Hacl_Hash_SHA2_k224_256);
++    return;
++  }
++#endif
+   for (uint32_t i = 0U; i < blocks; i++)
+   {
+     uint8_t *b0 = b;
+diff --git a/vale/sha256-x86_64-linux.S b/vale/sha256-x86_64-linux.S
+--- a/vale/sha256-x86_64-linux.S
++++ b/vale/sha256-x86_64-linux.S
+@@ -1,6 +1,6 @@
+ .text
+-.global sha256_update
+-sha256_update:
++.global Hacl_Hash_SHA2_sha256_update_sha_ni
++Hacl_Hash_SHA2_sha256_update_sha_ni:
+   push %r15
+   push %r14
+   push %r13
+diff --git a/vale/sha256-x86_64-darwin.S b/vale/sha256-x86_64-darwin.S
+--- a/vale/sha256-x86_64-darwin.S
++++ b/vale/sha256-x86_64-darwin.S
+@@ -1,6 +1,6 @@
+ .text
+-.global _sha256_update
+-_sha256_update:
++.global _Hacl_Hash_SHA2_sha256_update_sha_ni
++_Hacl_Hash_SHA2_sha256_update_sha_ni:
+   push %r15
+   push %r14
+   push %r13

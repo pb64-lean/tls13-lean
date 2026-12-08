@@ -14,14 +14,14 @@ namespace X25519
 HACL clamps the scalar internally. A scalar of any other length returns the
 empty `ByteArray` misuse sentinel; a valid result is always 32 bytes. -/
 @[extern "tls13_hacl_x25519_base"]
-opaque base (priv : ByteArray) : ByteArray
+opaque base (priv : @& ByteArray) : ByteArray
 
 /-- X25519 Diffie–Hellman: the shared secret for our private scalar `priv` and a
 peer public value `pub`. Returns `none` when either input is not 32 bytes or the
 result is the all-zero value (a low-order input point), which RFC 8446 §7.4.2
 requires the caller to reject. -/
 @[extern "tls13_hacl_x25519_ecdh"]
-opaque ecdh (priv pub : ByteArray) : Option ByteArray
+opaque ecdh (priv pub : @& ByteArray) : Option ByteArray
 
 end X25519
 end HaclStar

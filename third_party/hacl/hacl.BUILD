@@ -1,36 +1,40 @@
 # Build overlay for the @hacl http_archive (hacl-star dist/, gcc-compatible).
 #
-# This exposes ONLY the portable, scalar translation units required by the
-# TLS 1.3 cipher suite TLS_CHACHA20_POLY1305_SHA256 with X25519/P-256 key
-# exchange and P-256/Ed25519 server-signature verification:
-#
-#   SHA-256/384/512  Hacl_Hash_SHA2.c
-#   HMAC-SHA256      Hacl_HMAC.c        (agile core; see hash family below)
-#   HKDF-SHA256      Hacl_HKDF.c
-#   X25519           Hacl_Curve25519_51.c        (portable 51-bit limbs)
-#   P-256 ECDH/ECDSA Hacl_P256.c
-#   Ed25519 verify   Hacl_Ed25519.c
-#   ChaCha20-Poly1305  Hacl_AEAD_Chacha20Poly1305.c + Hacl_Chacha20.c
-#                      + Hacl_MAC_Poly1305.c      (scalar variants)
+# Exposes the verified HACL* translation units required by tls13-lean:
+#   SHA-256/384/512   Hacl_Hash_SHA2.c (+ Vale SHA-NI on Linux/macOS x86_64)
+#   HMAC-SHA256/384   Hacl_HMAC.c (agile core; see hash family below)
+#   HKDF-SHA256/384   Hacl_HKDF.c
+#   X25519            Hacl_Curve25519_51.c (portable 51-bit limbs)
+#   P-256 ECDH/ECDSA  Hacl_P256.c
+#   Ed25519           Hacl_Ed25519.c
+#   ChaCha20-Poly1305 Hacl_AEAD_Chacha20Poly1305.c + Hacl_Chacha20.c + Hacl_MAC_Poly1305.c
+#   64-bit Bignum     Hacl_Bignum64.c + Hacl_Bignum.c (constant-time RSA & EC scalar arithmetic)
 #
 # Hacl_HMAC.c routes through an agile hash core that references every hash HACL
-# supports, so its object drags in the full hash family at link time even though
-# TLS only calls the SHA-256 entry point. Those extra units are all portable C,
-# so we compile them rather than fight the linker:
-#
+# supports, so its object drags in the full hash family at link time:
 #   Hacl_Hash_Blake2b.c Hacl_Hash_Blake2s.c Hacl_Hash_MD5.c
 #   Hacl_Hash_SHA1.c    Hacl_Hash_SHA3.c    Lib_Memzero0.c
-#
-# Vale assembly, EverCrypt CPU autodetection, bignum, and the SIMD (128/256)
-# variants are deliberately excluded: they are not needed for this suite and the
-# scalar files build identically across x86-64 and arm64.
-#
-# The exact set and include roots were determined empirically by compiling and
-# running a known-answer harness against the pinned commit.
 
 package(default_visibility = ["//visibility:public"])
 
 load("@rules_cc//cc:defs.bzl", "cc_library")
+
+exports_files(["LICENSE.txt"])
+
+config_setting(
+    name = "linux_x86_64",
+    constraint_values = ["@platforms//os:linux", "@platforms//cpu:x86_64"],
+)
+
+config_setting(
+    name = "macos_x86_64",
+    constraint_values = ["@platforms//os:macos", "@platforms//cpu:x86_64"],
+)
+
+config_setting(
+    name = "force_scalar",
+    define_values = {"tls13_force_scalar": "true"},
+)
 
 _INCLUDE_ROOTS = [
     "gcc-compatible",
@@ -50,6 +54,8 @@ cc_library(
         "gcc-compatible/Hacl_AEAD_Chacha20Poly1305.c",
         "gcc-compatible/Hacl_Chacha20.c",
         "gcc-compatible/Hacl_MAC_Poly1305.c",
+        "gcc-compatible/Hacl_Bignum.c",
+        "gcc-compatible/Hacl_Bignum64.c",
         # Hash family pulled in transitively by Hacl_HMAC's agile core.
         "gcc-compatible/Hacl_Hash_Blake2b.c",
         "gcc-compatible/Hacl_Hash_Blake2s.c",
@@ -57,7 +63,11 @@ cc_library(
         "gcc-compatible/Hacl_Hash_SHA1.c",
         "gcc-compatible/Hacl_Hash_SHA3.c",
         "gcc-compatible/Lib_Memzero0.c",
-    ],
+    ] + select({
+        ":linux_x86_64": ["vale/sha256-x86_64-linux.S"],
+        ":macos_x86_64": ["vale/sha256-x86_64-darwin.S"],
+        "//conditions:default": [],
+    }),
     hdrs = glob([
         "gcc-compatible/*.h",
         "gcc-compatible/internal/*.h",
@@ -70,5 +80,13 @@ cc_library(
         "-Wno-unused-parameter",
         "-Wno-unused-but-set-variable",
     ],
+    defines = select({
+        ":linux_x86_64": ["TLS13_HACL_SHA_NI"],
+        ":macos_x86_64": ["TLS13_HACL_SHA_NI"],
+        "//conditions:default": [],
+    }) + select({
+        ":force_scalar": ["TLS13_HACL_FORCE_SCALAR"],
+        "//conditions:default": [],
+    }),
     includes = _INCLUDE_ROOTS,
 )

@@ -8,6 +8,13 @@ lean_runtime_headers(
     name = "lean_runtime_headers",
 )
 
+# Public alias so downstream consumers can share tls13-lean's HACL* C objects
+# (including Vale SHA-NI on x86_64) without compiling a duplicate HACL* copy.
+alias(
+    name = "hacl_c",
+    actual = "@hacl//:hacl",
+)
+
 # The C FFI shim: marshals Lean `ByteArray` <-> HACL* `uint8_t*` buffers. It
 # needs both the HACL headers (from @hacl) and the Lean runtime header
 # `lean/lean.h` (from the toolchain's cc_library). As a CcInfo-providing dep of
@@ -73,8 +80,11 @@ lean_assurance_test(
         "HaclStar.X25519.ecdh",
         "HaclStar.X25519.base",
         "HaclStar.Hkdf.expandSha256",
+        "HaclStar.Hkdf.expandSha384",
         "HaclStar.Hkdf.extractSha256",
+        "HaclStar.Hkdf.extractSha384",
         "HaclStar.hmacSha256",
+        "HaclStar.hmacSha384",
         "HaclStar.P256.ecdh",
         "HaclStar.P256.publicKey",
         "HaclStar.sha256",
@@ -92,8 +102,11 @@ lean_assurance_test(
         "HaclStar.X25519.ecdh": "all:standard:tls13_hacl_x25519_ecdh",
         "HaclStar.X25519.base": "all:standard:tls13_hacl_x25519_base",
         "HaclStar.Hkdf.expandSha256": "all:standard:tls13_hacl_hkdf_expand_sha256",
+        "HaclStar.Hkdf.expandSha384": "all:standard:tls13_hacl_hkdf_expand_sha384",
         "HaclStar.Hkdf.extractSha256": "all:standard:tls13_hacl_hkdf_extract_sha256",
+        "HaclStar.Hkdf.extractSha384": "all:standard:tls13_hacl_hkdf_extract_sha384",
         "HaclStar.hmacSha256": "all:standard:tls13_hacl_hmac_sha256",
+        "HaclStar.hmacSha384": "all:standard:tls13_hacl_hmac_sha384",
         "HaclStar.P256.ecdh": "all:standard:tls13_hacl_p256_ecdh",
         "HaclStar.P256.publicKey": "all:standard:tls13_hacl_p256_public_key",
         "HaclStar.sha256": "all:standard:tls13_hacl_sha256",

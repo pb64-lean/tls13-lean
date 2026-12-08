@@ -7,6 +7,7 @@ module(
 # Base Lean build rules from a public archive pinned by commit and SHA-256.
 # Bazel applies overrides in the root module, so downstream consumers select
 # their own override or registry version.
+bazel_dep(name = "platforms", version = "0.0.11")
 bazel_dep(name = "rules_lean", version = "0.1.0")
 bazel_dep(name = "rules_cc", version = "0.2.17")
 archive_override(
@@ -32,22 +33,51 @@ use_repo(lean, "lean4_toolchain")
 register_toolchains("@lean4_toolchain//:all", dev_dependency = True)
 
 # ---------------------------------------------------------------------------
-# HACL* — formally verified, constant-time C crypto primitives.
+# Self-contained, verified / constant-time C cryptographic primitives.
 #
-# We fetch the karamel-extracted C from the hacl-star `dist/gcc-compatible`
-# distribution (pinned by commit + integrity hash) and expose exactly the
-# portable translation units TLS 1.3 needs as a cc_library (see
-# third_party/hacl/hacl.BUILD). No system crypto dependency is introduced; the
-# downstream TLS state machine is written in Lean on top of these bindings.
+# Zero system OpenSSL dependency: every primitive compiles cleanly from pinned
+# source archives across Linux and macOS (x86_64 and arm64).
 # ---------------------------------------------------------------------------
 http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 
+# HACL* / Vale — formally verified C & x86_64 assembly (SHA-2, HMAC, HKDF,
+# ChaCha20-Poly1305, X25519, Ed25519, P-256, Bignum64, Vale SHA-NI / AES-GCM).
 http_archive(
     name = "hacl",
-    # dist/ becomes the repo root, so sources are at gcc-compatible/... and
-    # karamel/... (matches the include layout in hacl.BUILD).
     strip_prefix = "hacl-star-504c2987452f87fe44bce9b9f12e19d6e051761f/dist",
     url = "https://github.com/hacl-star/hacl-star/archive/504c2987452f87fe44bce9b9f12e19d6e051761f.tar.gz",
     sha256 = "e32f7add802f44e12c3f347824ddfd074abfe5cd5ccb291a942786a8c36af52c",
+    patches = ["//third_party/hacl:sha_ni.patch"],
+    patch_args = ["-p1"],
     build_file = "//third_party/hacl:hacl.BUILD",
+)
+
+# BearSSL 0.6 (MIT) — constant-time portable 64-bit bitsliced AES + Karatsuba
+# GHASH fallback for AES-128/256-GCM on ARM64 and non-AES-NI CPUs.
+http_archive(
+    name = "bearssl",
+    strip_prefix = "bearssl-0.6",
+    url = "https://bearssl.org/bearssl-0.6.tar.gz",
+    sha256 = "6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14",
+    build_file = "//third_party/bearssl:bearssl.BUILD",
+)
+
+# MIT Fiat-Crypto (MIT/Apache-2.0) — Coq-verified constant-time 64-bit field &
+# scalar arithmetic for NIST P-224, P-384, and P-521.
+http_archive(
+    name = "fiat_crypto",
+    strip_prefix = "fiat-crypto-5899c99a657329d6453530345e23d5898f96dcf4",
+    url = "https://github.com/mit-plv/fiat-crypto/archive/5899c99a657329d6453530345e23d5898f96dcf4.tar.gz",
+    sha256 = "58d17a4f6ccca725b2b0808e80e04b8ac231d017e10a923279ebe683be6f5d4e",
+    build_file = "//third_party/fiat_crypto:fiat_crypto.BUILD",
+)
+
+# pq-code-package/mlkem-native v2.0.0 (MIT/Apache-2.0/ISC) — CBMC + HOL-Light
+# formally verified portable C90 ML-KEM-768 with zero RNG dependency.
+http_archive(
+    name = "mlkem_native",
+    strip_prefix = "mlkem-native-d1b2fe782888bdb761a50336012923180be7f502",
+    url = "https://github.com/pq-code-package/mlkem-native/archive/d1b2fe782888bdb761a50336012923180be7f502.tar.gz",
+    sha256 = "7c7a10464ba3c62d5657a70da495539ab7f28e464cff80eb9d8173e2bc91c4d3",
+    build_file = "//third_party/mlkem_native:mlkem_native.BUILD",
 )
