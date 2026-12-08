@@ -1,7 +1,7 @@
 package(default_visibility = ["//visibility:public"])
 
 load("@rules_lean//lean:defs.bzl", "lean_assurance_test", "lean_library")
-load("//:assurance.bzl", "TLS13_LEAN_ALLOWED_AXIOMS")
+load("//:assurance.bzl", "TLS13_LEAN_ALLOWED_AXIOMS", "TLS13_LEAN_NATIVE_TARGETS")
 load("//:assurance_types.bzl", "TLS13_PRINCIPAL_TYPES")
 
 # Pure-Lean TLS 1.3 key-schedule specification/refinement and X.509 stack,
@@ -104,10 +104,6 @@ lean_assurance_test(
     expected_opaque_constants = [],
     expected_implemented_by = {},
     expected_extern_declarations = {},
-    expected_native_targets = [
-        "//HaclStar:hacl_shim",
-        "//HaclStar:lean_runtime_headers",
-        "@+_repo_rules+hacl//:hacl",
-    ],
+    expected_native_targets = TLS13_LEAN_NATIVE_TARGETS,
     deps = [":tls13", ":x509_laws"],
 )

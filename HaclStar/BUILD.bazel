@@ -2,7 +2,7 @@ package(default_visibility = ["//visibility:public"])
 
 load("@rules_cc//cc:defs.bzl", "cc_library")
 load("@rules_lean//lean:defs.bzl", "lean_assurance_test", "lean_library", "lean_runtime_headers")
-load("//:assurance.bzl", "TLS13_LEAN_ALLOWED_AXIOMS")
+load("//:assurance.bzl", "TLS13_LEAN_ALLOWED_AXIOMS", "TLS13_LEAN_NATIVE_TARGETS")
 
 lean_runtime_headers(
     name = "lean_runtime_headers",
@@ -15,34 +15,57 @@ alias(
     actual = "@hacl//:hacl",
 )
 
-# The C FFI shim: marshals Lean `ByteArray` <-> HACL* `uint8_t*` buffers. It
-# needs both the HACL headers (from @hacl) and the Lean runtime header
-# `lean/lean.h` (from the toolchain's cc_library). As a CcInfo-providing dep of
-# the lean_library below, its objects — and @hacl's — are linked into any
-# lean_binary/lean_test that transitively depends on the bindings.
+# The C FFI shim: marshals Lean `ByteArray` <-> flat C buffers across all
+# self-contained, zero-OpenSSL primitives (HACL*/Vale, BearSSL constant-time
+# AES-GCM fallback, MIT Fiat-Crypto NIST curves, and mlkem-native v2.0.0).
 cc_library(
     name = "hacl_shim",
     srcs = [
+        "shim/aes_gcm_shim.c",
         "shim/hacl_shim.c",
+        "shim/mlkem_shim.c",
+        "shim/nist_ec_curve.h",
+        "shim/nist_ec_params.h",
+        "shim/nist_ec_scalar.h",
+        "shim/nist_ec_shim.c",
+        "shim/rsa_shim.c",
         "shim/signature_shim.c",
     ],
+    copts = [
+        "-std=gnu11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    linkopts = select({
+        "@platforms//os:linux": ["-pthread"],
+        "//conditions:default": [],
+    }),
     deps = [
-        "@hacl//:hacl",
         ":lean_runtime_headers",
+        "@bearssl//:aes_gcm",
+        "@fiat_crypto//:fiat_nist",
+        "@hacl//:hacl",
+        "@mlkem_native//:mlkem768",
     ],
 )
 
 # Lean bindings: `@[extern]` declarations whose symbols are defined by the shim.
-# Modules are package-qualified: HaclStar.Sha256, HaclStar.Hkdf, etc.
+# Modules are package-qualified: HaclStar.Sha256, HaclStar.Hkdf, HaclStar.AesGcm, etc.
 lean_library(
     name = "haclstar",
     srcs = [
         "Aead.lean",
+        "AesGcm.lean",
         "Curve25519.lean",
+        "ECDH.lean",
+        "ECDSA.lean",
         "Hex.lean",
         "Hkdf.lean",
         "Hmac.lean",
+        "MLKEM768.lean",
         "P256.lean",
+        "RSA.lean",
         "Sha256.lean",
         "Signature.lean",
     ],
@@ -57,10 +80,10 @@ lean_library(
 
 # The trusted C boundary, audited exactly. These modules are the *only* place
 # in the repo where Lean constants are backed by native code, and this target
-# is the sole auditor of the `HaclStar` prefix: the sixteen `@[extern] opaque`
-# FFI imports are pinned by name and symbol, so an extern or opaque appearing,
-# vanishing, or changing its C symbol is a build failure. The sibling audits
-# (//TLS13:tls13_assurance, //Tls:tls_assurance) declare `HaclStar` as
+# is the sole auditor of the `HaclStar` prefix: every `@[extern]` declaration
+# and opaque FFI import is pinned by name and symbol, so any extern or opaque
+# appearing, vanishing, or changing its C symbol is a build failure. The sibling
+# audits (//TLS13:tls13_assurance, //Tls:tls_assurance) declare `HaclStar` as
 # unaudited-there because this target owns it; together the three targets
 # partition the whole first-party import closure.
 lean_assurance_test(
@@ -68,20 +91,92 @@ lean_assurance_test(
     allowed_axioms = TLS13_LEAN_ALLOWED_AXIOMS,
     module_prefixes = ["HaclStar"],
     policy_mode = "exact",
-    principal_theorems = ["HaclStar.Model.native_corresponds"],
+    principal_theorems = [
+        "HaclStar.ECDSA.validPoint_shape",
+        "HaclStar.ECDSA.verifyHandshakeDigest_source",
+        "HaclStar.ECDSA.signHandshakeDigest_width",
+        "HaclStar.ECDSA.signHandshakeDigest_source",
+        "HaclStar.ECDSA.publicKey_source",
+        "HaclStar.ECDSA.signDigest_scalars",
+        "HaclStar.ECDH.p224_rejected",
+        "HaclStar.Model.native_corresponds",
+        "HaclStar.AesGcm.seal_size",
+        "HaclStar.AesGcm.seal_inputs",
+        "HaclStar.AesGcm.open_size",
+        "HaclStar.RSA.privateOp_width",
+        "HaclStar.RSA.privateOp_input_bound",
+        "HaclStar.ECDSA.scalar_valid",
+        "HaclStar.ECDSA.publicKey_shape",
+        "HaclStar.ECDSA.publicKey_width",
+        "HaclStar.ECDSA.signDigest_width",
+        "HaclStar.ECDSA.signDigest_source",
+        "HaclStar.ECDSA.verifyDigest_source",
+        "HaclStar.ECDH.ecdh_source",
+        "HaclStar.ECDH.ecdh_width",
+        "HaclStar.ECDH.ecdh_native_source",
+        "HaclStar.MLKEM768.validPublicKey_width",
+        "HaclStar.MLKEM768.validPublicKey_coefficients",
+        "HaclStar.MLKEM768.keygen_source",
+        "HaclStar.MLKEM768.keygen_widths",
+        "HaclStar.MLKEM768.encapsulate_source",
+        "HaclStar.MLKEM768.encapsulate_widths",
+        "HaclStar.MLKEM768.decapsulate_source",
+        "HaclStar.MLKEM768.decapsulate_width",
+    ],
     principal_theorem_types = {
+        "HaclStar.ECDSA.validPoint_shape": "∀ {curve : HaclStar.ECDSA.Curve} {point : ByteArray}, HaclStar.ECDSA.validPoint curve point = Bool.true → HaclStar.ECDSA.validPointShape curve point = Bool.true",
+        "HaclStar.ECDSA.verifyHandshakeDigest_source": "∀ {curve : HaclStar.ECDSA.Curve} {point digest r s : ByteArray}, HaclStar.ECDSA.verifyHandshakeDigest curve point digest r s = Bool.true → HaclStar.ECDSA.validPointShape curve point = Bool.true ∧ HaclStar.ECDSA.validHandshakeDigest digest = Bool.true ∧ HaclStar.ECDSA.validScalar curve r = Bool.true ∧ HaclStar.ECDSA.validScalar curve s = Bool.true ∧ HaclStar.ECDSA.Native.verifyDigest curve.tag point digest r s = Bool.true",
+        "HaclStar.ECDSA.signHandshakeDigest_width": "∀ {curve : HaclStar.ECDSA.Curve} {scalar digest nonce raw : ByteArray}, HaclStar.ECDSA.signHandshakeDigest curve scalar digest nonce = Option.some raw → raw.size = 2 * curve.scalarBytes",
+        "HaclStar.ECDSA.signHandshakeDigest_source": "∀ {curve : HaclStar.ECDSA.Curve} {scalar digest nonce raw : ByteArray}, HaclStar.ECDSA.signHandshakeDigest curve scalar digest nonce = Option.some raw → HaclStar.ECDSA.validScalar curve scalar = Bool.true ∧ HaclStar.ECDSA.validScalar curve nonce = Bool.true ∧ HaclStar.ECDSA.validHandshakeDigest digest = Bool.true ∧ HaclStar.ECDSA.Native.signHandshakeDigest curve.tag scalar digest nonce = Option.some raw",
+        "HaclStar.ECDSA.publicKey_source": "∀ {curve : HaclStar.ECDSA.Curve} {scalar point : ByteArray}, HaclStar.ECDSA.publicKey curve scalar = Option.some point → HaclStar.ECDSA.validScalar curve scalar = Bool.true ∧ HaclStar.ECDSA.derivePublicKey curve scalar = Option.some point ∧ HaclStar.ECDSA.validPointShape curve point = Bool.true",
+        "HaclStar.ECDSA.signDigest_scalars": "∀ {curve : HaclStar.ECDSA.Curve} {scalar digest nonce raw : ByteArray}, HaclStar.ECDSA.signDigest curve scalar digest nonce = Option.some raw → HaclStar.ECDSA.validScalar curve (raw.extract 0 curve.scalarBytes) = Bool.true ∧ HaclStar.ECDSA.validScalar curve (raw.extract curve.scalarBytes raw.size) = Bool.true",
+        "HaclStar.ECDH.p224_rejected": "∀ (scalar point : ByteArray), HaclStar.ECDH.ecdh HaclStar.ECDSA.Curve.p224 scalar point = Option.none",
         "HaclStar.Model.native_corresponds": "HaclStar.Model.native.Corresponds",
+        "HaclStar.AesGcm.seal_size": "∀ {size : HaclStar.AesGcm.KeySize} {key nonce aad plaintext output : ByteArray}, HaclStar.AesGcm.seal size key nonce aad plaintext = Except.ok output → output.size = plaintext.size + HaclStar.AesGcm.tagBytes",
+        "HaclStar.AesGcm.seal_inputs": "∀ {size : HaclStar.AesGcm.KeySize} {key nonce aad plaintext output : ByteArray}, HaclStar.AesGcm.seal size key nonce aad plaintext = Except.ok output → key.size = size.bytes ∧ nonce.size = 12 ∧ aad.size ≤ HaclStar.AesGcm.maxAadBytes ∧ plaintext.size ≤ HaclStar.AesGcm.maxPlaintextBytes",
+        "HaclStar.AesGcm.open_size": "∀ {size : HaclStar.AesGcm.KeySize} {key nonce aad ciphertext output : ByteArray}, HaclStar.AesGcm.open size key nonce aad ciphertext = Except.ok output → output.size + HaclStar.AesGcm.tagBytes = ciphertext.size",
+        "HaclStar.RSA.privateOp_width": "∀ (key : HaclStar.RSA.Key) (input blind output : ByteArray), HaclStar.RSA.privateOp key input blind = Option.some output → output.size = key.n.size",
+        "HaclStar.RSA.privateOp_input_bound": "∀ (key : HaclStar.RSA.Key) (input blind output : ByteArray), HaclStar.RSA.privateOp key input blind = Option.some output → 0 < key.n.size ∧ key.n.size ≤ HaclStar.RSA.maxBytes ∧ input.size = key.n.size ∧ blind.size = key.n.size",
+        "HaclStar.ECDSA.scalar_valid": "∀ {curve : HaclStar.ECDSA.Curve} {scalar : ByteArray}, HaclStar.ECDSA.validScalar curve scalar = Bool.true → scalar.size = curve.scalarBytes ∧ 0 < HaclStar.ECDSA.scalarValue scalar ∧ HaclStar.ECDSA.scalarValue scalar < curve.order",
+        "HaclStar.ECDSA.publicKey_shape": "∀ {curve : HaclStar.ECDSA.Curve} {scalar point : ByteArray}, HaclStar.ECDSA.publicKey curve scalar = Option.some point → HaclStar.ECDSA.validScalar curve scalar = Bool.true ∧ HaclStar.ECDSA.validPointShape curve point = Bool.true",
+        "HaclStar.ECDSA.publicKey_width": "∀ {curve : HaclStar.ECDSA.Curve} {scalar point : ByteArray}, HaclStar.ECDSA.publicKey curve scalar = Option.some point → point.size = curve.pointBytes",
+        "HaclStar.ECDSA.signDigest_width": "∀ {curve : HaclStar.ECDSA.Curve} {scalar digest nonce raw : ByteArray}, HaclStar.ECDSA.signDigest curve scalar digest nonce = Option.some raw → raw.size = 2 * curve.scalarBytes",
+        "HaclStar.ECDSA.signDigest_source": "∀ {curve : HaclStar.ECDSA.Curve} {scalar digest nonce raw : ByteArray}, HaclStar.ECDSA.signDigest curve scalar digest nonce = Option.some raw → curve ≠ HaclStar.ECDSA.Curve.p256 ∧ HaclStar.ECDSA.validScalar curve scalar = Bool.true ∧ HaclStar.ECDSA.validScalar curve nonce = Bool.true ∧ HaclStar.ECDSA.validDigest digest = Bool.true ∧ HaclStar.ECDSA.Native.signDigest curve.tag scalar digest nonce = Option.some raw",
+        "HaclStar.ECDSA.verifyDigest_source": "∀ {curve : HaclStar.ECDSA.Curve} {point digest r s : ByteArray}, HaclStar.ECDSA.verifyDigest curve point digest r s = Bool.true → HaclStar.ECDSA.validPointShape curve point = Bool.true ∧ HaclStar.ECDSA.validDigest digest = Bool.true ∧ HaclStar.ECDSA.validScalar curve r = Bool.true ∧ HaclStar.ECDSA.validScalar curve s = Bool.true ∧ HaclStar.ECDSA.Native.verifyDigest curve.tag point digest r s = Bool.true",
+        "HaclStar.ECDH.ecdh_source": "∀ {curve : HaclStar.ECDSA.Curve} {scalar point secret : ByteArray}, HaclStar.ECDH.ecdh curve scalar point = Option.some secret → HaclStar.ECDSA.validScalar curve scalar = Bool.true ∧ HaclStar.ECDSA.validPointShape curve point = Bool.true ∧ HaclStar.ECDH.deriveSharedSecret curve scalar point = Option.some secret",
+        "HaclStar.ECDH.ecdh_width": "∀ {curve : HaclStar.ECDSA.Curve} {scalar point secret : ByteArray}, HaclStar.ECDH.ecdh curve scalar point = Option.some secret → secret.size = curve.scalarBytes",
+        "HaclStar.ECDH.ecdh_native_source": "∀ {curve : HaclStar.ECDSA.Curve} {scalar point secret : ByteArray}, curve ≠ HaclStar.ECDSA.Curve.p256 → HaclStar.ECDH.ecdh curve scalar point = Option.some secret → HaclStar.ECDH.Native.ecdh curve.tag scalar point = Option.some secret",
+        "HaclStar.MLKEM768.validPublicKey_width": "∀ {publicKey : ByteArray}, HaclStar.MLKEM768.validPublicKey publicKey = Bool.true → publicKey.size = HaclStar.MLKEM768.publicKeyBytes",
+        "HaclStar.MLKEM768.validPublicKey_coefficients": "∀ {publicKey : ByteArray}, HaclStar.MLKEM768.validPublicKey publicKey = Bool.true → ∀ (index : Nat), index < 384 → (HaclStar.MLKEM768.coefficientPair publicKey index).fst < 3329 ∧ (HaclStar.MLKEM768.coefficientPair publicKey index).snd < 3329",
+        "HaclStar.MLKEM768.keygen_source": "∀ {seed : ByteArray} {pair : HaclStar.MLKEM768.KeyPair}, HaclStar.MLKEM768.keygen seed = Option.some pair → seed.size = HaclStar.MLKEM768.seedBytes ∧ HaclStar.MLKEM768.validPublicKey pair.publicKey = Bool.true ∧ HaclStar.MLKEM768.Native.keygen seed = Option.some pair",
+        "HaclStar.MLKEM768.keygen_widths": "∀ {seed : ByteArray} {pair : HaclStar.MLKEM768.KeyPair}, HaclStar.MLKEM768.keygen seed = Option.some pair → pair.publicKey.size = HaclStar.MLKEM768.publicKeyBytes ∧ pair.privateKey.size = HaclStar.MLKEM768.privateKeyBytes",
+        "HaclStar.MLKEM768.encapsulate_source": "∀ {publicKey coins : ByteArray} {output : HaclStar.MLKEM768.Encapsulation}, HaclStar.MLKEM768.encapsulate publicKey coins = Option.some output → HaclStar.MLKEM768.validPublicKey publicKey = Bool.true ∧ coins.size = HaclStar.MLKEM768.coinsBytes ∧ HaclStar.MLKEM768.Native.encapsulate publicKey coins = Option.some output",
+        "HaclStar.MLKEM768.encapsulate_widths": "∀ {publicKey coins : ByteArray} {output : HaclStar.MLKEM768.Encapsulation}, HaclStar.MLKEM768.encapsulate publicKey coins = Option.some output → output.ciphertext.size = HaclStar.MLKEM768.ciphertextBytes ∧ output.sharedSecret.size = HaclStar.MLKEM768.sharedSecretBytes",
+        "HaclStar.MLKEM768.decapsulate_source": "∀ {privateKey ciphertext secret : ByteArray}, HaclStar.MLKEM768.decapsulate privateKey ciphertext = Option.some secret → privateKey.size = HaclStar.MLKEM768.privateKeyBytes ∧ ciphertext.size = HaclStar.MLKEM768.ciphertextBytes ∧ HaclStar.MLKEM768.Native.decapsulate privateKey ciphertext = Option.some secret",
+        "HaclStar.MLKEM768.decapsulate_width": "∀ {privateKey ciphertext secret : ByteArray}, HaclStar.MLKEM768.decapsulate privateKey ciphertext = Option.some secret → secret.size = HaclStar.MLKEM768.sharedSecretBytes",
     },
     expected_unsafe_constants = [],
     expected_partial_definitions = [],
     expected_opaque_constants = [
+        "HaclStar.MLKEM768.Native.keygen",
+        "HaclStar.MLKEM768.Native.encapsulate",
+        "HaclStar.MLKEM768.Native.decapsulate",
+        "HaclStar.ECDH.Native.ecdh",
+        "HaclStar.ECDSA.Native.publicKey",
+        "HaclStar.ECDSA.Native.signDigest",
+        "HaclStar.ECDSA.Native.signHandshakeDigest",
+        "HaclStar.ECDSA.Native.verifyDigest",
+        "HaclStar.RSA.Native.privateOp",
+        "HaclStar.AesGcm.rawSeal",
+        "HaclStar.AesGcm.rawOpen",
+        "HaclStar.AesGcm.hardwareFeatures",
         "HaclStar.ChaCha20Poly1305.encrypt",
         "HaclStar.ChaCha20Poly1305.decrypt",
         "HaclStar.X25519.ecdh",
         "HaclStar.X25519.base",
         "HaclStar.Hkdf.expandSha256",
-        "HaclStar.Hkdf.expandSha384",
         "HaclStar.Hkdf.extractSha256",
+        "HaclStar.Hkdf.expandSha384",
         "HaclStar.Hkdf.extractSha384",
         "HaclStar.hmacSha256",
         "HaclStar.hmacSha384",
@@ -97,13 +192,26 @@ lean_assurance_test(
     ],
     expected_implemented_by = {},
     expected_extern_declarations = {
+        "HaclStar.MLKEM768.Native.keygen": "all:standard:tls13_mlkem768_keygen",
+        "HaclStar.MLKEM768.Native.encapsulate": "all:standard:tls13_mlkem768_encapsulate",
+        "HaclStar.MLKEM768.Native.decapsulate": "all:standard:tls13_mlkem768_decapsulate",
+        "HaclStar.ECDH.Native.ecdh": "all:standard:tls13_ecdh",
+        "HaclStar.ECDSA.validScalar": "all:standard:tls13_ecdsa_valid_scalar",
+        "HaclStar.ECDSA.Native.publicKey": "all:standard:tls13_ecdsa_public_key",
+        "HaclStar.ECDSA.Native.signDigest": "all:standard:tls13_ecdsa_sign_digest",
+        "HaclStar.ECDSA.Native.signHandshakeDigest": "all:standard:tls13_ecdsa_sign_handshake_digest",
+        "HaclStar.ECDSA.Native.verifyDigest": "all:standard:tls13_ecdsa_verify_digest",
+        "HaclStar.RSA.Native.privateOp": "all:standard:tls13_rsa_private",
+        "HaclStar.AesGcm.rawSeal": "all:standard:tls13_aes_gcm_seal",
+        "HaclStar.AesGcm.rawOpen": "all:standard:tls13_aes_gcm_open",
+        "HaclStar.AesGcm.hardwareFeatures": "all:standard:tls13_hardware_features",
         "HaclStar.ChaCha20Poly1305.encrypt": "all:standard:tls13_hacl_chachapoly_encrypt",
         "HaclStar.ChaCha20Poly1305.decrypt": "all:standard:tls13_hacl_chachapoly_decrypt",
         "HaclStar.X25519.ecdh": "all:standard:tls13_hacl_x25519_ecdh",
         "HaclStar.X25519.base": "all:standard:tls13_hacl_x25519_base",
         "HaclStar.Hkdf.expandSha256": "all:standard:tls13_hacl_hkdf_expand_sha256",
-        "HaclStar.Hkdf.expandSha384": "all:standard:tls13_hacl_hkdf_expand_sha384",
         "HaclStar.Hkdf.extractSha256": "all:standard:tls13_hacl_hkdf_extract_sha256",
+        "HaclStar.Hkdf.expandSha384": "all:standard:tls13_hacl_hkdf_expand_sha384",
         "HaclStar.Hkdf.extractSha384": "all:standard:tls13_hacl_hkdf_extract_sha384",
         "HaclStar.hmacSha256": "all:standard:tls13_hacl_hmac_sha256",
         "HaclStar.hmacSha384": "all:standard:tls13_hacl_hmac_sha384",
@@ -117,10 +225,6 @@ lean_assurance_test(
         "HaclStar.Signature.ecdsaP256Sha256Sign": "all:standard:tls13_hacl_p256_ecdsa_sha256_sign",
         "HaclStar.Signature.ed25519": "all:standard:tls13_hacl_ed25519_verify",
     },
-    expected_native_targets = [
-        "//HaclStar:hacl_shim",
-        "//HaclStar:lean_runtime_headers",
-        "@+_repo_rules+hacl//:hacl",
-    ],
+    expected_native_targets = TLS13_LEAN_NATIVE_TARGETS,
     deps = [":haclstar", ":model"],
 )

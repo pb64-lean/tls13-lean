@@ -8,6 +8,7 @@
 #   P-256 ECDH/ECDSA  Hacl_P256.c
 #   Ed25519           Hacl_Ed25519.c
 #   ChaCha20-Poly1305 Hacl_AEAD_Chacha20Poly1305.c + Hacl_Chacha20.c + Hacl_MAC_Poly1305.c
+#   AES-128/256-GCM   Vale assembly on Linux/macOS x86_64
 #   64-bit Bignum     Hacl_Bignum64.c + Hacl_Bignum.c (constant-time RSA & EC scalar arithmetic)
 #
 # Hacl_HMAC.c routes through an agile hash core that references every hash HACL
@@ -64,8 +65,14 @@ cc_library(
         "gcc-compatible/Hacl_Hash_SHA3.c",
         "gcc-compatible/Lib_Memzero0.c",
     ] + select({
-        ":linux_x86_64": ["vale/sha256-x86_64-linux.S"],
-        ":macos_x86_64": ["vale/sha256-x86_64-darwin.S"],
+        ":linux_x86_64": [
+            "vale/sha256-x86_64-linux.S",
+            "vale/aesgcm-x86_64-linux.S",
+        ],
+        ":macos_x86_64": [
+            "vale/sha256-x86_64-darwin.S",
+            "vale/aesgcm-x86_64-darwin.S",
+        ],
         "//conditions:default": [],
     }),
     hdrs = glob([
@@ -81,8 +88,8 @@ cc_library(
         "-Wno-unused-but-set-variable",
     ],
     defines = select({
-        ":linux_x86_64": ["TLS13_HACL_SHA_NI"],
-        ":macos_x86_64": ["TLS13_HACL_SHA_NI"],
+        ":linux_x86_64": ["TLS13_HACL_SHA_NI", "TLS13_HACL_VALE_AESGCM"],
+        ":macos_x86_64": ["TLS13_HACL_SHA_NI", "TLS13_HACL_VALE_AESGCM"],
         "//conditions:default": [],
     }) + select({
         ":force_scalar": ["TLS13_HACL_FORCE_SCALAR"],

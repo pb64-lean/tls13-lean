@@ -1,4 +1,4 @@
-"""Shared axiom policy for tls13-lean's `lean_assurance_test` targets.
+"""Shared axiom and native-target policy for tls13-lean's `lean_assurance_test` targets.
 
 Every first-party constant in this repository closes over exactly the three
 axioms the Lean standard library itself relies on, and nothing else. There is
@@ -15,4 +15,13 @@ TLS13_LEAN_ALLOWED_AXIOMS = [
     "propext",
     "Classical.choice",
     "Quot.sound",
+]
+
+TLS13_LEAN_NATIVE_TARGETS = [
+    "//HaclStar:hacl_shim",
+    "//HaclStar:lean_runtime_headers",
+    "@+_repo_rules+hacl//:hacl",
+    "@+_repo_rules+bearssl//:aes_gcm",
+    "@+_repo_rules+fiat_crypto//:fiat_nist",
+    "@+_repo_rules+mlkem_native//:mlkem768",
 ]

@@ -13,12 +13,17 @@ package «tls13-lean» where
 lean_lib «HaclStar» where
   roots := #[
     `HaclStar.Aead,
+    `HaclStar.AesGcm,
     `HaclStar.Curve25519,
+    `HaclStar.ECDH,
+    `HaclStar.ECDSA,
     `HaclStar.Hex,
     `HaclStar.Hkdf,
     `HaclStar.Hmac,
+    `HaclStar.MLKEM768,
     `HaclStar.Model,
     `HaclStar.P256,
+    `HaclStar.RSA,
     `HaclStar.Sha256,
     `HaclStar.Signature,
   ]

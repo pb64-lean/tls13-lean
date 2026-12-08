@@ -142,3 +142,31 @@ lean_test(
     ]),
     deps = ["//TLS13:tls13"],
 )
+
+lean_test(
+    name = "aes_gcm_test",
+    srcs = ["AesGcmTest.lean"],
+    deps = ["//HaclStar:haclstar"],
+    env = select({
+        "@hacl//:force_scalar": {"TLS13_TEST_FORCE_SCALAR": "1"},
+        "//conditions:default": {},
+    }),
+)
+
+lean_test(
+    name = "rsa_test",
+    srcs = ["RsaTest.lean"],
+    deps = ["//HaclStar:haclstar"],
+)
+
+lean_test(
+    name = "nist_ec_test",
+    srcs = ["NistEcTest.lean"],
+    deps = ["//HaclStar:haclstar"],
+)
+
+lean_test(
+    name = "mlkem768_test",
+    srcs = ["Mlkem768Test.lean"],
+    deps = ["//HaclStar:haclstar"],
+)
