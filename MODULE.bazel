@@ -11,27 +11,25 @@ bazel_dep(name = "rules_lean", version = "0.1.0")
 bazel_dep(name = "rules_cc", version = "0.2.17")
 archive_override(
     module_name = "rules_lean",
-    integrity = "sha256-aWkbWWh5F12JWogs5HSCC0Catl7gcH3ffzSDAX4Q3mg=",
-    strip_prefix = "rules_lean-8747b217e8a5b1f161cded119b3c337eab5c3527",
-    urls = ["https://github.com/pb64-lean/rules_lean/archive/8747b217e8a5b1f161cded119b3c337eab5c3527.tar.gz"],
+    integrity = "sha256-+mvsMahwFY5/WcxE89Gqskio6HCFi1XSWEZonNSISpo=",
+    strip_prefix = "rules_lean-9803f8057d142ca3d652a8ba30f91cc260d05acc",
+    urls = ["https://github.com/pb64-lean/rules_lean/archive/9803f8057d142ca3d652a8ba30f91cc260d05acc.tar.gz"],
 )
 
-# Lean 4.35.0 compiler and standard library, built by Nix from the pin under
-# //nix. The toolchain serves tls13-lean's own builds and tests only
-# (dev_dependency), so it is not forced on consumers.
+# Use the rules_lean Lean 4.35.0 toolchain for this module's builds and tests.
 lean = use_extension("@rules_lean//lean:extensions.bzl", "lean", dev_dependency = True)
 lean.nix_toolchain(
     name = "lean4",
     attr = "lean4_upstream_std",
-    nix_file = "//nix:toolchain.nix",
-    nix_file_deps = ["//nix:default.nix", "//nix:lean-overlay.nix", "//nix:sources.json"],
+    nix_file = "@rules_lean//nix:toolchain.nix",
+    nix_file_deps = [
+        "@rules_lean//nix:default.nix",
+        "@rules_lean//nix:lean-overlay.nix",
+        "@rules_lean//nix:sources.json",
+    ],
 )
 use_repo(lean, "lean4_toolchain")
-
-register_toolchains(
-    "@lean4_toolchain//:all",
-    dev_dependency = True,
-)
+register_toolchains("@lean4_toolchain//:all", dev_dependency = True)
 
 # ---------------------------------------------------------------------------
 # HACL* — formally verified, constant-time C crypto primitives.

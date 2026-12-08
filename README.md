@@ -479,10 +479,9 @@ TLS13 / Tls / Test                    pure Lean
   `HaclStar/shim/signature_shim.c`, about 400 lines total) are the only
   hand-written C: they marshal Lean `ByteArray`s
   to flat buffers, enforce length preconditions before entering HACL\*, and
-  zero transient signature buffers. `<lean/lean.h>` comes from a
-  `lean_runtime_headers` adapter that reads the registered `rules_lean`
-  toolchain, so the shim compiles whether this repo is the Bazel root or a
-  dependency.
+  zero transient signature buffers. The `lean_runtime_headers` rule from
+  `rules_lean` supplies `<lean/lean.h>` from the registered toolchain,
+  including when another Bazel module depends on this repo.
 - Bindings are `@[extern] opaque` pure functions: `ByteArray` in,
   `ByteArray` (or `Option ByteArray` for fallible ECDH / AEAD-open /
   signature verify) out.
@@ -590,11 +589,9 @@ OpenSSL 3.6.1, curl 8.18.0, and Go 1.25.6.
 
 ## Building
 
-Part of the [pb64-lean](https://github.com/pb64-lean) ecosystem: Bazel 8.5
-(`.bazelversion`) and **Nix**, which builds the Lean 4.35.0 toolchain pinned
-under `nix/`. Bazel fetches `rules_lean` from a public `pb64-lean/rules_lean`
-archive pinned by commit and verified against the SHA-256 integrity hash in
-`MODULE.bazel`. No sibling checkout is required.
+Bazel 8.5.0 (`.bazelversion`) uses **Nix** to build the shared Lean 4.35.0
+toolchain from `@rules_lean//nix:toolchain.nix`. `MODULE.bazel` pins the
+public `pb64-lean/rules_lean` archive by commit and SHA-256 integrity hash.
 
 ```sh
 bazel test //...
