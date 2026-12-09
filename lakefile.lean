@@ -14,6 +14,7 @@ lean_lib «HaclStar» where
   roots := #[
     `HaclStar.Aead,
     `HaclStar.AesGcm,
+    `HaclStar.ConstantTime,
     `HaclStar.Curve25519,
     `HaclStar.ECDSA,
     `HaclStar.ECDH,
@@ -23,6 +24,7 @@ lean_lib «HaclStar» where
     `HaclStar.Hmac,
     `HaclStar.Model,
     `HaclStar.P256,
+    `HaclStar.Pbkdf2,
     `HaclStar.RSA,
     `HaclStar.Sha256,
     `HaclStar.Signature,

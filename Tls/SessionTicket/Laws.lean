@@ -13,45 +13,11 @@ public section
 
 namespace Tls.SessionTicket
 
-private theorem differences_zero (left right : ByteArray) (indices : List Nat) (initial : UInt8) :
-    indices.foldl (fun different i => different ||| (left[i]! ^^^ right[i]!)) initial = 0 ↔
-      initial = 0 ∧ ∀ i ∈ indices, left[i]! = right[i]! := by
-  induction indices generalizing initial with
-  | nil => simp
-  | cons index rest ih =>
-    simp only [List.foldl_cons, ih, UInt8.or_eq_zero_iff, UInt8.xor_eq_zero_iff, List.mem_cons]
-    constructor
-    · rintro ⟨⟨initial, head⟩, tail⟩
-      exact ⟨initial, fun i member => member.elim (fun same => same ▸ head) (tail i)⟩
-    · rintro ⟨initial, values⟩
-      exact ⟨⟨initial, values index (.inl rfl)⟩, fun i member => values i (.inr member)⟩
-
 /-- This proves byte equality for the executable comparison. Runtime timing
 and compiler preservation of its complete scan remain environmental boundaries. -/
 theorem constantTimeEq_iff (left right : ByteArray) :
-    constantTimeEq left right = true ↔ left = right := by
-  unfold constantTimeEq
-  split
-  · rename_i different
-    simp only [Bool.false_eq_true, false_iff]
-    intro same
-    subst right
-    simp at different
-  · rename_i sameSize
-    have size : left.size = right.size := by simpa using sameSize
-    simp only [Std.Legacy.Range.forIn_eq_forIn_range', List.forIn_pure_yield_eq_foldl, pure_bind, Id.run_pure]
-    simp only [beq_iff_eq, differences_zero]
-    constructor
-    · intro compared
-      apply ByteArray.ext
-      apply Array.ext size
-      intro i leftBound rightBound
-      have same := compared.2 i (by simp [Std.Legacy.Range.size]; exact leftBound)
-      rw [getElem!_pos left i leftBound, getElem!_pos right i rightBound] at same
-      exact same
-    · intro same
-      subst right
-      exact ⟨trivial, fun _ _ => rfl⟩
+    constantTimeEq left right = true ↔ left = right :=
+  HaclStar.ConstantTime.bytesEqual_iff left right
 
 theorem expired_threshold (now : Int) (createdAt : UInt64) :
     expired now createdAt = true ↔ 604800000000000 < now - createdNanoseconds createdAt := by

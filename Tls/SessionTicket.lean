@@ -1,6 +1,7 @@
 module
 
 public import Tls.Handshake
+public import HaclStar.ConstantTime
 public import HaclStar.Hmac
 public import TLS13.KeySchedule
 
@@ -118,12 +119,7 @@ structure Selection where
   deriving Inhabited
 
 def constantTimeEq (left right : ByteArray) : Bool :=
-  if left.size != right.size then false
-  else Id.run do
-    let mut different : UInt8 := 0
-    for i in [:left.size] do
-      different := different ||| (left[i]! ^^^ right[i]!)
-    return different == 0
+  HaclStar.ConstantTime.bytesEqual left right
 
 def binder (hash : TLS13.KeySchedule.Hash) (secret transcript : ByteArray) : ByteArray :=
   let early := TLS13.KeySchedule.earlySecretFor hash secret

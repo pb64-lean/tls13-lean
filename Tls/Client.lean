@@ -1,5 +1,6 @@
 module
 
+public import HaclStar.ConstantTime
 public import HaclStar.Curve25519
 public import HaclStar.Hmac
 public import HaclStar.P256
@@ -365,14 +366,7 @@ private theorem takeHandshake?_conservation {buffered rest : ByteArray}
   Handshake.takeMessage?_conservation (liftHandshake_ok h)
 
 def constantTimeEq (left right : ByteArray) : Bool :=
-  if left.size != right.size then
-    false
-  else
-    Id.run do
-      let mut different : UInt8 := 0
-      for i in [0:left.size] do
-        different := different ||| (left.get! i ^^^ right.get! i)
-      return different == 0
+  HaclStar.ConstantTime.bytesEqual left right
 
 def finishedVerifyData (trafficSecret transcriptHash : ByteArray)
     (hash : TLS13.KeySchedule.Hash := .sha256) : ByteArray :=

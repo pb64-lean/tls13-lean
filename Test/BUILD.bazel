@@ -302,3 +302,10 @@ lean_test(
     deps = ["//HaclStar:haclstar"],
     size = "small",
 )
+
+lean_test(
+    name = "pbkdf2_test",
+    srcs = ["Pbkdf2Test.lean"],
+    deps = ["//HaclStar:haclstar"],
+    size = "small",
+)
