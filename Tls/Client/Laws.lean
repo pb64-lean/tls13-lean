@@ -2212,6 +2212,48 @@ theorem completeServerHandshake_keySchedule {H : Spec.Hkdf}
     cases h
     exact hgoal _ rfl rfl
 
+/-- **The exporter master secret is RFC 8446 §7.1's `exp master`**: when the
+client becomes established it keeps `Derive-Secret` of the **Master** Secret
+under `"exp master"` over the ClientHello…server Finished transcript — the same
+parent and transcript as the application traffic secrets, under the negotiated
+suite's hash. `exportKeyingMaterial` derives every RFC 8446 §7.5 exporter value
+from it. -/
+theorem completeServerHandshake_exporterMasterSecret {H : Spec.Hkdf}
+    {state next : State} (hi : ImplementsFor state.suite.hash H) {message : Handshake.Message} {wire : ByteArray}
+    (inp : Spec.Inputs)
+    (hempty : inp.hash .empty = state.suite.hash.digest ByteArray.empty)
+    (hfin : inp.hash .serverFinished =
+      state.suite.hash.digest (state.transcript ++ message.encoded))
+    (hhs : state.handshakeSecret? = some (Spec.secret H inp .handshake))
+    (h : completeServerHandshake state message = .ok (next, wire)) :
+    next.exporterMasterSecret? = some (Spec.derived H inp .expMaster) := by
+  unfold completeServerHandshake at h
+  simp only [pure_bind] at h
+  obtain ⟨finished, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨serverSecret, _, h⟩ := except_bind_ok_inv h
+  split at h
+  case isFalse => cases h
+  obtain ⟨handshake, hhsec, h⟩ := except_bind_ok_inv h
+  obtain ⟨clientApplicationKeys, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨serverApplicationKeys, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨clientHandshakeSecret, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨authentication, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨clientFinished, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨handshakeWriteKeys, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨sealed, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨advancedKeys, finishedWire⟩ := sealed
+  have hhandshake : handshake = Spec.secret H inp .handshake := by
+    rw [requireHandshakeSecret_ok hhsec] at hhs
+    exact Option.some.inj hhs
+  have hexp := deriveSecretFor_node_spec hi inp .expMaster
+    (masterSecretFor_node_spec hi inp hhandshake hempty) hfin
+  split at h
+  · cases h; exact congrArg some hexp
+  · obtain ⟨compatibilityWire, _, h⟩ := except_bind_ok_inv h
+    cases h
+    exact congrArg some hexp
+
 private theorem sendKeyUpdateResponse_handshakeSecret {state next : State}
     {wire : ByteArray} (h : sendKeyUpdateResponse state = .ok (next, wire)) :
     next.handshakeSecret? = state.handshakeSecret? := by
