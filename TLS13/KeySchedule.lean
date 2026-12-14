@@ -104,6 +104,18 @@ def handshakeSecretFor (hash : Hash) (early ecdheSecret emptyHash : ByteArray) :
 def masterSecretFor (hash : Hash) (handshake emptyHash : ByteArray) : ByteArray :=
   hash.extract (deriveSecretFor hash handshake "derived" emptyHash) (zerosFor hash)
 
+/-- RFC 8446 §7.5 `TLS-Exporter(label, context_value, key_length)`:
+`HKDF-Expand-Label(Derive-Secret(Secret, label, ""), "exporter",
+Hash(context_value), key_length)`, where `Secret` is the exporter master secret
+(`"exp master"`). `emptyHash` is the selected hash of the empty string and
+`contextHash` the selected hash of the context value. In TLS 1.3 an absent
+context is the same as an empty one (RFC 8446 §7.5), which is what OpenSSL's
+`SSL_export_keying_material(..., use_context = 0)` computes. -/
+def exporterFor (hash : Hash) (exporterMasterSecret : ByteArray) (label : String)
+    (emptyHash contextHash : ByteArray) (length : Nat) : ByteArray :=
+  expandLabelFor hash (deriveSecretFor hash exporterMasterSecret label emptyHash) "exporter"
+    contextHash length
+
 /-! Compatibility API: the existing engine remains a SHA-256 specialization of
 the shared executable definitions until suite negotiation is generalized. -/
 

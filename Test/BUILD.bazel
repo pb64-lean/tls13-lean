@@ -11,6 +11,22 @@ lean_test(
     size = "small",
 )
 
+# RFC 8446 §7.5 exporter against OpenSSL's SSL_export_keying_material.
+lean_test(
+    name = "exporter_test",
+    srcs = ["ExporterTest.lean"],
+    deps = ["//Tls:engine"],
+    args = [
+        "$(rootpath :Fixtures/Exporter/openssl-exporter.txt)",
+        "$(rootpath :Fixtures/Exporter/openssl-exporter-sha384.txt)",
+    ],
+    data = [
+        "Fixtures/Exporter/openssl-exporter.txt",
+        "Fixtures/Exporter/openssl-exporter-sha384.txt",
+    ],
+    size = "small",
+)
+
 lean_test(
     name = "tls_mlkem_primitive_test",
     srcs = ["TlsMlkemPrimitiveTest.lean"],

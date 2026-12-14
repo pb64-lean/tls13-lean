@@ -111,6 +111,7 @@ inductive Error where
   | trailingHandshakeAfterFinished
   | notConnected (phase : Phase)
   | connectionClosed
+  | invalidExporterRequest (message : String)
   | internalState (message : String)
   deriving Repr, Inhabited
 
@@ -157,6 +158,7 @@ def render : Error → String
   | .notConnected phase =>
       s!"TLS connection is not ready for application data (waiting for {phase.render})"
   | .connectionClosed => "TLS connection is closed"
+  | .invalidExporterRequest message => s!"invalid TLS exporter request: {message}"
   | .internalState message => s!"invalid internal TLS client state: {message}"
 
 /-- Fatal TLS alert description associated with a locally detected handshake
@@ -222,6 +224,9 @@ structure State where
   serverHandshakeTrafficSecret? : Option ByteArray := none
   readKeys? : Option Record.TrafficKeys := none
   writeKeys? : Option Record.TrafficKeys := none
+  /-- RFC 8446 §7.1 `exporter_master_secret`, installed when the connection is
+  established and kept for `exportKeyingMaterial`. -/
+  exporterMasterSecret? : Option ByteArray := none
   /-- Number of application write-key generations installed by KeyUpdate.
   The initial application traffic secret is generation zero. -/
   sendingKeyUpdates : Nat := 0
@@ -630,6 +635,8 @@ def completeServerHandshake (state : State) (message : Handshake.Message) :
     TLS13.KeySchedule.deriveSecretFor hash masterSecret "c ap traffic" transcriptHash
   let serverApplicationSecret :=
     TLS13.KeySchedule.deriveSecretFor hash masterSecret "s ap traffic" transcriptHash
+  let exporterMasterSecret :=
+    TLS13.KeySchedule.deriveSecretFor hash masterSecret "exp master" transcriptHash
   let clientApplicationKeys ← liftRecord (Record.deriveTrafficKeys clientApplicationSecret state.suite)
   let serverApplicationKeys ← liftRecord (Record.deriveTrafficKeys serverApplicationSecret state.suite)
 
@@ -678,8 +685,31 @@ def completeServerHandshake (state : State) (message : Handshake.Message) :
     clientSignaturePermitted := false
     readKeys? := some serverApplicationKeys
     writeKeys? := some clientApplicationKeys
+    exporterMasterSecret? := some exporterMasterSecret
     sendingKeyUpdates := 0
   }, wireBytes)
+
+/-- RFC 8446 §7.5 exporter: `length` bytes of
+`TLS-Exporter(label, context, length)` for an established connection, under the
+hash of the negotiated cipher suite. With the default empty `context` this
+equals OpenSSL's
+`SSL_export_keying_material(ssl, out, length, label, strlen(label), NULL, 0, 0)`.
+`label` is at most 249 bytes (so that `"tls13 " ++ label` fits its one-byte
+length) and `length` at most 255 times the hash length, HKDF-Expand's limit. -/
+def exportKeyingMaterial (state : State) (label : String) (length : Nat)
+    (context : ByteArray := ByteArray.empty) : Except Error ByteArray := do
+  unless state.connected do
+    throw (.notConnected state.phase)
+  let some exporterMasterSecret := state.exporterMasterSecret?
+    | throw (.internalState "established connection has no exporter master secret")
+  let hash := state.suite.hash
+  unless label.toUTF8.size ≤ 249 do
+    throw (.invalidExporterRequest s!"label is {label.toUTF8.size} bytes (maximum 249)")
+  unless length ≤ 255 * hash.length do
+    throw (.invalidExporterRequest
+      s!"length {length} exceeds HKDF-Expand's {255 * hash.length} bytes")
+  pure (TLS13.KeySchedule.exporterFor hash exporterMasterSecret label
+    (emptyTranscriptHash hash) (hash.digest context) length)
 
 /-- Seal a fatal, level-2 TLS alert under the current write traffic keys.
 Callers must discard the connection after sending the returned bytes. -/
