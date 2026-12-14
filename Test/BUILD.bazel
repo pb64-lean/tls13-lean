@@ -19,10 +19,14 @@ lean_test(
     args = [
         "$(rootpath :Fixtures/Exporter/openssl-exporter.txt)",
         "$(rootpath :Fixtures/Exporter/openssl-exporter-sha384.txt)",
+        "$(rootpath :Fixtures/Exporter/openssl-exporter-context.txt)",
+        "$(rootpath :Fixtures/Tls/server_cert.pem)",
     ],
     data = [
         "Fixtures/Exporter/openssl-exporter.txt",
         "Fixtures/Exporter/openssl-exporter-sha384.txt",
+        "Fixtures/Exporter/openssl-exporter-context.txt",
+        "Fixtures/Tls/server_cert.pem",
     ],
     size = "small",
 )

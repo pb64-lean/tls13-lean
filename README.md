@@ -3,7 +3,7 @@
 [![CI](https://github.com/pb64-lean/tls13-lean/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/pb64-lean/tls13-lean/actions/workflows/ci.yml)
 [![Assurance](https://github.com/pb64-lean/tls13-lean/actions/workflows/assurance.yml/badge.svg?branch=main)](https://github.com/pb64-lean/tls13-lean/actions/workflows/assurance.yml)
 
-A sans-I/O **TLS 1.3 (RFC 9846)** implementation in **Lean 4** — record layer, handshake codecs, client and server state machines, key schedule, and X.509/PKIX validation — backed by **self-contained, zero-OpenSSL verified and constant-time C/ASM primitives** and **366 kernel-checked theorems** enforced on every build.
+A sans-I/O **TLS 1.3 (RFC 9846)** implementation in **Lean 4** — record layer, handshake codecs, client and server state machines, key schedule, and X.509/PKIX validation — backed by **self-contained, zero-OpenSSL verified and constant-time C/ASM primitives** and **373 kernel-checked theorems** enforced on every build.
 
 > **Own the protocol logic, borrow the primitives.** All TLS state transitions, wire codecs, key-schedule derivations, padding/PSS/DER validation, and X.509 path verification are pure Lean. Native code is isolated behind a single audited FFI package (`HaclStar`) with zero system crypto dependencies and no hidden RNG.
 
@@ -32,7 +32,7 @@ A sans-I/O **TLS 1.3 (RFC 9846)** implementation in **Lean 4** — record layer,
 Bazel 8.5 (`.bazelversion`) is the authoritative build and links the native C/ASM primitives using the Lean 4.35.0 toolchain from `pb64-lean/rules_lean`.
 
 ```sh
-# Run all 31 hermetic test suites + all 3 exact proof-assurance audits
+# Run all 32 hermetic test suites + all 3 exact proof-assurance audits
 bazel test //...
 
 # Exercise the portable scalar fallbacks (BearSSL AES-GCM + scalar SHA-256) on x86_64
@@ -71,7 +71,7 @@ Depend on `@tls13_lean//Tls:tls` (or `//TLS13:tls13`, `//HaclStar:haclstar`). Do
        ▼  third_party/*/*.BUILD  (pinned http_archive, sha256-verified, zero OpenSSL)
 //HaclStar:hacl_shim               HaclStar/shim/*.{c,h} (-std=gnu11 -Wall -Wextra -Werror)
        │
-       ▼  @[extern] boundary       (32 pinned externs; 0 externs anywhere outside HaclStar)
+       ▼  @[extern] boundary       (33 pinned externs; 0 externs anywhere outside HaclStar)
 //HaclStar:haclstar                Lean bindings + guard theorems
        │
        ▼  100% pure Lean
@@ -95,10 +95,10 @@ Every native primitive compiles cleanly across **Linux and macOS on both `x86_64
 
 | Directory | Contents |
 | --- | --- |
-| `HaclStar/` | 14 Lean modules (`Aead`, `AesGcm`, `Curve25519`, `ECDH`, `ECDSA`, `Hex`, `Hkdf`, `Hmac`, `MLKEM768`, `Model`, `P256`, `RSA`, `Sha256`, `Signature`) and `shim/` (~1,870 lines of C/H adapters) |
-| `TLS13/` | RFC 8446 §7.1 key schedule (`KeySchedule`, `Spec`, `Refinement`) and X.509 stack (`DER`, `PEM`, `Time`, `OID`, `Certificate`, `Chain`, `Hostname`, `RSA`, `Signature`, `ChannelBinding`, `PeerIP`, `PeerURI`, `PeerNames`, `PeerPolicies`, `PeerQuote`, `PeerUnicode`) |
+| `HaclStar/` | 16 Lean modules (`Aead`, `AesGcm`, `ConstantTime`, `Curve25519`, `ECDH`, `ECDSA`, `Hex`, `Hkdf`, `Hmac`, `MLKEM768`, `Model`, `P256`, `Pbkdf2`, `RSA`, `Sha256`, `Signature`) and `shim/` (~2,020 lines of C/H adapters) |
+| `TLS13/` | RFC 8446 §7.1 / §7.5 key schedule (`KeySchedule`, `Spec`, `Refinement`) and X.509 stack (`DER`, `PEM`, `Time`, `OID`, `Certificate`, `Chain`, `Hostname`, `RSA`, `Signature`, `ChannelBinding`, `PeerIP`, `PeerURI`, `PeerNames`, `PeerPolicies`, `PeerQuote`, `PeerUnicode`) |
 | `Tls/` | Record layer (`Record`), cipher suites (`CipherSuite`), signing (`Signing`), hybrid PQ (`Hybrid`), session tickets (`SessionTicket`), handshake codecs (`Handshake`), `Client` and `Server` engines, `Identity`, `PeerCertificate`, `PeerTrust`, and `Authentication/` proofs |
-| `Test/` | 31 hermetic test suites, fixtures (`Test/Fixtures/`), loopback harness (`TlsExternalServer.lean`), and manual `external_interop_test` |
+| `Test/` | 32 hermetic test suites, fixtures (`Test/Fixtures/`), loopback harness (`TlsExternalServer.lean`), and manual `external_interop_test` |
 | `third_party/` | Bazel overlays (`hacl`, `bearssl`, `fiat_crypto`, `mlkem_native`) and Vale SHA-NI dispatch patch |
 | `docs/` | [docs/workload-identity.md](docs/workload-identity.md); see also [AUTHENTICATION.md](AUTHENTICATION.md) |
 
@@ -135,9 +135,9 @@ Three `lean_assurance_test` targets (`policy_mode = "exact"`, see [assurance.bzl
 
 | Target | Principal Theorems | `@[extern]` Decls | Opaques | Scope |
 | --- | ---: | ---: | ---: | --- |
-| `//HaclStar:haclstar_assurance` | 30 | 32 | 31 | Pins every FFI symbol, `HaclStar.Model.native_corresponds`, input/output guard theorems, and exact native target inventory |
-| `//TLS13:tls13_assurance` | 61 | 0 | 0 | Key schedule refinement, DER canonicity, X.509 chain/hostname/RSA/P-224, `PeerPolicies`, `PeerURI`, `PeerIP` |
-| `//Tls:tls_assurance` | 275 | 0 | 0 | Record layer, cipher suites, signing, KEX/hybrid, session tickets, client certs, `PeerTrust`, state machines, authentication |
+| `//HaclStar:haclstar_assurance` | 33 | 33 | 32 | Pins every FFI symbol, `HaclStar.Model.native_corresponds`, input/output guard theorems, and exact native target inventory |
+| `//TLS13:tls13_assurance` | 63 | 0 | 0 | Key schedule & exporter refinement, DER canonicity, X.509 chain/hostname/RSA/P-224, `PeerPolicies`, `PeerURI`, `PeerIP` |
+| `//Tls:tls_assurance` | 277 | 0 | 0 | Record layer, cipher suites, signing, KEX/hybrid, session tickets, client certs, `PeerTrust`, state machines, exporter, authentication |
 
 Every audited constant closes over **at most** the three standard Lean axioms (`propext`, `Classical.choice`, `Quot.sound`) — no `sorryAx`, no `native_decide`, no `bv_decide`/LRAT axioms, and **zero `@[extern]` declarations outside `HaclStar`**.
 
@@ -149,11 +149,11 @@ Beyond the Lean protocol proofs themselves, the TCB consists of: `HaclStar/shim/
 
 ## Test Suite
 
-`bazel test //...` runs **34 hermetic, offline targets** (31 test binaries + 3 exact assurance audits):
+`bazel test //...` runs **35 hermetic, offline targets** (32 test binaries + 3 exact assurance audits):
 
 | Group | Targets |
 | --- | --- |
-| **Native crypto KATs & edge cases** | `hacl_kat_test`, `aes_gcm_test` (Vale + BearSSL), `rsa_test` (raw & CRT, blinding, faults), `nist_ec_test` (P-224/256/384/521 ECDSA & ECDH), `mlkem768_test` (FIPS 203 ACVP + implicit rejection), `tls_ecdh_primitive_test`, `tls_mlkem_primitive_test` (100 Go vectors), `tls_p224_primitive_test` |
+| **Native crypto KATs & edge cases** | `hacl_kat_test`, `aes_gcm_test` (Vale + BearSSL), `rsa_test` (raw & CRT, blinding, faults), `nist_ec_test` (P-224/256/384/521 ECDSA & ECDH), `mlkem768_test` (FIPS 203 ACVP + implicit rejection), `pbkdf2_test`, `tls_ecdh_primitive_test`, `tls_mlkem_primitive_test` (100 Go vectors), `tls_p224_primitive_test` |
 | **TLS 1.3 protocol & engines** | `tls_record_test`, `tls_handshake_test`, `tls_cipher_suite_test`, `tls_signing_test`, `tls_rsa_test`, `tls_ecdsa_test`, `tls_p224_test`, `tls_key_exchange_test`, `tls_session_test`, `tls_peer_certificate_test`, `tls_server_interop_test`, `workload_identity_test`, `exporter_test` (RFC 8446 §7.5 against OpenSSL) |
 | **X.509 & PKIX** | `x509_der_test`, `x509_certificate_test`, `x509_chain_test`, `x509_signature_test`, `x509_hostname_test`, `x509_channel_binding_test`, `peer_ip_test`, `peer_uri_test` (2,946 Go vectors), `peer_trust_test`, `peer_policies_test` |
 | **Assurance audits** | `//HaclStar:haclstar_assurance`, `//TLS13:tls13_assurance`, `//Tls:tls_assurance` |

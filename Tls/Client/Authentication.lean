@@ -21,6 +21,7 @@ def authenticationView (state : State) : State :=
     handshakeBuffered := ByteArray.empty
     readKeys? := none
     writeKeys? := none
+    exporterMasterSecret? := none
     sendingKeyUpdates := 0
     localClosed := false
     peerClosed := false }

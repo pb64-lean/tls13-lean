@@ -14,6 +14,8 @@ _HASH_PRINCIPAL_TYPES = {
     "TLS13.KeySchedule.handshakeSecretFor_spec": "∀ {hash : TLS13.KeySchedule.Hash} {H : TLS13.KeySchedule.Spec.Hkdf}, TLS13.KeySchedule.ImplementsFor hash H → ∀ (inp : TLS13.KeySchedule.Spec.Inputs), TLS13.KeySchedule.handshakeSecretFor hash (TLS13.KeySchedule.earlySecretFor hash inp.psk) inp.ecdhe (inp.hash TLS13.KeySchedule.Spec.Transcript.empty) = TLS13.KeySchedule.Spec.handshakeSecret H inp",
     "TLS13.KeySchedule.masterSecretFor_spec": "∀ {hash : TLS13.KeySchedule.Hash} {H : TLS13.KeySchedule.Spec.Hkdf}, TLS13.KeySchedule.ImplementsFor hash H → ∀ (inp : TLS13.KeySchedule.Spec.Inputs), TLS13.KeySchedule.masterSecretFor hash (TLS13.KeySchedule.Spec.handshakeSecret H inp) (inp.hash TLS13.KeySchedule.Spec.Transcript.empty) = TLS13.KeySchedule.Spec.masterSecret H inp",
     "TLS13.KeySchedule.derivedFor_spec": "∀ {hash : TLS13.KeySchedule.Hash} {H : TLS13.KeySchedule.Spec.Hkdf}, TLS13.KeySchedule.ImplementsFor hash H → ∀ (inp : TLS13.KeySchedule.Spec.Inputs) (d : TLS13.KeySchedule.Spec.Derived), TLS13.KeySchedule.deriveSecretFor hash (TLS13.KeySchedule.Spec.secret H inp d.parent) d.label.text (inp.hash d.context) = TLS13.KeySchedule.Spec.derived H inp d",
+    "TLS13.KeySchedule.Spec.Label.exporter_text": "TLS13.KeySchedule.Spec.Label.exporter.text = \"exporter\"",
+    "TLS13.KeySchedule.exporterFor_spec": "∀ {hash : TLS13.KeySchedule.Hash} {H : TLS13.KeySchedule.Spec.Hkdf}, TLS13.KeySchedule.ImplementsFor hash H → ∀ {exporterMasterSecret emptyHash contextHash out : ByteArray} {label : String} {length : Nat}, TLS13.KeySchedule.exporterFor hash exporterMasterSecret label emptyHash contextHash length = Except.ok out → exporterMasterSecret.size = hash.length ∧ TLS13.KeySchedule.validExporterLabel label = Bool.true ∧ emptyHash.size = hash.length ∧ contextHash.size = hash.length ∧ length ≤ TLS13.KeySchedule.maxExporterLength hash ∧ out.size = length ∧ out = TLS13.KeySchedule.Spec.exporter H exporterMasterSecret label.toUTF8 emptyHash contextHash length",
 }
 
 # Pure-Lean TLS 1.3 key-schedule specification/refinement and X.509 stack,
@@ -114,6 +116,8 @@ lean_assurance_test(
         "TLS13.KeySchedule.handshakeSecretFor_spec",
         "TLS13.KeySchedule.masterSecretFor_spec",
         "TLS13.KeySchedule.derivedFor_spec",
+        "TLS13.KeySchedule.Spec.Label.exporter_text",
+        "TLS13.KeySchedule.exporterFor_spec",
         "TLS13.X509.Chain.validate_authenticated_path",
         "TLS13.X509.Chain.ValidationEvidence.path_endpoints",
         "TLS13.X509.Chain.ValidationEvidence.all_valid",

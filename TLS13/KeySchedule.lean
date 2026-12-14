@@ -104,17 +104,51 @@ def handshakeSecretFor (hash : Hash) (early ecdheSecret emptyHash : ByteArray) :
 def masterSecretFor (hash : Hash) (handshake emptyHash : ByteArray) : ByteArray :=
   hash.extract (deriveSecretFor hash handshake "derived" emptyHash) (zerosFor hash)
 
-/-- RFC 8446 §7.5 `TLS-Exporter(label, context_value, key_length)`:
+/-- RFC 8446 §7.1 `opaque label<7..255>` maximum bare label length after
+prepending `"tls13 "` (6 bytes). -/
+@[expose] def maxExporterLabelBytes : Nat := 249
+
+/-- RFC 5869 §2.3 maximum HKDF-Expand output length (`255 * Hash.length`). -/
+@[expose] def maxExporterLength (hash : Hash) : Nat := 255 * hash.length
+
+/-- RFC 5705 §4 / RFC 8446 §7.1 exporter label check: 1..249 printable ASCII
+bytes (excluding empty labels, non-ASCII, and embedded NULs so the label
+matches `opaque label<7..255>` and OpenSSL's `strlen(label)`). -/
+@[expose] def validExporterLabel (label : String) : Bool :=
+  let bytes := label.toUTF8
+  decide (1 ≤ bytes.size) && decide (bytes.size ≤ maxExporterLabelBytes) &&
+    bytes.data.all fun b => decide (0x20 ≤ b.toNat) && decide (b.toNat ≤ 0x7e)
+
+/-- Checked RFC 8446 §7.5 `TLS-Exporter(label, context_value, key_length)`:
 `HKDF-Expand-Label(Derive-Secret(Secret, label, ""), "exporter",
 Hash(context_value), key_length)`, where `Secret` is the exporter master secret
 (`"exp master"`). `emptyHash` is the selected hash of the empty string and
 `contextHash` the selected hash of the context value. In TLS 1.3 an absent
 context is the same as an empty one (RFC 8446 §7.5), which is what OpenSSL's
-`SSL_export_keying_material(..., use_context = 0)` computes. -/
+`SSL_export_keying_material(..., use_context = 0)` computes.
+
+Validates secret/digest widths, label format, output length, and the
+intermediate and final HKDF output widths so a native misuse sentinel cannot
+silently expand an empty intermediate secret. -/
 def exporterFor (hash : Hash) (exporterMasterSecret : ByteArray) (label : String)
-    (emptyHash contextHash : ByteArray) (length : Nat) : ByteArray :=
-  expandLabelFor hash (deriveSecretFor hash exporterMasterSecret label emptyHash) "exporter"
-    contextHash length
+    (emptyHash contextHash : ByteArray) (length : Nat) : Except String ByteArray := do
+  unless exporterMasterSecret.size == hash.length do
+    throw s!"exporter master secret must be {hash.length} bytes, got {exporterMasterSecret.size}"
+  unless validExporterLabel label do
+    throw s!"exporter label must be 1..{maxExporterLabelBytes} printable ASCII bytes"
+  unless emptyHash.size == hash.length do
+    throw s!"empty transcript hash must be {hash.length} bytes, got {emptyHash.size}"
+  unless contextHash.size == hash.length do
+    throw s!"context hash must be {hash.length} bytes, got {contextHash.size}"
+  unless length ≤ maxExporterLength hash do
+    throw s!"length {length} exceeds HKDF-Expand's {maxExporterLength hash} bytes"
+  let derived := deriveSecretFor hash exporterMasterSecret label emptyHash
+  unless derived.size == hash.length do
+    throw "exporter intermediate secret derivation failed"
+  let out := expandLabelFor hash derived "exporter" contextHash length
+  unless out.size == length do
+    throw "exporter output expansion failed"
+  pure out
 
 /-! Compatibility API: the existing engine remains a SHA-256 specialization of
 the shared executable definitions until suite negotiation is generalized. -/

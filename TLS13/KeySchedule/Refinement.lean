@@ -288,5 +288,57 @@ theorem deriveSecret_node_spec {H : Spec.Hkdf} (hi : Implements H)
   rw [hparent, ← hhash]
   exact derived_spec hi inp d
 
+/-- **Checked RFC 8446 §7.5 `TLS-Exporter` refinement**: whenever `exporterFor`
+succeeds, its inputs satisfied the width/label/length bounds, its output has
+the exact requested byte length (ruling out native misuse sentinels), and its
+value equals `Spec.exporter` for any HKDF implementing the selected hash. -/
+theorem exporterFor_spec {hash : Hash} {H : Spec.Hkdf}
+    (hi : ImplementsFor hash H)
+    {exporterMasterSecret emptyHash contextHash out : ByteArray}
+    {label : String} {length : Nat}
+    (h : exporterFor hash exporterMasterSecret label emptyHash contextHash length = .ok out) :
+    exporterMasterSecret.size = hash.length ∧
+    validExporterLabel label = true ∧
+    emptyHash.size = hash.length ∧
+    contextHash.size = hash.length ∧
+    length ≤ maxExporterLength hash ∧
+    out.size = length ∧
+    out = Spec.exporter H exporterMasterSecret label.toUTF8 emptyHash contextHash length := by
+  unfold exporterFor at h
+  simp only [Bind.bind, Except.bind, Pure.pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at h
+  split at h
+  case isFalse => cases h
+  rename_i hsec
+  split at h
+  case isFalse => cases h
+  rename_i hlbl
+  split at h
+  case isFalse => cases h
+  rename_i hempty
+  split at h
+  case isFalse => cases h
+  rename_i hctx
+  split at h
+  case isFalse => cases h
+  rename_i hlen
+  split at h
+  case isFalse => cases h
+  split at h
+  case isFalse => cases h
+  rename_i hout
+  cases h
+  have hsec' : exporterMasterSecret.size = hash.length := by
+    simpa [beq_iff_eq] using hsec
+  have hempty' : emptyHash.size = hash.length := by
+    simpa [beq_iff_eq] using hempty
+  have hctx' : contextHash.size = hash.length := by
+    simpa [beq_iff_eq] using hctx
+  have hout' : (expandLabelFor hash (deriveSecretFor hash exporterMasterSecret label emptyHash) "exporter" contextHash length).size = length := by
+    simpa [beq_iff_eq] using hout
+  refine ⟨hsec', hlbl, hempty', hctx', hlen, hout', ?_⟩
+  unfold Spec.exporter Spec.expandLabel Spec.expandRawLabel deriveSecretFor expandLabelFor
+  rw [hi.expand_eq, hi.expand_eq, hi.hashLen_eq, hkdfLabel_encode, hkdfLabel_encode]
+  rfl
+
 end KeySchedule
 end TLS13

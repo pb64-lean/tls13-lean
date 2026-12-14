@@ -87,8 +87,11 @@ def render : Phase → String
 
 end Phase
 
-/-- Errors are protocol-fatal: the caller must discard the state supplied to
-the operation that returned the error. -/
+/-- Protocol and handshake errors are fatal: the caller must discard the state
+supplied to the operation that returned the error (after optionally sealing a
+fatal alert from `Failure.state`). Local read-only exporter query errors from
+`exportKeyingMaterial` (`invalidExporterRequest`, `notConnected`,
+`connectionClosed`) do not mutate or invalidate an open connection. -/
 inductive Error where
   | invalidEntropy (field : String) (expected actual : Nat)
   | invalidPrivateKey (group : Handshake.NamedGroup)
@@ -689,30 +692,48 @@ def completeServerHandshake (state : State) (message : Handshake.Message) :
     sendingKeyUpdates := 0
   }, wireBytes)
 
-/-- RFC 8446 §7.5 exporter: `length` bytes of
+/-- RFC 8446 §7.5 / RFC 9846 §7.5 exporter: `length` bytes of
 `TLS-Exporter(label, context, length)` for an established connection, under the
 hash of the negotiated cipher suite. With the default empty `context` this
 equals OpenSSL's
 `SSL_export_keying_material(ssl, out, length, label, strlen(label), NULL, 0, 0)`.
-`label` is at most 249 bytes (so that `"tls13 " ++ label` fits its one-byte
-length) and `length` at most 255 times the hash length, HKDF-Expand's limit. -/
+
+`label` must be 1..249 printable ASCII bytes (so `"tls13 " ++ label` satisfies
+RFC 8446 §7.1 `opaque label<7..255>` and contains no NUL bytes), `context` at
+most `2^32 - 1` bytes (the native SHA-2 length bound), and `length` at most
+`255 * Hash.length` (HKDF-Expand's RFC 5869 limit). Available while established
+(including across `KeyUpdate` and half-close); unavailable once both directions
+have closed or after `sealFatalAlert`. Note that exporting does not imply peer
+trust when `Config.peerAuth` was `none`. -/
 def exportKeyingMaterial (state : State) (label : String) (length : Nat)
     (context : ByteArray := ByteArray.empty) : Except Error ByteArray := do
   unless state.connected do
     throw (.notConnected state.phase)
+  if state.closed then
+    throw .connectionClosed
   let some exporterMasterSecret := state.exporterMasterSecret?
-    | throw (.internalState "established connection has no exporter master secret")
+    | if state.localClosed then
+        throw .connectionClosed
+      else
+        throw (.internalState "established connection has no exporter master secret")
   let hash := state.suite.hash
-  unless label.toUTF8.size ≤ 249 do
-    throw (.invalidExporterRequest s!"label is {label.toUTF8.size} bytes (maximum 249)")
-  unless length ≤ 255 * hash.length do
+  unless context.size ≤ UInt32.size - 1 do
     throw (.invalidExporterRequest
-      s!"length {length} exceeds HKDF-Expand's {255 * hash.length} bytes")
-  pure (TLS13.KeySchedule.exporterFor hash exporterMasterSecret label
-    (emptyTranscriptHash hash) (hash.digest context) length)
+      s!"context is {context.size} bytes (maximum {UInt32.size - 1})")
+  unless TLS13.KeySchedule.validExporterLabel label do
+    throw (.invalidExporterRequest
+      s!"label must be 1..{TLS13.KeySchedule.maxExporterLabelBytes} printable ASCII bytes")
+  unless length ≤ TLS13.KeySchedule.maxExporterLength hash do
+    throw (.invalidExporterRequest
+      s!"length {length} exceeds HKDF-Expand's {TLS13.KeySchedule.maxExporterLength hash} bytes")
+  match TLS13.KeySchedule.exporterFor hash exporterMasterSecret label
+      (emptyTranscriptHash hash) (hash.digest context) length with
+  | .ok out => pure out
+  | .error message => throw (.internalState message)
 
 /-- Seal a fatal, level-2 TLS alert under the current write traffic keys.
-Callers must discard the connection after sending the returned bytes. -/
+Callers must discard the connection after sending the returned bytes; the
+retained exporter master secret is cleared immediately. -/
 def sealFatalAlert (state : State) (description : UInt8) :
     Except Error Output := do
   if state.localClosed then
@@ -722,7 +743,12 @@ def sealFatalAlert (state : State) (description : UInt8) :
   let (writeKeys, wireBytes) ←
     liftRecord (Record.«seal» writeKeys .alert fragment)
   pure {
-    state := { state with writeKeys? := some writeKeys, localClosed := true }
+    state := {
+      state with
+      writeKeys? := some writeKeys
+      exporterMasterSecret? := none
+      localClosed := true
+    }
     wireBytes
   }
 
@@ -966,7 +992,12 @@ private def emitCloseNotify (state : State) : Except Error (State × ByteArray) 
     let writeKeys ← requireWriteKeys state
     let alert := (ByteArray.empty.push 1).push 0
     let (writeKeys, wireBytes) ← liftRecord (Record.«seal» writeKeys .alert alert)
-    pure ({ state with writeKeys? := some writeKeys, localClosed := true }, wireBytes)
+    pure ({
+      state with
+      writeKeys? := some writeKeys
+      exporterMasterSecret? := if state.peerClosed then none else state.exporterMasterSecret?
+      localClosed := true
+    }, wireBytes)
 
 private def processAlert (state : State) (fragment : ByteArray) (duringHandshake : Bool) :
     Except Error (State × ByteArray) := do
@@ -979,8 +1010,13 @@ private def processAlert (state : State) (fragment : ByteArray) (duringHandshake
       throw .peerClosedDuringHandshake
     else
       -- close_notify closes only the peer's write direction; it does not
-      -- require an immediate reciprocal close in TLS 1.3.
-      pure ({ state with peerClosed := true }, ByteArray.empty)
+      -- require an immediate reciprocal close in TLS 1.3. Once both
+      -- directions are closed, drop the exporter master secret.
+      pure ({
+        state with
+        exporterMasterSecret? := if state.localClosed then none else state.exporterMasterSecret?
+        peerClosed := true
+      }, ByteArray.empty)
   else if description == 90 then
     -- user_canceled is informational and must be followed by close_notify.
     pure (state, ByteArray.empty)

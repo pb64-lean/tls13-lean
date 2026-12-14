@@ -100,6 +100,8 @@ inductive Label where
   | finished
   /-- §7.2, the successor of an application traffic secret. -/
   | trafficUpd
+  /-- §7.5, the outer expansion label of `TLS-Exporter`. -/
+  | exporter
   deriving Repr, BEq, DecidableEq, Inhabited
 
 /-- The exact label strings of RFC 8446. -/
@@ -119,6 +121,10 @@ inductive Label where
   | .iv => "iv"
   | .finished => "finished"
   | .trafficUpd => "traffic upd"
+  | .exporter => "exporter"
+
+/-- **The §7.5 outer exporter label is `"exporter"`.** -/
+theorem Label.exporter_text : Label.text .exporter = "exporter" := rfl
 
 /-- **The labels are RFC 8446's, spelled out.** A typo anywhere in `Label.text`
 fails this theorem, and every derivation below names a `Label` rather than a
@@ -218,6 +224,20 @@ The transcript hash is passed in; computing it is the state machine's job. -/
 @[expose] def deriveSecret (H : Hkdf) (secret : ByteArray) (label : Label)
     (transcriptHash : ByteArray) : ByteArray :=
   expandLabel H secret label transcriptHash H.hashLen
+
+/-- `HKDF-Expand-Label` with an application-supplied bare label byte string,
+as used by the inner `Derive-Secret` step of RFC 8446 §7.5 `TLS-Exporter`. -/
+@[expose] def expandRawLabel (H : Hkdf) (secret label context : ByteArray)
+    (length : Nat) : ByteArray :=
+  H.expand secret (HkdfLabel.encode ⟨length, label, context⟩) length
+
+/-- RFC 8446 §7.5 `TLS-Exporter(label, context_value, key_length)`:
+`HKDF-Expand-Label(Derive-Secret(exporter_master_secret, label, ""),
+"exporter", Hash(context_value), key_length)`. -/
+@[expose] def exporter (H : Hkdf) (exporterMasterSecret label emptyHash contextHash : ByteArray)
+    (length : Nat) : ByteArray :=
+  expandLabel H (expandRawLabel H exporterMasterSecret label emptyHash H.hashLen)
+    .exporter contextHash length
 
 /-! ## The §7.1 diagram, as data -/
 

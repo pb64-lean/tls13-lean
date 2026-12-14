@@ -2254,6 +2254,107 @@ theorem completeServerHandshake_exporterMasterSecret {H : Spec.Hkdf}
     cases h
     exact congrArg some hexp
 
+/-- **Client exporter derivation refines RFC 8446 §7.5**: a successful
+`exportKeyingMaterial` call only occurs on an open established connection,
+checks context/label/length bounds, returns `length` bytes, and computes
+`Spec.exporter` from the connection's stored exporter master secret under the
+negotiated cipher suite's hash. -/
+theorem exportKeyingMaterial_spec {H : Spec.Hkdf}
+    {state : State} (hi : ImplementsFor state.suite.hash H)
+    {label : String} {length : Nat} {context out : ByteArray}
+    (h : exportKeyingMaterial state label length context = .ok out) :
+    state.phase = .connected ∧
+    state.closed = false ∧
+    context.size ≤ UInt32.size - 1 ∧
+    TLS13.KeySchedule.validExporterLabel label = true ∧
+    length ≤ TLS13.KeySchedule.maxExporterLength state.suite.hash ∧
+    out.size = length ∧
+    ∃ secret, state.exporterMasterSecret? = some secret ∧
+      secret.size = state.suite.hash.length ∧
+      out = Spec.exporter H secret label.toUTF8
+        (state.suite.hash.digest ByteArray.empty) (state.suite.hash.digest context) length := by
+  unfold exportKeyingMaterial at h
+  simp only [Bind.bind, Except.bind, Pure.pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at h
+  split at h
+  case isFalse => cases h
+  rename_i hconn
+  split at h
+  case isTrue => cases h
+  rename_i hnotclosed
+  cases hexp : state.exporterMasterSecret? with
+  | none =>
+      rw [hexp] at h
+      simp only [] at h
+      split at h <;> cases h
+  | some secret =>
+      rw [hexp] at h
+      simp only [] at h
+      split at h
+      case isFalse => cases h
+      rename_i hctx
+      split at h
+      case isFalse => cases h
+      rename_i hlbl
+      split at h
+      case isFalse => cases h
+      rename_i hlen
+      split at h
+      · rename_i res hres
+        cases h
+        obtain ⟨hsec, hlbl', _, _, hlen', hout, heq⟩ := exporterFor_spec hi hres
+        have hphase : state.phase = .connected := by
+          unfold State.connected at hconn
+          cases hp : state.phase <;> rw [hp] at hconn <;>
+            first | rfl | exact absurd hconn (by decide)
+        have hclosed : state.closed = false := Bool.eq_false_iff.mpr hnotclosed
+        refine ⟨hphase, hclosed, hctx, hlbl', hlen', hout, secret, rfl, hsec, ?_⟩
+        simpa [emptyTranscriptHash] using heq
+      · cases h
+
+/-- Sealing a fatal alert clears the retained exporter master secret. -/
+theorem sealFatalAlert_clears_exporterMasterSecret {state : State} {description : UInt8}
+    {out : Output} (h : sealFatalAlert state description = .ok out) :
+    out.state.exporterMasterSecret? = none := by
+  unfold sealFatalAlert at h
+  simp only [pure_bind] at h
+  split at h
+  · cases h
+  · obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+    obtain ⟨⟨_, _⟩, _, h⟩ := except_bind_ok_inv h
+    cases h
+    rfl
+
+private theorem sendKeyUpdateResponse_exporterMasterSecret {state next : State}
+    {wire : ByteArray} (h : sendKeyUpdateResponse state = .ok (next, wire)) :
+    next.exporterMasterSecret? = state.exporterMasterSecret? := by
+  unfold sendKeyUpdateResponse at h
+  split at h
+  · obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+    obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+    obtain ⟨⟨_, _⟩, _, h⟩ := except_bind_ok_inv h
+    obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+    cases h
+    rfl
+  · cases h
+    rfl
+
+/-- Post-handshake `KeyUpdate` leaves the connection's exporter master secret
+unchanged (RFC 8446 §7.2 / §7.5). -/
+theorem acceptKeyUpdate_exporterMasterSecret {state next : State}
+    {message : Handshake.Message} {wire : ByteArray}
+    (h : acceptKeyUpdate state message = .ok (next, wire)) :
+    next.exporterMasterSecret? = state.exporterMasterSecret? := by
+  unfold acceptKeyUpdate at h
+  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+  split at h
+  · cases h; rfl
+  · simp only [] at h
+    split at h
+    · cases h; rfl
+    · rw [sendKeyUpdateResponse_exporterMasterSecret h]
+
 private theorem sendKeyUpdateResponse_handshakeSecret {state next : State}
     {wire : ByteArray} (h : sendKeyUpdateResponse state = .ok (next, wire)) :
     next.handshakeSecret? = state.handshakeSecret? := by
