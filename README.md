@@ -42,7 +42,21 @@ bazel test --define tls13_force_scalar=true //HaclStar:haclstar_assurance //Test
 bazel test //Test:external_interop_test --test_output=streamed
 ```
 
-`lakefile.lean` provides an IDE/LSP project model (`lake build HaclStar TLS13 Tls` / `lake serve`) matching `lean-toolchain` (`4.35.0`).
+### Optional Lake build
+
+`lakefile.lean` also builds and links the native code, so a Lake project can depend on tls13-lean without Bazel. It downloads the archives `MODULE.bazel` pins, checks the same SHA-256 hashes, and compiles the portable scalar configuration (no Vale assembly; BearSSL constant-time AES-GCM) with the system C compiler. It needs `curl`, `tar`, `sha256sum` or `shasum`, and `cc`. It does not run the assurance audits, which stay Bazel-only.
+
+```sh
+lake build        # HaclStar, TLS13, Tls and the native library
+lake test         # the 32 Test/BUILD.bazel tests, from the repository root
+```
+
+```lean
+-- In a downstream lakefile.lean
+require «tls13-lean» from git "https://github.com/pb64-lean/tls13-lean" @ "<commit>"
+```
+
+The toolchain is the one in `lean-toolchain` (`4.35.0`); `lake serve` gives the same IDE/LSP model as before.
 
 ### Using from Bazel (`MODULE.bazel`)
 
