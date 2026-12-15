@@ -38,10 +38,13 @@ private def names : IO Unit := do
   check (← need (PeerNames.matchEmail mailbox "\"a b\"@example.test")) "mailbox domain case"
   check (!(← need (PeerNames.matchEmail mailbox "\"A b\"@example.test"))) "mailbox local case"
   check ((PeerNames.mailbox? "a..b@example.test").isNone) "mailbox consecutive dot"
+  check ((PeerNames.mailbox? "user@").isNone) "mailbox missing domain"
   check (← need (PeerNames.matchURI "https://client.example.test:8443/path" ".example.test")) "URI host with port"
-  check (← need (PeerNames.matchURI "//client.example.test/path" ".example.test")) "relative authority URI"
+  check (← need (PeerNames.matchURI "//client.example.test/path" ".example.test" (strictURI := false)))
+    "Go relative authority URI"
   check (errorIs (PeerNames.matchURI "urn:client:read" ".example.test")
     "URI with empty host (\"urn:client:read\") cannot be matched against constraints") "opaque constrained URI"
+  check (!(PeerNames.matchURI "https://:443/x" ".example.test").isOk) "port without URI host"
   check (errorIs (PeerNames.matchURI "https://127.0.0.1/x" ".example.test")
     "URI with IP (\"https://127.0.0.1/x\") cannot be matched against constraints") "IP constrained URI"
   check ((PeerNames.parseURI "https://host.test/%zz").isOk == false) "malformed URI path escape"
@@ -62,9 +65,10 @@ private def names : IO Unit := do
     "URI with IP (\"https://[::1]:443/x\") cannot be matched against constraints") "IPv6 port constraint"
   check (errorIs (PeerNames.matchURI "https://[fe80::1%25en0]:443/x" ".example.test")
     "URI with IP (\"https://[fe80::1%25en0]:443/x\") cannot be matched against constraints") "IPv6 zone port constraint"
-  check (errorIs (PeerNames.matchURI "https://%ff.test/x" ".example.test")
+  check (errorIs (PeerNames.matchURI "https://%ff.test/x" ".example.test" (strictURI := false))
     "x509: internal error: cannot parse domain \"\\xff.test\"") "invalid UTF8 domain diagnostic"
-  check (← need (PeerNames.matchURI "https://%ff.test/x" "")) "empty URI constraint precedes domain syntax"
+  check (← need (PeerNames.matchURI "https://%ff.test/x" "" (strictURI := false)))
+    "Go empty URI constraint precedes domain syntax"
   check (errorIs (PeerNames.matchURI "urn:client:read" "")
     "URI with empty host (\"urn:client:read\") cannot be matched against constraints") "empty URI constraint still requires host"
   check (errorIs (PeerNames.matchURI "https://127.0.0.1/x" "")
@@ -101,6 +105,55 @@ private def names : IO Unit := do
   check (errorIs (PeerTrust.Names.checkOne 250000 "DNS name" "a" #["a"] #[] id (fun _ => .ok true)) "x509: unknown error") "constraint comparison bound"
   check ((← need (PeerTrust.Names.checkOne 249999 "DNS name" "a" #["a"] #[] id (fun _ => .ok true))) == 250000) "constraint exact comparison limit"
 
+private def nameConstraints : IO Unit := do
+  -- RFC 5280 §4.2.1.10 treats a bare URI/email host more narrowly than DNS.
+  check (← need (PeerNames.matchDomain "sub.example.test" "example.test")) "DNS descendants"
+  for (host, exact, descendant) in #[("EXAMPLE.test", true, false),
+      ("a.example.test", false, true), ("b.a.example.test", false, true),
+      ("badexample.test", false, false)] do
+    let uri := s!"https://user@{host}:443/svc"
+    let some mailbox := PeerNames.mailbox? s!"user@{host}" | throw (IO.userError "mailbox")
+    for (constraint, expected) in #[("example.test", exact), (".example.test", descendant)] do
+      check ((← need (PeerNames.matchURI uri constraint)) == expected) s!"URI {host} / {constraint}"
+      check ((← need (PeerNames.matchEmail mailbox constraint)) == expected) s!"email {host} / {constraint}"
+
+  -- A GeneralSubtree has one base and only the default minimum of zero.
+  let subtree := fun (fields : ByteArray) =>
+    let n := fields.size
+    PeerNames.parseConstraints (ByteArray.mk #[48, UInt8.ofNat (n+7), 160, UInt8.ofNat (n+5),
+      48, UInt8.ofNat (n+3), 130, 1, 97] ++ fields)
+  check (subtree .empty).isOk "omitted minimum"
+  check (subtree ⟨#[128,1,0]⟩).isOk "minimum zero"
+  for fields in #[#[128,1,1], #[128,2,0,0], #[129,1,0], #[128,1,0,129,1,1], #[128,1,0,128,1,0]] do
+    check (!(subtree ⟨fields⟩).isOk) "invalid minimum, maximum or duplicate field"
+
+  let blank : Certificate := default
+  let email : NameAttribute := {
+    oid := {arcs := #[1,2,840,113549,1,9,1]}
+    value := {
+      tag := {tagClass := .universal, constructed := false, number := 22}
+      contents := "user@sub.example.test".toUTF8
+      encoded := .empty
+      offset := 0
+      headerSize := 0}
+    text := some "user@sub.example.test"}
+  let subject := {blank.tbsCertificate.subject with
+    encoded := "rollover".toUTF8
+    rdns := #[{attributes := #[email]}]}
+  let rollover := {blank with tbsCertificate := {blank.tbsCertificate with subject, issuer := subject}}
+  let intermediate := {rollover with tbsCertificate := {rollover.tbsCertificate with issuer := default}}
+  let issuer := fun (permitted excluded : Array String) =>
+    {blank with tbsCertificate := {blank.tbsCertificate with extensions :=
+      {nameConstraints := some {
+        permitted := {emails := permitted}, excluded := {emails := excluded}}}}}
+  let exact := issuer #["example.test"] #[]
+  check (!(NameConstraints.check (issuer #[""] #[]) #[rollover]).isOk) "strict empty email constraint"
+  check (!(PeerTrust.Names.check exact #[rollover]).isOk) "self-issued leaf must satisfy DN email constraint"
+  check (PeerTrust.Names.check (issuer #[".example.test"] #[]) #[rollover]).isOk "DN email subdomain"
+  check (!(PeerTrust.Names.check (issuer #[] #[".example.test"]) #[rollover]).isOk) "excluded DN email"
+  check (PeerTrust.Names.check exact #[blank, rollover]).isOk "self-issued intermediate exempt"
+  check (!(PeerTrust.Names.check exact #[blank, intermediate]).isOk) "non-self-issued intermediate checked"
+
 private def time : IO Unit := do
   check (PeerTrust.formatTime 0 == "1970-01-01T00:00:00Z") "epoch format"
   check (PeerTrust.formatTime (-1) == "1969-12-31T23:59:59Z") "negative fractional format"
@@ -116,6 +169,28 @@ private def time : IO Unit := do
   let old ← need (Time.parsePeer (utc "500101000000Z"))
   check (old.year == 1950) "source UTCTime pivot"
 
+private def pssIssuer : IO Unit := do
+  let root ← readCert (← resolveFixture "Test/Fixtures/Identity") "root"
+  let pem ← IO.FS.readFile (← resolveFixture "Test/Fixtures/PKIX/pss-issuer.pem")
+  let #[issuerDER, leafDER] ← need (PEM.decodeCertificates pem)
+    | throw (IO.userError "expected a PSS issuer and leaf")
+  let issuer ← need (Certificate.decodePeer issuerDER)
+  let leaf ← need (Certificate.decodePeer leafDER)
+  let spki := issuer.tbsCertificate.subjectPublicKeyInfo
+  check (spki.algorithm.oid == OID.rsassaPss && (spki.key matches .rsa _))
+    "peer decodes PSS-only CA key"
+  let now := (← need (Time.ofComponents 2027 1 1 0 0 0)).unixSeconds * 1000000000
+  let path ← need (PeerTrust.verify leaf #[issuer] #[root] now)
+  check (path == #[leaf, issuer, root]) "signed path through PSS-only CA"
+
+  -- This issuer ends its PSS parameters with an explicit salt length of 48.
+  -- Check the leaf signature directly so the changed CA signature is irrelevant.
+  let some params := spki.algorithm.parameters | throw (IO.userError "missing PSS restrictions")
+  let salt := params.offset + params.encoded.size - 1
+  check (issuerDER.get! salt == 48) "PSS issuer salt encoding"
+  let stronger ← need (Certificate.decodePeer (issuerDER.set! salt 49))
+  check (!(PeerTrust.checkIssuer leaf stronger).isOk) "PSS issuer enforces minimum salt"
+
 private def trust (base : String) : IO Unit := do
   let root ← readCert base "valid-root"
   let intermediate ← readCert base "valid-intermediate"
@@ -128,6 +203,9 @@ private def trust (base : String) : IO Unit := do
   let uriPath ← need (PeerTrust.verify uriLeaf #[] #[uriRoot] now)
   check (uriPath.map (·.tbsCertificate.serialNumber) == #[0x5501,0x5500])
     "Go empty URI constraint permits percent-decoded non-UTF8 host in a signed path"
+  let .error (.nameConstraints 0x5500 _) :=
+      Chain.validate (now / 1000000000) uriLeaf #[] {anchors := #[uriRoot]} (purpose := .clientAuth)
+    | throw (IO.userError "strict validation must reject the empty URI constraint")
   check (errorIs (PeerTrust.verify leaf #[intermediate] #[] now)
     "x509: certificate signed by unknown authority") "unknown authority exact error"
   let expired ← readCert base "expired-leaf"
@@ -173,6 +251,8 @@ private def trust (base : String) : IO Unit := do
 
 def main (args : List String) : IO Unit := do
   names
+  nameConstraints
   time
+  pssIssuer
   trust (args.headD (← resolveFixture "Test/Fixtures/Chain"))
   IO.println "PeerTrust: paths, receiving names, signatures, constraints, EKU and time gates passed"

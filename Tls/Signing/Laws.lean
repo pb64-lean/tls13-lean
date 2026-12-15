@@ -208,7 +208,9 @@ theorem scheme_exact (scheme : Scheme) :
     (scheme = .rsaPssRsaeSha256 ∧ scheme.code = 0x0804 ∧ scheme.signatureScheme = .rsaPSSSha256 32) ∨
     (scheme = .rsaPssRsaeSha384 ∧ scheme.code = 0x0805 ∧ scheme.signatureScheme = .rsaPSSSha384 48) ∨
     (scheme = .rsaPssRsaeSha512 ∧ scheme.code = 0x0806 ∧ scheme.signatureScheme = .rsaPSSSha512 64) ∨
-    (scheme = .rsaPssPssSha256 ∧ scheme.code = 0x0809 ∧ scheme.signatureScheme = .rsaPSSSha256 32) := by
+    (scheme = .rsaPssPssSha256 ∧ scheme.code = 0x0809 ∧ scheme.signatureScheme = .rsaPSSSha256 32) ∨
+    (scheme = .rsaPssPssSha384 ∧ scheme.code = 0x080a ∧ scheme.signatureScheme = .rsaPSSSha384 48) ∨
+    (scheme = .rsaPssPssSha512 ∧ scheme.code = 0x080b ∧ scheme.signatureScheme = .rsaPSSSha512 64) := by
   cases scheme <;> simp [TLS13.X509.Signature.CertificateVerifyScheme.code,
     TLS13.X509.Signature.CertificateVerifyScheme.signatureScheme]
 
@@ -218,29 +220,7 @@ theorem selectScheme_offered {key : Key} {offers : Array UInt16} {scheme : Schem
     offers.contains scheme.code = true := by
   have decoded_code {code : UInt16} {value : Scheme}
       (decoded : schemeOfCode? code = some value) : value.code = code := by
-    unfold schemeOfCode? at decoded
-    split at decoded
-    · cases decoded; simpa only [TLS13.X509.Signature.CertificateVerifyScheme.code] using
-        (eq_of_beq ‹(code == 0x0807) = true›).symm
-    split at decoded
-    · cases decoded; simpa only [TLS13.X509.Signature.CertificateVerifyScheme.code] using
-        (eq_of_beq ‹(code == 0x0403) = true›).symm
-    split at decoded
-    · cases decoded; simpa only [TLS13.X509.Signature.CertificateVerifyScheme.code] using
-        (eq_of_beq ‹(code == 0x0503) = true›).symm
-    split at decoded
-    · cases decoded; simpa only [TLS13.X509.Signature.CertificateVerifyScheme.code] using
-        (eq_of_beq ‹(code == 0x0603) = true›).symm
-    split at decoded
-    · cases decoded; simpa only [TLS13.X509.Signature.CertificateVerifyScheme.code] using
-        (eq_of_beq ‹(code == 0x0804) = true›).symm
-    split at decoded
-    · cases decoded; simpa only [TLS13.X509.Signature.CertificateVerifyScheme.code] using
-        (eq_of_beq ‹(code == 0x0805) = true›).symm
-    split at decoded
-    · cases decoded; simpa only [TLS13.X509.Signature.CertificateVerifyScheme.code] using
-        (eq_of_beq ‹(code == 0x0806) = true›).symm
-    · cases decoded
+    exact eq_of_beq (List.find?_some (p := fun scheme : Scheme => scheme.code == code) decoded)
   obtain ⟨code, member, chosen⟩ := List.exists_of_findSome?_eq_some selected
   obtain ⟨value, decoded, chosen⟩ := Option.bind_eq_some_iff.mp chosen
   split at chosen

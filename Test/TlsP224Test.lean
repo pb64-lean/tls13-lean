@@ -40,7 +40,8 @@ private def loadPoint (directory : System.FilePath) (name : String) (value : UIn
 
 private def allSchemes : List Signing.Scheme := [
   .ed25519, .ecdsaSecp256r1Sha256, .ecdsaSecp384r1Sha384, .ecdsaSecp521r1Sha512,
-  .rsaPssRsaeSha256, .rsaPssRsaeSha384, .rsaPssRsaeSha512, .rsaPssPssSha256]
+  .rsaPssRsaeSha256, .rsaPssRsaeSha384, .rsaPssRsaeSha512, .rsaPssPssSha256,
+  .rsaPssPssSha384, .rsaPssPssSha512]
 
 private def replacePoint (certificate point replacement : ByteArray) : IO ByteArray := do
   check (point.size == replacement.size && !point.isEmpty) "mutation width"

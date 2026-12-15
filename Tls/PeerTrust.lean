@@ -90,44 +90,20 @@ private def checkCandidate (candidate : Certificate) (isRoot : Bool)
   match candidate.tbsCertificate.extensions.basicConstraints with
   | some constraints =>
     match constraints.value.pathLenConstraint with
-    | some limit => if path.size - 1 > limit then
+    | some limit =>
+      if Chain.intermediateCAsBelow path > limit then
         throw "x509: too many intermediates for path length constraint"
     | none => pure ()
   | none => pure ()
 
-private def extension? (certificate : Certificate) (oid : OID) : Option RawExtension :=
-  (certificate.tbsCertificate.extensions.peerRaw ++ certificate.tbsCertificate.extensions.unhandled).find?
-    (fun extension => extension.oid == oid)
-
-private def keyID (certificate : Certificate) (authority : Bool) : ByteArray :=
-  let oid := if authority then OID.authorityKeyIdentifier else OID.subjectKeyIdentifier
-  match extension? certificate oid with
-  | none => .empty
-  | some extension =>
-    match ({bytes := extension.valueDER} : DER.Reader).readTLV with
-    | .error _ => .empty
-    | .ok (value, _) =>
-      if !authority then value.contents else
-      match value.reader.readTLV with
-      | .ok (field, _) => if field.tag == {tagClass := .contextSpecific, constructed := false, number := 0}
-          then field.contents else .empty
-      | .error _ => .empty
-
 private def potentialParents (child : Certificate) (pool : Array Certificate) : Array Certificate := Id.run do
-  let mut same := #[]
-  let mut one := #[]
-  let mut different := #[]
+  let mut result := #[]
   let mut seen : Array ByteArray := #[]
-  let authority := keyID child true
-  for candidate in pool do
+  for candidate in Chain.rankedIssuers child pool do
     if seen.contains candidate.encoded then continue
     seen := seen.push candidate.encoded
-    if candidate.tbsCertificate.subject.encoded != child.tbsCertificate.issuer.encoded then continue
-    let subject := keyID candidate false
-    if subject == authority then same := same.push candidate
-    else if subject.isEmpty || authority.isEmpty then one := one.push candidate
-    else different := different.push candidate
-  return same ++ one ++ different
+    result := result.push candidate
+  return result
 
 private def sanValue (certificate : Certificate) : Option ByteArray :=
   match certificate.tbsCertificate.extensions.subjectAltName with

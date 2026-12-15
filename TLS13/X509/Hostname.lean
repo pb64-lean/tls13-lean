@@ -1,6 +1,6 @@
 module
 
-public import Std.Net.Addr
+public import TLS13.X509.PeerIP
 public import TLS13.X509.Certificate
 
 set_option backward.do.legacy true
@@ -8,7 +8,7 @@ set_option backward.do.legacy true
 public section
 
 /-!
-Pure server-name verification for PostgreSQL's `sslmode=verify-full`.
+SAN-only server-name verification with explicit libpq compatibility.
 
 DNS identities are ASCII case-insensitive and support only a whole leftmost
 wildcard label. Internationalized names are not converted: callers must pass
@@ -19,6 +19,13 @@ and compared only with subjectAltName iPAddress values.
 namespace TLS13
 namespace X509
 namespace Hostname
+
+/-- The TLS default is SAN-only. Select libpq explicitly for legacy IPv4
+spellings and DNS Common Name fallback when there is no SAN extension. -/
+inductive HostnameProfile where
+  | strict
+  | libpq
+  deriving Repr, BEq, DecidableEq, Inhabited
 
 inductive Failure where
   | invalidHost
@@ -186,24 +193,21 @@ private def parseIPv4 (host : String) : Option ByteArray := do
     | _ => none
   pure (uint32Bytes value)
 
-private def parseIPv6 (host : String) : Option ByteArray := do
-  -- Std's parser accepts zone suffixes, but X.509 iPAddress contains only an
-  -- address. Reject zones instead of silently discarding identity-bearing
-  -- input.
-  if host.toUTF8.data.any (· == 0x25) then
-    none
-  else
-    let address ← Std.Net.IPv6Addr.ofString host
-    let mut result := ByteArray.empty
-    for segment in address.segments.toArray do
-      result := result.push (UInt8.ofNat (segment.toNat >>> 8))
-      result := result.push (UInt8.ofNat segment.toNat)
-    pure result
+/-- Only canonical dotted-decimal IPv4 and RFC 4291 IPv6 are reference
+addresses. A zone identifier cannot be represented in an iPAddress SAN. -/
+def parseStrictIPLiteral (host : String) : Option ByteArray := do
+  let address ← (PeerIP.parseAddr host.toUTF8).toOption
+  guard address.zone.isEmpty
+  pure address.bytes
 
-/-- Parse an IPv4 or IPv6 literal into network-order bytes. IPv4 follows
-libpq's deliberate `inet_aton` compatibility; IPv6 follows `inet_pton`. -/
+/-- The broader classifier is also used to keep all IP spellings out of SNI. -/
 def parseIPLiteral (host : String) : Option ByteArray :=
-  (parseIPv4 host).orElse fun _ => parseIPv6 host
+  (parseIPv4 host).orElse fun _ => parseStrictIPLiteral host
+
+private def profileIP (profile : HostnameProfile) (host : String) : Option ByteArray :=
+  match profile with
+  | .strict => parseStrictIPLiteral host
+  | .libpq => parseIPLiteral host
 
 private def validateHost (host : String) : Except Failure String := do
   if host.isEmpty then
@@ -228,6 +232,10 @@ private def normalizeDNSHost (host : String) : Except Failure String := do
 
 private def validDNSReference (host : String) : Bool := Id.run do
   let raw := host.toUTF8
+  -- Never reinterpret an ambiguous numeric address as a DNS name, even if
+  -- the certificate contains its literal spelling as a dNSName.
+  if (parseIPv4 host).isSome || raw.data.all (fun b => b == 46 || (48 ≤ b && b ≤ 57)) then
+    return false
   if raw.isEmpty || raw.get! 0 == 0x2e ||
       raw.get! (raw.size - 1) == 0x2e then
     return false
@@ -246,16 +254,10 @@ private def validDNSReference (host : String) : Bool := Id.run do
       previousDot := false
   return true
 
-/-- Verify `host` against the leaf certificate using libpq-style identity
-rules tightened to modern SAN semantics.
-
-IP literals match only SAN iPAddress bytes. DNS names use only SAN dNSName
-when the SAN extension is present at all; Common Name fallback is permitted
-only when the certificate has no SAN extension. -/
-def verifyHostname (host : String) (leaf : Certificate) :
+private def verify (profile : HostnameProfile) (host : String) (leaf : Certificate) :
     Except Failure Unit := do
   let host ← validateHost host
-  match parseIPLiteral host with
+  match profileIP profile host with
   | some address =>
     let addresses :=
       match leaf.tbsCertificate.extensions.subjectAltName with
@@ -272,10 +274,21 @@ def verifyHostname (host : String) (leaf : Certificate) :
       unless san.value.dnsNames.any (dnsNameMatches · host) do
         throw .dnsSubjectAltNameMismatch
     | none =>
+      if profile == .strict then throw .dnsSubjectAltNameMismatch
       let some commonName := leaf.tbsCertificate.subject.commonNames[0]?
         | throw .commonNameMissing
       unless dnsNameMatches commonName host do
         throw .commonNameMismatch
+
+/-- Verify a DNS or IP reference exclusively against the corresponding SAN
+type. The typed failure is retained for callers that distinguish errors. -/
+def verifyHostname (host : String) (leaf : Certificate) : Except Failure Unit :=
+  verify .strict host leaf
+
+/-- Explicit compatibility switch. IP references always require iPAddress SAN. -/
+def verifyHostnameWithProfile (profile : HostnameProfile) (host : String)
+    (leaf : Certificate) : Except String Unit :=
+  (verify profile host leaf).mapError Failure.render
 
 end Hostname
 end X509

@@ -66,6 +66,9 @@ structure Config where
   /-- Optional immutable client credentials; sent only after CertificateRequest.
   Capture an IdentityStore snapshot once before `start` to support rotation. -/
   identity : Option Identity := none
+  /-- Per-connection signing inputs, independent of the ECDHE private key.
+  Supply a fresh scalar for ECDSA or salt pool and blinding for RSA. -/
+  clientSigningEntropy : Signing.Entropy := {}
   /-- Required with client credentials: verify the server before disclosing a
   client certificate. Also usable without mTLS for in-engine verification. -/
   peerAuth : Option PeerAuthPolicy := none
@@ -243,9 +246,10 @@ structure State where
   /-- ALPN protocol IDs advertised by this connection's ClientHello. -/
   offeredAlpnProtocols : Array String := #[]
   identity : Option Identity := none
+  clientSigningEntropy : Signing.Entropy := {}
   peerAuth : Option PeerAuthPolicy := none
   certificateRequested : Bool := false
-  clientSignaturePermitted : Bool := false
+  clientSignatureAlgorithms : Array UInt16 := #[]
   handshakeSecret? : Option ByteArray := none
   clientHandshakeTrafficSecret? : Option ByteArray := none
   serverHandshakeTrafficSecret? : Option ByteArray := none
@@ -262,6 +266,9 @@ structure State where
   handshake bytes and retained in wire order (leaf first). Post-handshake
   verification policy consumes these values without decoding DER again. -/
   peerCertificates : Array TLS13.X509.Certificate := #[]
+  /-- The path selected by the configured trust and hostname checks. Available
+  only after authenticating the server Finished. -/
+  verifiedPeerChain? : Option TLS13.X509.Chain.VerifiedChain := none
   leafPublicKey? : Option TLS13.X509.SubjectPublicKeyInfo := none
   /-- The ALPN protocol the server selected, once EncryptedExtensions is seen. -/
   alpnSelected : Option String := none
@@ -359,24 +366,7 @@ private def decodeCertificate (der : ByteArray) :
 
 private def certificateVerifyScheme? (algorithm : UInt16) :
     Option TLS13.X509.Signature.CertificateVerifyScheme :=
-  if algorithm == Handshake.ecdsaSecp256r1Sha256 then
-    some .ecdsaSecp256r1Sha256
-  else if algorithm == Handshake.ecdsaSecp384r1Sha384 then
-    some .ecdsaSecp384r1Sha384
-  else if algorithm == Handshake.ecdsaSecp521r1Sha512 then
-    some .ecdsaSecp521r1Sha512
-  else if algorithm == Handshake.ed25519 then
-    some .ed25519
-  else if algorithm == Handshake.rsaPssRsaeSha256 then
-    some .rsaPssRsaeSha256
-  else if algorithm == Handshake.rsaPssRsaeSha384 then
-    some .rsaPssRsaeSha384
-  else if algorithm == Handshake.rsaPssRsaeSha512 then
-    some .rsaPssRsaeSha512
-  else if algorithm == Handshake.rsaPssPssSha256 then
-    some .rsaPssPssSha256
-  else
-    none
+  Signing.schemeOfCode? algorithm
 
 private theorem liftHandshake_ok {α : Type} {result : Except String α}
     {value : α} (h : liftHandshake result = .ok value) : result = .ok value := by
@@ -503,6 +493,7 @@ def start (config : Config) : Except Error Output := do
     offeredKeyShareGroups := config.initialKeyShareGroups.getD offer.supportedGroups
     offeredAlpnProtocols := config.alpnProtocols
     identity := config.identity
+    clientSigningEntropy := config.clientSigningEntropy
     peerAuth := config.peerAuth
   }
   pure { state, wireBytes }
@@ -685,6 +676,13 @@ private def feedPlaintextHandshake (state : State) (fragment : ByteArray) :
 private def appendTranscript (state : State) (message : Handshake.Message) : State :=
   { state with transcript := state.transcript ++ message.encoded }
 
+/-- Only send a certificate if its SPKI and key support a requested scheme. -/
+def State.clientCredential? (state : State) : Option (Identity × Signing.Scheme) := do
+  let identity ← state.identity
+  let offers := Signing.compatibleOffers identity.subjectPublicKeyInfo state.clientSignatureAlgorithms
+  let scheme ← Signing.selectScheme identity.signingKey offers
+  pure (identity, scheme)
+
 /-- Client authentication is signed only after the server Finished verifies.
 The returned bytes are part of the client Finished transcript, never the
 application-secret transcript (which ends at the server Finished). -/
@@ -692,20 +690,23 @@ private def clientAuthentication (state : State) (transcript : ByteArray) :
     Except Error ByteArray := do
   if !state.certificateRequested then
     return ByteArray.empty
-  let identity := if state.clientSignaturePermitted then state.identity else none
+  let credential := state.clientCredential?
   let certificate ← liftHandshake (Handshake.encodeClientCertificate
-    (identity.map (·.certificateChain) |>.getD #[]))
-  match identity with
+    (credential.map (·.1.certificateChain) |>.getD #[]))
+  match credential with
   | none => pure certificate.encoded
-  | some identity =>
+  | some (identity, scheme) =>
     let content ← liftHandshake (TLS13.X509.Signature.clientCertificateVerifyContent
       (state.suite.hash.digest (transcript ++ certificate.encoded)) state.suite.hash)
-    let signature := HaclStar.Signature.ed25519Sign identity.signingKey content
-    let verify ← liftHandshake (Handshake.encodeCertificateVerify Handshake.ed25519 signature)
+    let signature ← liftHandshake (Signing.sign identity.signingKey scheme content state.clientSigningEntropy)
+    let verify ← liftHandshake (Handshake.encodeCertificateVerify scheme.code signature)
     pure (certificate.encoded ++ verify.encoded)
 
-private def verifyServerIdentity (state : State) : Except Error Unit := do
-  if let some policy := state.peerAuth then
+private def verifyServerIdentity (state : State) :
+    Except Error (Option TLS13.X509.Chain.VerifiedChain) := do
+  match state.peerAuth with
+  | none => pure none
+  | some policy =>
     let some leaf := state.peerCertificates[0]?
       | throw (.badCertificate "missing peer certificate")
     let verified ← match TLS13.X509.Chain.validate policy.now leaf
@@ -714,7 +715,7 @@ private def verifyServerIdentity (state : State) : Except Error Unit := do
       | .ok verified => pure verified
       | .error _ => throw (.badCertificate "server trust or purpose verification failed")
     match TLS13.X509.Hostname.verifyHostname policy.hostname verified.leaf with
-    | .ok () => pure ()
+    | .ok () => pure (some verified)
     | .error _ => throw (.badCertificate "server hostname verification failed")
 
 private def sealClientFlight (keys : Record.TrafficKeys) (flight : ByteArray)
@@ -752,7 +753,7 @@ def completeServerHandshake (state : State) (message : Handshake.Message) :
   let serverApplicationKeys ← liftRecord (Record.deriveTrafficKeys serverApplicationSecret state.suite)
 
   let clientHandshakeSecret ← requireClientHandshakeTrafficSecret state
-  verifyServerIdentity state
+  let verifiedPeerChain? ← verifyServerIdentity state
   let authentication ← clientAuthentication state transcriptThroughServerFinished
   let clientVerifyData := finishedVerifyData clientHandshakeSecret
     (hash.digest (transcriptThroughServerFinished ++ authentication)) hash
@@ -793,9 +794,11 @@ def completeServerHandshake (state : State) (message : Handshake.Message) :
     clientHandshakeTrafficSecret? := none
     serverHandshakeTrafficSecret? := none
     identity := none
+    clientSigningEntropy := {}
     peerAuth := none
+    verifiedPeerChain?
     certificateRequested := false
-    clientSignaturePermitted := false
+    clientSignatureAlgorithms := #[]
     readKeys? := some serverApplicationKeys
     writeKeys? := some clientApplicationKeys
     exporterMasterSecret? := some exporterMasterSecret
@@ -1018,7 +1021,7 @@ def processHandshakeBuffer (state : State) :
           processHandshakeBuffer (appendTranscript { state' with
             phase := .waitingCertificate
             certificateRequested := true
-            clientSignaturePermitted := request.signatureAlgorithms.contains Handshake.ed25519
+            clientSignatureAlgorithms := request.signatureAlgorithms
           } message)
         else
           unless message.msgType == Handshake.certificateType do

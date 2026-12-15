@@ -1,7 +1,6 @@
 module
 
-public import TLS13.X509.Certificate
-public import TLS13.X509.PeerPolicies
+public import TLS13.X509.Chain
 
 set_option backward.do.legacy true
 public section
@@ -9,11 +8,9 @@ public section
 namespace Tls.PeerTrust.Policy
 open TLS13.X509
 
-def decode (certificate : Certificate) : Except String PeerPolicies.CertificateData := do
-  return {
-    data := ← PeerPolicies.parse (certificate.tbsCertificate.extensions.peerRaw.map fun extension =>
-      (extension.oid,extension.valueDER))
-    selfIssued := certificate.tbsCertificate.issuer.encoded == certificate.tbsCertificate.subject.encoded}
+/-- Both receiving and strict validation consume the parsed extension data. -/
+def decode (certificate : Certificate) : Except String PeerPolicies.CertificateData :=
+  .ok (Chain.policyInput certificate)
 
 def valid (chain : Array Certificate) : Except String Bool :=
   match chain.mapM decode with

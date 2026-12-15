@@ -51,8 +51,9 @@ def Sources.Origin (sources : Sources) (principal session : Nat)
       (registered.call.before.transcript ++ registered.call.finished.encoded) bytes ∧
     ∃ emission : Signing.ClientEmission registered.call.before
       (registered.call.before.transcript ++ registered.call.finished.encoded) bytes,
-    registered.principal = principal ∧ registered.session = session ∧ scheme = .ed25519 ∧
-    sources.keyPair (.ed25519 emission.identity.signingKey) key ∧
+    registered.principal = principal ∧ registered.session = session ∧
+    scheme = emission.scheme.signatureScheme ∧
+    sources.keyPair emission.identity.signingKey key ∧
     content = Role.signedContent .client
       ((registered.call.before.transcript ++ registered.call.finished.encoded) ++
         emission.certificate.encoded) registered.call.before.suite.hash ∧ signature = emission.signature) ∨
@@ -74,8 +75,8 @@ theorem Sources.client_signing_origin (sources : Sources) {registered : Register
       (registered.call.before.transcript ++ registered.call.finished.encoded) bytes)
     (emission : Signing.ClientEmission registered.call.before
       (registered.call.before.transcript ++ registered.call.finished.encoded) bytes)
-    {key : PublicKey} (keyPair : sources.keyPair (.ed25519 emission.identity.signingKey) key) :
-    sources.Origin registered.principal registered.session .ed25519 key
+    {key : PublicKey} (keyPair : sources.keyPair emission.identity.signingKey key) :
+    sources.Origin registered.principal registered.session emission.scheme.signatureScheme key
       (Role.signedContent .client
         ((registered.call.before.transcript ++ registered.call.finished.encoded) ++
           emission.certificate.encoded) registered.call.before.suite.hash) emission.signature :=
@@ -127,12 +128,14 @@ structure ClientIdentity {config : Client.Config} {state : Client.State}
     (authentication.parsed.extract 1 authentication.parsed.size)
     policy.trustStore 10 .serverAuth policy.requireExplicitPurpose verified
   hostname : Hostname.IdentityEvidence policy.hostname authentication.parsed[0]!
+  published : state.verifiedPeerChain? = some verified
 
 theorem client_policy_identity {config : Client.Config} {state : Client.State}
     (authentication : Client.PeerAuthentication config state) {policy : Client.PeerAuthPolicy}
     (configured : config.peerAuth = some policy) : Nonempty (ClientIdentity authentication policy) := by
-  obtain ⟨leaf, verified, selected, validated, hostname⟩ :=
-    authentication.policyAccepted policy configured
+  have published := authentication.published
+  rw [configured] at published
+  obtain ⟨leaf, verified, selected, validated, hostname, retained⟩ := published
   have nonempty := authentication.decoded_leaf.1
   have first : authentication.parsed[0]? = some authentication.parsed[0]! := by
     simp only [Array.getElem?_eq_getElem nonempty, getElem!_pos, nonempty]
@@ -141,7 +144,7 @@ theorem client_policy_identity {config : Client.Config} {state : Client.State}
   have path := Chain.validate_authenticated_path validated
   have sameLeaf := path.leaf_eq
   rw [sameLeaf] at hostname
-  exact ⟨⟨verified, path, Hostname.verifyHostname_identity hostname⟩⟩
+  exact ⟨⟨verified, path, Hostname.verifyHostname_identity hostname, retained⟩⟩
 
 /-- Peer origin includes the exact accepted transcript and the source
 endpoint's own signing operation. Signature encodings need not be identical. -/
@@ -228,9 +231,11 @@ structure Peer (config : Server.Config) (state : Server.State)
   path : Chain.ValidationEvidence policy.now leaf (certificates.extract 1 certificates.size)
     policy.trustStore 10 .clientAuth policy.requireExplicitPurpose verified
   signatureParsed : Handshake.parseCertificateVerify signatureMessage = .ok verify
-  signatureAlgorithm : verify.algorithm = Handshake.ed25519
+  scheme : Tls.Signing.Scheme
+  signatureAlgorithm : Tls.Signing.schemeOfCode? verify.algorithm = some scheme
+  signatureOffered : Handshake.clientCertificateVerifySchemes.contains verify.algorithm = true
   signatureChecked : Signature.verifyClientCertificateVerify leaf.tbsCertificate.subjectPublicKeyInfo
-    (signatureBefore.suite.hash.digest signatureBefore.transcript) verify.signature signatureBefore.suite.hash = true
+    (signatureBefore.suite.hash.digest signatureBefore.transcript) verify.signature signatureBefore.suite.hash scheme = true
   signatureSuite : signatureBefore.suite = certificateBefore.suite
   certificateTranscript : signatureBefore.transcript =
     certificateBefore.transcript ++ certificateMessage.encoded
@@ -238,12 +243,13 @@ structure Peer (config : Server.Config) (state : Server.State)
   finishedExpected : state.expectedClientFinished? = some (Server.finishedVerifyData secret
     (signatureBefore.suite.hash.digest (signatureBefore.transcript ++ signatureMessage.encoded)) signatureBefore.suite.hash)
   handshakeSecret : state.clientHandshakeSecret? = some secret
-  retainedCertificates : state.peerCertificates = certificates
+  retainedCertificates : state.pendingClientCertificates = certificates
+  retainedPath : state.pendingVerifiedChain? = some verified
 
 def Peer.query {config : Server.Config} {state : Server.State}
     {policy : Server.ClientAuthPolicy} (peer : Peer config state policy) : SignatureQuery where
   role := .client
-  scheme := .ed25519
+  scheme := peer.scheme.signatureScheme
   publicKey := peer.leaf.tbsCertificate.subjectPublicKeyInfo.key
   transcript := peer.signatureBefore.transcript
   signature := peer.verify.signature
@@ -251,7 +257,7 @@ def Peer.query {config : Server.Config} {state : Server.State}
 
 theorem Peer.accepted {config : Server.Config} {state : Server.State}
     {policy : Server.ClientAuthPolicy} (peer : Peer config state policy) : peer.query.Accepted :=
-  client_verification_checks_signed_content peer.leaf.tbsCertificate.subjectPublicKeyInfo
+  client_verification_checks_signed_content peer.scheme peer.leaf.tbsCertificate.subjectPublicKeyInfo
     peer.signatureBefore.transcript peer.verify.signature peer.signatureBefore.suite.hash peer.signatureChecked
 
 private theorem of_signature {config : Server.Config} {state signatureBefore signatureAfter : Server.State}
@@ -268,7 +274,7 @@ private theorem of_signature {config : Server.Config} {state signatureBefore sig
     (retained : view state = view signatureAfter)
     (configured : config.clientAuth = some policy) : Nonempty (Peer config state policy) := by
   cases checked with
-  | @checked verify leaf notVerified messageType parsed selected algorithm signature =>
+  | @checked verify leaf scheme notVerified messageType parsed selected algorithm offered signature =>
     obtain ⟨certificateBefore, certificateAfter, certificateMessage, certificateHistory,
       certificatePhase, notReceived, called, certificateCanonical, certificateView⟩ :=
       history.pending_certificate phase received notVerified
@@ -280,8 +286,8 @@ private theorem of_signature {config : Server.Config} {state signatureBefore sig
       subst_vars
       cases certificateResult with
       | empty messageType byteLimit certificateParsed countLimit empty optional =>
-        have verified := congrArg Server.State.clientCertificateVerified certificateView
-        change signatureBefore.clientCertificateVerified = true at verified
+        have verified := congrArg Server.State.clientAuthenticationComplete certificateView
+        change signatureBefore.clientAuthenticationComplete = true at verified
         rw [notVerified] at verified
         cases verified
       | @chain entries certificates verified messageType byteLimit certificateParsed countLimit
@@ -305,11 +311,15 @@ private theorem of_signature {config : Server.Config} {state signatureBefore sig
         have finishedTranscript := congrArg Server.State.transcript retained
         have finishedExpected := congrArg Server.State.expectedClientFinished? retained
         have handshakeSecret := congrArg Server.State.clientHandshakeSecret? retained
-        have peer := congrArg Server.State.peerCertificates retained
+        have peer := congrArg Server.State.pendingClientCertificates retained
+        have path := congrArg Server.State.pendingVerifiedChain? retained
+        have pathSelected := congrArg Server.State.pendingVerifiedChain? certificateView
         have finishedPending := congrArg Server.State.clientApplicationKeys? retained
         have certificatePending := congrArg Server.State.clientApplicationKeys? certificateView
         change state.clientHandshakeSecret? = signatureBefore.clientHandshakeSecret? at handshakeSecret
-        change state.peerCertificates = signatureBefore.pendingClientCertificates at peer
+        change state.pendingClientCertificates = signatureBefore.pendingClientCertificates at peer
+        change state.pendingVerifiedChain? = signatureBefore.pendingVerifiedChain? at path
+        change signatureBefore.pendingVerifiedChain? = some verified at pathSelected
         change state.clientApplicationKeys? = signatureBefore.clientApplicationKeys? at finishedPending
         change signatureBefore.clientApplicationKeys? = certificateBefore.clientApplicationKeys? at certificatePending
         exact ⟨{
@@ -324,13 +334,13 @@ private theorem of_signature {config : Server.Config} {state signatureBefore sig
           leafSelected := selected'
           path := Chain.validate_authenticated_path validated
           signatureParsed := parsed
-          signatureAlgorithm := eq_of_beq algorithm
+          scheme, signatureAlgorithm := algorithm, signatureOffered := offered
           signatureChecked := signature
           signatureSuite
           certificateTranscript := transcript
           finishedTranscript, finishedExpected
           handshakeSecret := handshakeSecret.trans secretPresent
-          retainedCertificates := peer.trans pending }⟩
+          retainedCertificates := peer.trans pending, retainedPath := path.trans pathSelected }⟩
     | signature selectedPolicy secret receivedBefore checked =>
       rw [notReceived] at receivedBefore
       cases receivedBefore
@@ -339,8 +349,8 @@ theorem classified_peer {config : Server.Config} {state : Server.State}
     {policy : Server.ClientAuthPolicy} (history : History (Server.start config) state)
     (phase : state.phase = .waitingClientFinished) (configured : config.clientAuth = some policy)
     (received : state.clientCertificateReceived = true)
-    (verified : state.clientCertificateVerified = true) :
-    (policy.required = false ∧ state.peerCertificates = #[]) ∨ Nonempty (Peer config state policy) := by
+    (verified : state.clientAuthenticationComplete = true) :
+    (policy.required = false ∧ state.pendingClientCertificates = #[]) ∨ Nonempty (Peer config state policy) := by
   obtain ⟨before, after, message, prior, beforePhase, called, canonical, retained⟩ :=
     history.verified_authentication phase received verified
   have sourcePolicy := prior.configured_policy (by rw [beforePhase]; decide)
@@ -351,12 +361,10 @@ theorem classified_peer {config : Server.Config} {state : Server.State}
     have pristine := prior.unreceived_fields notReceived
     cases checked with
     | empty messageType byteLimit parsed countLimit empty optional =>
-      have retainedPeer := congrArg Server.State.peerCertificates retained
-      change state.peerCertificates = before.peerCertificates at retainedPeer
-      exact .inl ⟨optional, retainedPeer.trans pristine.2.2⟩
+      exact .inl ⟨optional, congrArg Server.State.pendingClientCertificates retained⟩
     | chain messageType byteLimit parsed countLimit nonempty decoded compatible validated =>
-      have retainedVerified := congrArg Server.State.clientCertificateVerified retained
-      change state.clientCertificateVerified = before.clientCertificateVerified at retainedVerified
+      have retainedVerified := congrArg Server.State.clientAuthenticationComplete retained
+      change state.clientAuthenticationComplete = before.clientAuthenticationComplete at retainedVerified
       rw [verified, pristine.1] at retainedVerified
       cases retainedVerified
   | signature selectedPolicy secretPresent received checked =>
@@ -382,14 +390,14 @@ theorem history_completion {config : Server.Config} {state : Server.State}
 
 private theorem finished_retains_certificates {before after : Server.State}
     {message : Handshake.Message} (completed : Server.acceptClientFinished before message = .ok after) :
-    after.peerCertificates = before.peerCertificates := by
+    after.peerCertificates = before.pendingClientCertificates := by
   cases acceptClientFinished_checks completed
   rfl
 
 private theorem finished_requires_authentication {before after : Server.State}
     {message : Handshake.Message} (completed : Server.acceptClientFinished before message = .ok after)
     (configured : before.clientAuth.isSome = true) :
-    before.clientCertificateReceived = true ∧ before.clientCertificateVerified = true := by
+    before.clientCertificateReceived = true ∧ before.clientAuthenticationComplete = true := by
   cases acceptClientFinished_checks completed with
   | checked parsed expected mac keys checked => exact checked configured
 
@@ -402,7 +410,7 @@ private theorem finished_value {before after : Server.State} {message : Handshak
   | checked parsed expected mac keys authenticated => exact ⟨_, _, parsed, expected, mac⟩
 
 theorem Completion.retained_certificates {config : Server.Config} {state : Server.State}
-    (completion : Completion config state) : state.peerCertificates = completion.before.peerCertificates := by
+    (completion : Completion config state) : state.peerCertificates = completion.before.pendingClientCertificates := by
   have retained := congrArg Server.State.peerCertificates completion.retained
   change state.peerCertificates = completion.after.peerCertificates at retained
   have same := finished_retains_certificates completion.completed
@@ -438,7 +446,7 @@ theorem Completion.unconfigured {config : Server.Config} {state : Server.State}
   have policy := (completion.history.configured_policy phase).trans disabled
   have received := completion.history.no_policy_received phase policy
   exact completion.retained_certificates.trans
-    (completion.history.unreceived_fields received).2.2
+    (completion.history.unreceived_fields received).2.1
 
 theorem Completion.finished_bytes {config : Server.Config} {state : Server.State}
     (completion : Completion config state) {policy : Server.ClientAuthPolicy}

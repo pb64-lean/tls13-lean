@@ -304,20 +304,20 @@ private def retryCookieBoundary (client : Client.Config) (server : Server.Config
 
 private def retryMatrix (pem : String) (client : Client.Config) (server : Server.Config) :
     IO Unit := do
-  -- A minimal X25519 offer has a 128-byte body before the six-byte cookie
+  -- A minimal X25519 offer has a 136-byte body before the six-byte cookie
   -- framing. Deferring the share leaves exactly the same room in CH2.
   let minimal : Client.Config := {
     clientRandom := client.clientRandom, x25519Private := client.x25519Private }
   let deferred := {minimal with initialKeyShareGroups := some #[]}
-  retryCookieBoundary minimal server none 65402
-  retryCookieBoundary deferred server (some .x25519) 65402
+  retryCookieBoundary minimal server none 65394
+  retryCookieBoundary deferred server (some .x25519) 65394
   -- An extra advertised group costs two bytes. Replace an existing P-256
   -- share with X25519, then exercise the largest (1216-byte) client share.
   retryCookieBoundary {minimal with
     p256Private := some ((fill 31 0).push 1)
-    initialKeyShareGroups := some #[.secp256r1]} server (some .x25519) 65400
+    initialKeyShareGroups := some #[.secp256r1]} server (some .x25519) 65392
   retryCookieBoundary {deferred with mlkemSeed := some (fill 64 0x31)}
-    {server with mlkemEntropy := some (fill 32 0x41)} (some .x25519mlkem768) 64216
+    {server with mlkemEntropy := some (fill 32 0x41)} (some .x25519mlkem768) 64208
   let trustStore ← x509Result (TLS13.X509.Chain.TrustStore.decodePEM pem)
   let some cert := trustStore.anchors[0]? | throw (IO.userError "missing HRR trust anchor")
   let scalar := fun width octet => (fill (width - 1) 0).push octet

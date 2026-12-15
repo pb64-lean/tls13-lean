@@ -22,6 +22,26 @@ private def extension (last : Nat) (body : ByteArray) : Array (OID × ByteArray)
 private def cp (oid : ByteArray) (qualifiers : ByteArray := .empty) : ByteArray :=
   tlv 48 (tlv 6 oid ++ qualifiers)
 
+private def policyEntryBounds : IO Unit := do
+  let sequence := fun (body : ByteArray) => DER.encodeHeader .sequence body.size ++ body
+  let oid := fun (index : Nat) => bytes [42, index / 128, index % 128]
+  let policies := (Array.range maxPolicyEntries).map oid
+  let mappings := policies.map fun p => (p, oid 0)
+  let mapping := fun (pair : Policy × Policy) => tlv 48 (tlv 6 pair.1 ++ tlv 6 pair.2)
+  let policyBody := policies.foldl (fun body p => body ++ cp p) ByteArray.empty
+  let mappingBody := mappings.foldl (fun body pair => body ++ mapping pair) ByteArray.empty
+  for strict in [true,false] do
+    let decode := fun id body => parseExtension {} id (sequence body) (strict := strict)
+    let parsed ← get (decode OID.certificatePolicies policyBody)
+    check (parsed.policies == policies) "policy order at the entry limit"
+    let mapped ← get (decode OID.policyMappings mappingBody)
+    check (mapped.mappings == mappings) "mapping order at the entry limit"
+    let extra := oid maxPolicyEntries
+    check (!(decode OID.certificatePolicies (policyBody ++ cp extra)).isOk) "excess policies"
+    check (!(decode OID.policyMappings (mappingBody ++ mapping (extra, oid 0))).isOk) "excess mappings"
+    check (!(decode OID.certificatePolicies (cp (oid 0) ++ cp (oid 1) ++ cp (oid 0))).isOk)
+      "non-adjacent duplicate policy"
+
 private def parserCases : IO Unit := do
   let one := bytes [42,3]
   let two := bytes [42,4]
@@ -47,6 +67,29 @@ private def parserCases : IO Unit := do
   let distinct ← get (parse (extension 32 (tlv 48 (cp one ++ cp two))))
   check (distinct.policies == #[one,two]) "policy order"
 
+private def certificateParserCases : IO Unit := do
+  let one := bytes [42,3]
+  let parsePolicy := fun oid body => parseExtension {} oid body (critical := true)
+  for (oid, value) in [
+      (OID.certificatePolicies, tlv 48 .empty),
+      (OID.certificatePolicies, tlv 48 (cp one) ++ bytes [0]),
+      (OID.certificatePolicies, tlv 48 (cp one (bytes [255]))),
+      (OID.policyMappings, tlv 48 (tlv 48 (tlv 6 one ++ tlv 6 .empty))),
+      (OID.policyConstraints, tlv 48 .empty),
+      (OID.policyConstraints, tlv 48 (tlv 128 (bytes [255]))),
+      (OID.policyConstraints, tlv 48 (tlv 129 (bytes [1]) ++ tlv 128 (bytes [0]))),
+      (OID.inhibitAnyPolicy, tlv 2 (bytes [255]))] do
+    check (!(parsePolicy oid value).isOk) s!"accepted invalid certificate policy field {oid}"
+  let qualified := fun id body =>
+    tlv 48 (cp one (tlv 48 (tlv 48 (tlv 6 (bytes [43,6,1,5,5,7,2,id]) ++ body))))
+  let uri := tlv 22 "https://policy.example.test".toUTF8
+  let notice := tlv 48 (tlv 12 "notice".toUTF8)
+  for value in [qualified 1 uri, qualified 2 notice] do
+    let parsed ← get (parsePolicy OID.certificatePolicies value)
+    check (parsed.policies == #[one]) "supported policy qualifier"
+  check (!(parsePolicy OID.certificatePolicies (qualified 3 uri)).isOk) "unknown critical policy qualifier"
+  check (parseExtension {} OID.certificatePolicies (qualified 3 uri)).isOk "optional policy qualifier"
+
 private def certificate (policies : Array Policy) (explicit : Option Int := none)
     (mapping : Option Int := none) (any : Option Int := none)
     (mappings : Array (Policy × Policy) := #[]) (selfIssued : Bool := false) : CertificateData :=
@@ -68,6 +111,13 @@ private def syntheticCases : IO Unit := do
   let some state := evaluate disjoint | throw (IO.userError "optional policies failed evaluation")
   check state.graph.isNone "disjoint policies must exhaust the graph"
   let mapped := certificate #[q] (mappings := #[(q,p)])
+  let grouped := certificate #[anyPolicy] (mappings := #[(q,p),(p,q),(q,q)])
+  let some groupedState := step (initial 2 {}) grouped false
+    | throw (IO.userError "interleaved policy mappings failed")
+  let some graph := groupedState.graph | throw (IO.userError "missing policy mapping graph")
+  let nodes := graph.nodes.filter (fun node => node.policy != anyPolicy)
+  check (nodes.map (fun node => (node.policy,node.expected)) == #[(q,#[p,q]),(p,#[q])])
+    "issuer and subject order for interleaved policy mappings"
   check (step (initial 2 {requireExplicit := true, inhibitMapping := true}) mapped false).isNone
     "removing the last policy by mapping inhibition must fail the current step"
   check (valid #[leaf,certificate #[q] (some 0) none none #[(q,p)],root]) "policy mapping"
@@ -170,7 +220,9 @@ private def sourceCases (directory : System.FilePath) : IO Unit := do
   IO.println "Pinned Go policy graph certificate vectors passed"
 
 def main (arguments : List String) : IO Unit := do
+  policyEntryBounds
   parserCases
+  certificateParserCases
   syntheticCases
   if let some fixture := arguments.head? then sourceCases ((System.FilePath.mk fixture).parent.getD ".")
   IO.println "Receiving policy DER framing, counters, mappings and graph transitions passed"

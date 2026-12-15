@@ -105,7 +105,7 @@ inductive AuthenticationHistory (config : Config) : State → Prop where
       AuthenticationHistory config { state with
         phase := .waitingCertificate
         certificateRequested := true
-        clientSignaturePermitted := request.signatureAlgorithms.contains Handshake.ed25519
+        clientSignatureAlgorithms := request.signatureAlgorithms
         transcript := state.transcript ++ message.encoded }
   | certificate {state : State} {message : Handshake.Message}
       {certificate : Handshake.Certificate} {parsed : Array TLS13.X509.Certificate} :
@@ -132,41 +132,23 @@ inductive AuthenticationHistory (config : Config) : State → Prop where
       Handshake.frame message.msgType message.body = .ok message →
       AuthenticationHistory config next
 
-private theorem verifyServerIdentity_policy {state : State}
-    (h : verifyServerIdentity state = .ok ()) :
-    PeerPolicyAccepted state.peerAuth state.peerCertificates := by
-  intro policy hp
-  unfold verifyServerIdentity at h
-  simp only [hp] at h
-  split at h
-  · rename_i leaf hl
-    split at h
-    · rename_i verified hv
-      simp only [pure_bind] at h
-      split at h
-      · exact ⟨leaf, verified, hl, hv, ‹_ = Except.ok ()›⟩
-      · cases h
-    · cases h
-  · cases h
+theorem VerifiedPeerPath.accepted {policy : Option PeerAuthPolicy}
+    {certificates : Array TLS13.X509.Certificate}
+    {path : Option TLS13.X509.Chain.VerifiedChain}
+    (published : VerifiedPeerPath policy certificates path) :
+    PeerPolicyAccepted policy certificates := by
+  intro configured selected
+  rw [selected] at published
+  obtain ⟨leaf, verified, first, validated, hostname, _⟩ := published
+  exact ⟨leaf, verified, first, validated, hostname⟩
 
 /-- A completed server handshake has performed the configured chain, purpose,
 and hostname checks, before any client certificate is emitted. -/
 theorem completeServerHandshake_policy {state next : State}
     {message : Handshake.Message} {wire : ByteArray}
     (h : completeServerHandshake state message = .ok (next, wire)) :
-    PeerPolicyAccepted state.peerAuth state.peerCertificates := by
-  unfold completeServerHandshake at h
-  simp only [pure_bind] at h
-  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-  obtain ⟨_, h⟩ := unless_ok h
-  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-  obtain ⟨accepted, hp, _⟩ := except_bind_ok_inv h
-  cases accepted
-  exact verifyServerIdentity_policy hp
+    PeerPolicyAccepted state.peerAuth state.peerCertificates :=
+  (completeServerHandshake_verifiedChain h).1.accepted
 
 private theorem sendKeyUpdateResponse_authenticationView {state next : State}
     {wire : ByteArray} (h : sendKeyUpdateResponse state = .ok (next, wire)) :
@@ -482,7 +464,8 @@ theorem start_run_authentication {config : Config} {initial out : Output}
 
 private theorem acceptServerHello_authentication_phase {state next : State}
     {message : Handshake.Message} (h : acceptServerHello state message = .ok next) :
-    next.phase = .waitingEncryptedExtensions ∧ next.peerAuth = state.peerAuth ∧
+    next.phase = .waitingEncryptedExtensions ∧
+      (next.peerAuth = state.peerAuth ∧ next.verifiedPeerChain? = state.verifiedPeerChain?) ∧
       state.phase.awaitingHello = true := by
   unfold acceptServerHello at h
   simp only [pure_bind] at h
@@ -495,7 +478,7 @@ private theorem acceptServerHello_authentication_phase {state next : State}
     obtain ⟨_, _, h⟩ := except_bind_ok_inv h
     obtain ⟨_, _, h⟩ := except_bind_ok_inv h
     cases h
-    exact ⟨rfl, rfl, phase⟩
+    exact ⟨rfl, ⟨rfl, rfl⟩, phase⟩
   · cases h
 
 
@@ -609,7 +592,8 @@ theorem AuthenticationHistory.signature_certificate {config : Config} {state : S
   (history_snapshot history).1 phase
 
 private theorem start_peerAuth {config : Config} {out : Output}
-    (h : start config = .ok out) : out.state.peerAuth = config.peerAuth := by
+    (h : start config = .ok out) :
+    out.state.peerAuth = config.peerAuth ∧ out.state.verifiedPeerChain? = none := by
   unfold start at h
   simp only [pure_bind] at h
   obtain ⟨_, _, h⟩ := except_bind_ok_inv h
@@ -629,7 +613,7 @@ private theorem start_peerAuth {config : Config} {out : Output}
                        obtain ⟨_, _, h⟩ := except_bind_ok_inv h
                        obtain ⟨_, _, h⟩ := except_bind_ok_inv h
                        obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-                       cases h; rfl)
+                       cases h; exact ⟨rfl, rfl⟩)
                     | (split at h <;>
                         first
                           | cases h
@@ -639,7 +623,7 @@ private theorem start_peerAuth {config : Config} {out : Output}
                              obtain ⟨_, _, h⟩ := except_bind_ok_inv h
                              obtain ⟨_, _, h⟩ := except_bind_ok_inv h
                              obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-                             cases h; rfl))))
+                             cases h; exact ⟨rfl, rfl⟩))))
       | (split at h <;>
           first
             | cases h
@@ -651,7 +635,7 @@ private theorem start_peerAuth {config : Config} {out : Output}
                       obtain ⟨_, _, h⟩ := except_bind_ok_inv h
                       obtain ⟨_, _, h⟩ := except_bind_ok_inv h
                       obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-                      cases h; rfl)
+                      cases h; exact ⟨rfl, rfl⟩)
                    | (split at h <;>
                        first
                          | cases h
@@ -661,20 +645,21 @@ private theorem start_peerAuth {config : Config} {out : Output}
                             obtain ⟨_, _, h⟩ := except_bind_ok_inv h
                             obtain ⟨_, _, h⟩ := except_bind_ok_inv h
                             obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-                            cases h; rfl))))
+                            cases h; exact ⟨rfl, rfl⟩))))
 
-/-- The authentication policy in every unfinished handshake is the policy
-supplied to start, not a policy selected by transport input. -/
-theorem AuthenticationHistory.policy {config : Config} {state : State}
+/-- The configured policy remains fixed and the trust result is absent
+through every unfinished handshake, including retries and partial records. -/
+theorem AuthenticationHistory.before_finished {config : Config} {state : State}
     (history : AuthenticationHistory config state) (unfinished : state.phase ≠ .connected) :
-    state.peerAuth = config.peerAuth := by
+    state.peerAuth = config.peerAuth ∧ state.verifiedPeerChain? = none := by
   induction history with
   | start started => exact start_peerAuth started
   | administrative prior same _ ih =>
       have phase := congrArg State.phase same
       have policy := congrArg State.peerAuth same
-      change _ = _ at phase policy
-      exact policy.trans (ih (fun connected => unfinished (phase.trans connected)))
+      have path := congrArg State.verifiedPeerChain? same
+      obtain ⟨original, absent⟩ := ih (fun connected => unfinished (phase.trans connected))
+      exact ⟨policy.trans original, path.trans absent⟩
   | opened prior _ _ ih => exact ih unfinished
   | keyUpdate prior connected updated _ ih =>
       have same := congrArg State.phase (acceptKeyUpdate_authenticationView updated)
@@ -685,13 +670,18 @@ theorem AuthenticationHistory.policy {config : Config} {state : State}
       exact ih (by rw [step.initial]; decide)
   | hello prior accepted _ ih =>
       obtain ⟨_, same, phase⟩ := acceptServerHello_authentication_phase accepted
-      exact same.trans (ih (by intro done; rw [done] at phase; cases phase))
+      obtain ⟨original, absent⟩ := ih (by intro done; rw [done] at phase; cases phase)
+      exact ⟨same.1.trans original, same.2.trans absent⟩
   | extensions prior phase _ _ _ ih => exact ih (by rw [phase]; decide)
   | request prior phase _ _ ih => exact ih (by rw [phase]; decide)
   | certificate prior phase _ _ ih => exact ih (by rw [phase]; decide)
   | signature prior phase _ _ ih => exact ih (by rw [phase]; decide)
   | finished prior _ accepted _ _ =>
       exact False.elim (unfinished (completeServerHandshake_phase accepted))
+
+theorem AuthenticationHistory.policy {config : Config} {state : State}
+    (history : AuthenticationHistory config state) (unfinished : state.phase ≠ .connected) :
+    state.peerAuth = config.peerAuth := (history.before_finished unfinished).1
 
 /-- Concatenation of complete, framed handshake messages in transcript order. -/
 def transcriptMessages (messages : List Handshake.Message) : ByteArray :=
@@ -971,7 +961,12 @@ structure PeerAuthentication (config : Config) (state : State) where
   completed : completeServerHandshake finishedBefore finishedMessage = .ok (established, wire)
   finishedCanonical : Handshake.frame finishedMessage.msgType finishedMessage.body = .ok finishedMessage
   retained : authenticationView state = authenticationView established
-  policyAccepted : PeerPolicyAccepted config.peerAuth parsed
+  published : VerifiedPeerPath config.peerAuth parsed state.verifiedPeerChain?
+
+theorem PeerAuthentication.policyAccepted {config : Config} {state : State}
+    (authentication : PeerAuthentication config state) :
+    PeerPolicyAccepted config.peerAuth authentication.parsed :=
+  authentication.published.accepted
 
 /-- A reachable connected client has a parsed leaf, its successful
 CertificateVerify, a Finished check on the same transcript and handshake
@@ -995,13 +990,15 @@ theorem AuthenticationHistory.peer_authentication {config : Config} {state : Sta
   have sameServerSecret := congrArg State.serverHandshakeTrafficSecret? afterSignature
   have sameClientSecret := congrArg State.clientHandshakeTrafficSecret? afterSignature
   have sameCertificates := congrArg State.peerCertificates afterSignature
-  have policy := completeServerHandshake_policy completed
+  have policy := (completeServerHandshake_verifiedChain completed).1
   have hello := finishedHistory.hello_selection (by rw [finishedPhase]; decide)
     (by rw [finishedPhase]; decide)
   have originalPolicy := finishedHistory.policy (by rw [finishedPhase]; decide)
   change finishedBefore.peerCertificates = signatureBefore.peerCertificates at sameCertificates
   change signatureBefore.peerCertificates = parsed at selectedCertificates
-  rw [originalPolicy, sameCertificates, selectedCertificates] at policy
+  have samePath := congrArg State.verifiedPeerChain? retained
+  change state.verifiedPeerChain? = established.verifiedPeerChain? at samePath
+  rw [originalPolicy, sameCertificates, selectedCertificates, ← samePath] at policy
   exact ⟨⟨certificateBefore, certificateMessage, certificate, parsed,
     signatureBefore, signatureMessage, finishedBefore, finishedMessage, established, wire,
     certificateHistory, signatureHistory, finishedHistory, certificatePhase, signaturePhase, finishedPhase,
@@ -1042,7 +1039,7 @@ theorem completeServerHandshake_peer_authentication {config : Config}
   have sameServerSecret := congrArg State.serverHandshakeTrafficSecret? afterSignature
   have sameClientSecret := congrArg State.clientHandshakeTrafficSecret? afterSignature
   have sameCertificates := congrArg State.peerCertificates afterSignature
-  have policy := completeServerHandshake_policy completed
+  have policy := (completeServerHandshake_verifiedChain completed).1
   have hello := history.hello_selection (by rw [phase]; decide) (by rw [phase]; decide)
   have originalPolicy := history.policy (by rw [phase]; decide)
   change before.peerCertificates = signatureBefore.peerCertificates at sameCertificates

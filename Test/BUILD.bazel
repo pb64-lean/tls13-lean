@@ -104,7 +104,10 @@ lean_test(
 lean_test(
     name = "workload_identity_test",
     srcs = ["WorkloadIdentityTest.lean"],
-    data = glob(["Fixtures/Identity/*.pem", "Fixtures/Identity/*.der"]),
+    data = glob(["Fixtures/Identity/*.pem", "Fixtures/Identity/*.der"]) + [
+        "Fixtures/PKIX/clients.pem",
+        "Fixtures/RSA/rsa2048-pkcs1.key",
+    ],
     deps = ["//Tls:tls"],
 )
 
@@ -206,6 +209,11 @@ sh_test(
         "Fixtures/Identity/root.pem",
         "Fixtures/Identity/client.pem",
         "Fixtures/Identity/client-key.pem",
+        "Fixtures/PKIX/clients.pem",
+        "Fixtures/ECDSA/p256-vector-sec1.key",
+        "Fixtures/ECDSA/p384-sec1.key",
+        "Fixtures/ECDSA/p521-sec1.key",
+        "Fixtures/RSA/rsa2048-pkcs1.key",
         ":tls_external_client",
         ":tls_external_server",
     ],
@@ -240,7 +248,7 @@ lean_test(
 lean_test(
     name = "x509_certificate_test",
     srcs = ["X509CertificateTest.lean"],
-    data = glob(["Fixtures/X509/*.pem"]),
+    data = glob(["Fixtures/X509/*.pem"]) + ["Fixtures/PKIX/clients.pem"],
     deps = ["//TLS13:tls13"],
 )
 
@@ -257,7 +265,7 @@ lean_test(
 lean_test(
     name = "x509_chain_test",
     srcs = ["X509ChainTest.lean"],
-    data = glob(["Fixtures/Chain/*.pem"]),
+    data = glob(["Fixtures/Chain/*.pem"]) + ["Fixtures/PKIX/paths.pem"],
     deps = ["//TLS13:tls13"],
 )
 
@@ -300,7 +308,10 @@ lean_test(
     name = "peer_trust_test",
     srcs = ["PeerTrustTest.lean"],
     deps = ["//Tls:engine"],
-    data = glob(["Fixtures/Chain/*.pem"]),
+    data = glob(["Fixtures/Chain/*.pem"]) + [
+        "Fixtures/Identity/root.pem",
+        "Fixtures/PKIX/pss-issuer.pem",
+    ],
     size = "small",
 )
 

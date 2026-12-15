@@ -84,7 +84,11 @@ def rsaPssRsaeSha256 : UInt16 := 0x0804
 def rsaPssRsaeSha384 : UInt16 := 0x0805
 def rsaPssRsaeSha512 : UInt16 := 0x0806
 def rsaPssPssSha256 : UInt16 := 0x0809
+def rsaPssPssSha384 : UInt16 := 0x080a
+def rsaPssPssSha512 : UInt16 := 0x080b
 def rsaPkcs1Sha256 : UInt16 := 0x0401
+def rsaPkcs1Sha384 : UInt16 := 0x0501
+def rsaPkcs1Sha512 : UInt16 := 0x0601
 def ecdsaSecp256r1Sha256 : UInt16 := 0x0403
 def ecdsaSecp384r1Sha384 : UInt16 := 0x0503
 def ecdsaSecp521r1Sha512 : UInt16 := 0x0603
@@ -93,6 +97,7 @@ def ed25519 : UInt16 := 0x0807
 def serverNameExtension : UInt16 := 0
 def supportedGroupsExtension : UInt16 := 10
 def signatureAlgorithmsExtension : UInt16 := 13
+def signatureAlgorithmsCertExtension : UInt16 := 50
 def supportedVersionsExtension : UInt16 := 43
 def keyShareExtension : UInt16 := 51
 def preSharedKeyExtension : UInt16 := 41
@@ -587,12 +592,13 @@ private def supportedVersionsClientExtension : Except String ByteArray := do
 private def signatureAlgorithmsClientExtension : Except String ByteArray := do
   let algorithms := #[
     rsaPssRsaeSha256, rsaPssRsaeSha384, rsaPssRsaeSha512,
-    rsaPssPssSha256, ecdsaSecp256r1Sha256, ecdsaSecp384r1Sha384, ecdsaSecp521r1Sha512, ed25519,
+    rsaPssPssSha256, rsaPssPssSha384, rsaPssPssSha512,
+    ecdsaSecp256r1Sha256, ecdsaSecp384r1Sha384, ecdsaSecp521r1Sha512, ed25519,
     -- TLS 1.3 CertificateVerify cannot use PKCS#1 v1.5, but many otherwise
     -- usable RSA certificate chains are themselves signed with it. The same
     -- extension constrains both uses, so advertise it for certificate-chain
-    -- selection while `parseCertificateVerify` still rejects it.
-    rsaPkcs1Sha256
+    -- selection while the TLS 1.3 verifier still rejects it.
+    rsaPkcs1Sha256, rsaPkcs1Sha384, rsaPkcs1Sha512
   ].foldl appendUInt16 ByteArray.empty
   encodeExtension signatureAlgorithmsExtension (← encodeVector16 algorithms)
 
@@ -645,16 +651,11 @@ private def supportedGroupsClientExtension (cfg : ClientHelloConfig) :
 private def keyShareClientExtension (cfg : ClientHelloConfig) : Except String ByteArray := do
   encodeExtension keyShareExtension (← encodeVector16 (keyShareEntriesBytes cfg.keyShares))
 
-private def validHostLabel (label : String) : Bool :=
-  !label.isEmpty && label.utf8ByteSize ≤ 63 &&
-    !label.startsWith "-" && !label.endsWith "-" &&
-    label.toList.all (fun c => c.isAlphanum || c == '-')
-
 /-- RFC 6066 §3 encodes an ASCII DNS hostname without its final root dot.
 Use the verifier's IP classifier, including its legacy IPv4 spellings. -/
 private def serverNameBytes (name : String) : Except String ByteArray := do
   let name := if name.endsWith "." then (name.dropEnd 1).toString else name
-  unless !name.isEmpty && name.utf8ByteSize ≤ 253 && (name.splitOn ".").all validHostLabel do
+  unless TLS13.X509.PeerNames.validDNSHost name do
     throw "SNI server name must be a valid ASCII DNS hostname"
   if (TLS13.X509.Hostname.parseIPLiteral name).isSome then
     throw "SNI server name must not be an IP literal"
@@ -1989,11 +1990,22 @@ def encodeCertificateVerify (algorithm : UInt16) (signature : ByteArray) :
   frame certificateVerifyType
     (appendUInt16 ByteArray.empty algorithm ++ (← encodeVector16 signature))
 
+/-- Signature schemes accepted for client CertificateVerify under PKIX policy. -/
+def clientCertificateVerifySchemes : Array UInt16 :=
+  #[ed25519, ecdsaSecp256r1Sha256, ecdsaSecp384r1Sha384, ecdsaSecp521r1Sha512,
+    rsaPssRsaeSha256, rsaPssRsaeSha384, rsaPssRsaeSha512,
+    rsaPssPssSha256, rsaPssPssSha384, rsaPssPssSha512]
+
 def encodeCertificateRequest : Except String Message := do
-  let algorithms := appendUInt16 ByteArray.empty ed25519
-  let extension ← encodeExtension signatureAlgorithmsExtension (← encodeVector16 algorithms)
+  let algorithms := clientCertificateVerifySchemes.foldl appendUInt16 ByteArray.empty
+  let signatures ← encodeExtension signatureAlgorithmsExtension (← encodeVector16 algorithms)
+  -- RFC 8446 §4.2.3. Separately advertise PKCS#1 v1.5 for X.509 issuer
+  -- signatures without allowing it as a TLS 1.3 CertificateVerify scheme.
+  let certAlgorithms := #[rsaPkcs1Sha256, rsaPkcs1Sha384, rsaPkcs1Sha512].foldl
+    appendUInt16 algorithms
+  let certSignatures ← encodeExtension signatureAlgorithmsCertExtension (← encodeVector16 certAlgorithms)
   frame certificateRequestType ((← encodeVector8 ByteArray.empty) ++
-    (← encodeVector16 extension))
+    (← encodeVector16 (signatures ++ certSignatures)))
 
 /-- A request-only client certificate flight advertises the complete receiving
 scheme set and asks for leaf OCSP and SCT evidence, without CA constraints. -/

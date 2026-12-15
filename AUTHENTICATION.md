@@ -25,12 +25,14 @@ record with an empty fragment still contributes one event. In both roles,
 `start_run_deliveries_exact` constructs the history and `RunDeliveries.unique`
 proves that two histories of the same execution must be equal.
 
-Client evidence uses `Config.peerAuth`: the selected certificate path ends at a
-configured trust anchor; its certificates satisfy time, critical-extension,
-issuer-signature, CA, path-length, key-usage, and purpose checks. Hostname evidence
-uses the same decoded leaf. Server evidence uses `Config.clientAuth`; required
-authentication produces peer evidence, while optional authentication permits an
-empty certificate and disabled authentication makes no client-identity claim.
+With `Config.peerAuth`, client evidence binds the published path to the same
+decoded leaf used for SAN verification. The selected path ends at a configured
+trust anchor and satisfies the time, critical-extension, issuer-signature, CA,
+path-length, key-usage, purpose, name-constraint and policy checks.
+Server evidence uses `Config.clientAuth`. Required authentication produces
+peer evidence. Optional authentication permits an empty certificate list.
+Both histories keep `verifiedPeerChain?` empty until the peer's Finished
+verifies. An empty list or a request-only presentation supplies no PKIX claim.
 
 Canonical CertificateVerify transcripts select actual registered signing calls.
 Canonical ClientHello and ServerHello encodings identify the generated public
@@ -71,9 +73,11 @@ must enforce ownership across invocations and associate its operations with the
 registered revisions. The pure API permits state copying; the origin contracts
 do not assert cross-invocation anti-replay or enforce that ownership discipline.
 
-The paired native-session contracts use the library's Ed25519 signing calls.
-Generic peer-origin contracts also accept external signing-source evidence for
-other supported verification algorithms. An external peer implementation must
+The paired session contracts cover Ed25519, NIST ECDSA and RSA-PSS signing
+in both roles. Each signing event records its actual scheme. The single-signing
+witnesses require scheme agreement because the same RSA key can sign using
+different digests. Generic peer-origin contracts also accept external signing
+evidence. An external peer implementation must
 supply its own source correspondence and session/key registration evidence.
 
 `HaclStar.Model.Corresponds` relates the model's byte functions to the existing

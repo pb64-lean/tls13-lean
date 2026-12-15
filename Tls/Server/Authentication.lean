@@ -27,8 +27,8 @@ def view (state : State) : View :=
 private def authenticationCore (state : State) : State :=
   { state with
     transcript := ByteArray.empty, expectedClientFinished? := none,
-    clientCertificateReceived := false, clientCertificateVerified := false,
-    pendingClientCertificates := #[], peerCertificates := #[] }
+    clientCertificateReceived := false, clientAuthenticationComplete := false,
+    pendingClientCertificates := #[], pendingVerifiedChain? := none }
 
 def HelloAccepted (before after : State) (message : Handshake.Message)
     (wire : ByteArray) : Prop :=
@@ -132,7 +132,7 @@ private theorem clientCertificate_frame {state next : State} {policy : ClientAut
   · obtain ⟨_, h⟩ := Server.if_throw_ok h
     cases h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
   · split at h
-    · obtain ⟨_, h⟩ := Server.unless_ok h
+    · obtain ⟨_, h⟩ := Server.if_throw_ok h
       split at h
       · cases h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
       · cases h
@@ -149,8 +149,10 @@ private theorem clientCertificateVerify_frame {state next : State}
   obtain ⟨_, h⟩ := Server.unless_ok h
   obtain ⟨_, _, h⟩ := bind_ok h
   split at h
-  · obtain ⟨_, h⟩ := Server.unless_ok h
-    cases h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+  · split at h
+    · obtain ⟨_, h⟩ := Server.unless_ok h
+      cases h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+    · cases h
   · cases h
 
 private theorem authentication_frame {state next : State}
@@ -235,7 +237,7 @@ private theorem requested_frame {state next : State}
     (called : prepareRequestedClientFlight state = .ok next) :
     next.phase = state.phase ∧ next.clientAuth = state.clientAuth ∧
       next.clientCertificateReceived = state.clientCertificateReceived ∧
-      next.clientCertificateVerified = state.clientCertificateVerified ∧
+      next.clientAuthenticationComplete = state.clientAuthenticationComplete ∧
       next.pendingClientCertificates = state.pendingClientCertificates ∧
       next.peerCertificates = state.peerCertificates ∧
       next.readKeys? = state.readKeys? ∧ next.clientApplicationKeys? = state.clientApplicationKeys? := by
@@ -572,7 +574,8 @@ inductive CertificateResult (state : State) (policy : ClientAuthPolicy)
       CertificateResult state policy message transcript expected
         { state with
           transcript, expectedClientFinished? := some expected,
-          clientCertificateReceived := true, clientCertificateVerified := true }
+          clientCertificateReceived := true, pendingClientCertificates := #[],
+          pendingVerifiedChain? := none, clientAuthenticationComplete := true }
   | chain {entries : Array Handshake.CertificateEntry}
       {certificates : Array TLS13.X509.Certificate} {path : TLS13.X509.Chain.VerifiedChain}
       (messageType : (message.msgType == Handshake.certificateType) = true)
@@ -582,34 +585,36 @@ inductive CertificateResult (state : State) (policy : ClientAuthPolicy)
       (nonempty : entries.isEmpty = false)
       (decoded : entries.mapM (fun entry => TLS13.X509.Certificate.decode entry.der) =
         .ok certificates)
-      (scheme : TLS13.X509.Signature.certificateVerifySchemeCompatible .ed25519
-        certificates[0]!.tbsCertificate.subjectPublicKeyInfo = true)
+      (scheme : (Signing.compatibleOffers certificates[0]!.tbsCertificate.subjectPublicKeyInfo
+        Handshake.clientCertificateVerifySchemes).isEmpty = false)
       (validated : TLS13.X509.Chain.validate policy.now certificates[0]!
         (certificates.extract 1 certificates.size) policy.trustStore
         10 128 .clientAuth policy.requireExplicitPurpose = .ok path) :
       CertificateResult state policy message transcript expected
         { state with
           transcript, expectedClientFinished? := some expected,
-          clientCertificateReceived := true, pendingClientCertificates := certificates }
+          clientCertificateReceived := true, pendingClientCertificates := certificates,
+          pendingVerifiedChain? := some path }
 
 /-- CertificateVerify checks the selected leaf and the transcript immediately
-preceding this very message, then publishes that certificate list. -/
+preceding this very message. Publication waits for Finished. -/
 inductive SignatureResult (state : State) (message : Handshake.Message)
     (transcript expected : ByteArray) : State → Prop where
   | checked {verify : Handshake.CertificateVerify} {leaf : TLS13.X509.Certificate}
-      (notVerified : state.clientCertificateVerified = false)
+      {scheme : Signing.Scheme}
+      (notVerified : state.clientAuthenticationComplete = false)
       (messageType : (message.msgType == Handshake.certificateVerifyType) = true)
       (parsed : Handshake.parseCertificateVerify message = .ok verify)
       (selected : state.pendingClientCertificates[0]? = some leaf)
-      (algorithm : (verify.algorithm == Handshake.ed25519) = true)
+      (decoded : Signing.schemeOfCode? verify.algorithm = some scheme)
+      (offered : Handshake.clientCertificateVerifySchemes.contains verify.algorithm = true)
       (signature : TLS13.X509.Signature.verifyClientCertificateVerify
         leaf.tbsCertificate.subjectPublicKeyInfo (state.suite.hash.digest state.transcript)
-        verify.signature state.suite.hash = true) :
+        verify.signature state.suite.hash scheme = true) :
       SignatureResult state message transcript expected
         { state with
           transcript, expectedClientFinished? := some expected,
-          clientCertificateVerified := true, peerCertificates := state.pendingClientCertificates,
-          pendingClientCertificates := #[] }
+          clientAuthenticationComplete := true }
 
 inductive AuthenticationResult (state : State) (message : Handshake.Message) : State → Prop where
   | certificate {policy : ClientAuthPolicy} {secret : ByteArray} {next : State}
@@ -651,7 +656,7 @@ private theorem certificate_result {state next : State} {policy : ClientAuthPoli
   · rename_i nonempty
     split at h
     · rename_i certificates decoded
-      obtain ⟨scheme, h⟩ := Server.unless_ok h
+      obtain ⟨scheme, h⟩ := Server.if_throw_ok h
       split at h
       · rename_i path validated
         cases h
@@ -666,22 +671,20 @@ private theorem signature_result {state next : State}
     SignatureResult state message transcript expected next := by
   unfold acceptClientCertificateVerify at h
   obtain ⟨permitted, h⟩ := Server.unless_ok h
-  have notVerified : state.clientCertificateVerified = false := by
-    cases hv : state.clientCertificateVerified <;> simp_all
+  have notVerified : state.clientAuthenticationComplete = false := by
+    cases hv : state.clientAuthenticationComplete <;> simp_all
   have messageType : (message.msgType == Handshake.certificateVerifyType) = true := by
     simpa only [notVerified, Bool.not_false, Bool.true_and] using permitted
   obtain ⟨verify, parsed, h⟩ := bind_ok h
   split at h
   · rename_i leaf selected
-    obtain ⟨valid, h⟩ := Server.unless_ok h
-    have algorithm : (verify.algorithm == Handshake.ed25519) = true := by
-      cases heq : verify.algorithm == Handshake.ed25519 <;> simp_all
-    have signature : TLS13.X509.Signature.verifyClientCertificateVerify
-        leaf.tbsCertificate.subjectPublicKeyInfo (state.suite.hash.digest state.transcript)
-        verify.signature state.suite.hash = true := by
-      simpa only [algorithm, Bool.true_and] using valid
-    cases h
-    exact .checked notVerified messageType (liftHandshake_ok parsed) selected algorithm signature
+    split at h
+    · rename_i scheme decoded
+      obtain ⟨valid, h⟩ := Server.unless_ok h
+      obtain ⟨offered, signature⟩ := Bool.and_eq_true_iff.mp valid
+      cases h
+      exact .checked notVerified messageType (liftHandshake_ok parsed) selected decoded offered signature
+    · cases h
   · cases h
 
 theorem certificateAccepted_checks {state next : State} {message : Handshake.Message}
@@ -711,13 +714,16 @@ inductive FinishedResult (state : State) (message : Handshake.Message) : State �
       (mac : finished.verifyData = expected)
       (keysPresent : state.clientApplicationKeys? = some keys)
       (authenticated : state.clientAuth.isSome = true →
-        state.clientCertificateReceived = true ∧ state.clientCertificateVerified = true) :
+        state.clientCertificateReceived = true ∧ state.clientAuthenticationComplete = true) :
       FinishedResult state message
         { state with
           phase := .connected, handshakeBuffered := ByteArray.empty,
           readKeys? := some keys, clientApplicationKeys? := none,
           expectedClientFinished? := none, clientHandshakeSecret? := none,
           clientAuth := none, transcript := ByteArray.empty, pendingClientCertificates := #[],
+          pendingVerifiedChain? := none, peerCertificates := state.pendingClientCertificates,
+          verifiedPeerChain? := state.clientPathForFinished,
+          clientCertificateVerified := state.clientPathForFinished.isSome,
           peerIdentity := if state.requestClientCertificate then state.pendingPeerIdentity else state.peerIdentity,
           pendingPeerIdentity := none, pendingPeerLeaf := none, pendingRequestedTicket := none,
           requestClientCertificate := false }
@@ -737,7 +743,7 @@ theorem acceptClientFinished_checks {state next : State} {message : Handshake.Me
         obtain ⟨checked, h⟩ := Server.unless_ok h
         have received : state.clientCertificateReceived = true := by
           cases hr : state.clientCertificateReceived <;> simp_all
-        have verified : state.clientCertificateVerified = true := by
+        have verified : state.clientAuthenticationComplete = true := by
           simpa only [received, Bool.true_and] using checked
         split at h
         · rename_i requested
@@ -771,16 +777,19 @@ private def HelloFrame (before after : State) : Prop :=
   (after.phase = .waitingSecondClientHello ∨ after.phase = .waitingClientFinished) ∧
   after.clientAuth = before.clientAuth ∧
   after.clientCertificateReceived = before.clientCertificateReceived ∧
-  after.clientCertificateVerified = before.clientCertificateVerified ∧
+  after.clientAuthenticationComplete = before.clientAuthenticationComplete ∧
   after.pendingClientCertificates = before.pendingClientCertificates ∧
-  after.peerCertificates = before.peerCertificates
+  after.peerCertificates = before.peerCertificates ∧
+  after.clientCertificateVerified = before.clientCertificateVerified ∧
+  after.verifiedPeerChain? = before.verifiedPeerChain?
 
 private theorem completeSelectedClientHello_frame_auth {state next : State}
     {hello : Handshake.ClientHello} {group : Handshake.NamedGroup} {transcript wire : ByteArray}
     (h : completeSelectedClientHello state hello group transcript = .ok (next, wire)) :
     HelloFrame state next := by
-  obtain ⟨phase, _, policy, received, verified, pending, peer, _⟩ := completeSelectedClientHello_frame h
-  exact ⟨.inr phase, policy, received, verified, pending, peer⟩
+  obtain ⟨phase, _, policy, received, verified, pending, peer, _, _, _, _, _, _, _, complete, _, path⟩ :=
+    completeSelectedClientHello_frame h
+  exact ⟨.inr phase, policy, received, complete, pending, peer, verified, path⟩
 
 private theorem sendHelloRetryRequest_frame {state next : State}
     {message : Handshake.Message} {hello : Handshake.ClientHello}
@@ -795,8 +804,8 @@ private theorem sendHelloRetryRequest_frame {state next : State}
   obtain ⟨_, _, h⟩ := bind_ok h
   split at h
   · obtain ⟨_, _, h⟩ := bind_ok h
-    cases h; exact ⟨.inl rfl, rfl, rfl, rfl, rfl, rfl⟩
-  · cases h; exact ⟨.inl rfl, rfl, rfl, rfl, rfl, rfl⟩
+    cases h; exact ⟨.inl rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  · cases h; exact ⟨.inl rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 private theorem hello_frame {state next : State} {message : Handshake.Message} {wire : ByteArray}
     (h : HelloAccepted state next message wire) :
@@ -808,6 +817,48 @@ private theorem hello_frame {state next : State} {message : Handshake.Message} {
     · exact ⟨.inl phase, by simpa only [HelloFrame] using sendHelloRetryRequest_frame retried⟩
   · obtain ⟨phase, group, completed⟩ := retry
     exact ⟨.inr phase, completeSelectedClientHello_frame_auth completed⟩
+
+/-- Every reachable pre-Finished state keeps the public peer list and
+validated path empty, even after successfully processing CertificateVerify. -/
+theorem History.before_finished {config : Config} {state : State}
+    (history : History (start config) state) (unfinished : state.phase ≠ .connected) :
+    state.verifiedPeerChain? = none ∧ state.clientCertificateVerified = false ∧
+      state.peerCertificates = #[] := by
+  induction history with
+  | refl => exact ⟨rfl, rfl, rfl⟩
+  | tail prior event ih =>
+    cases event with
+    | unchanged same _ =>
+      have phase := congrArg State.phase same
+      obtain ⟨path, verified, peer⟩ := ih (fun done => unfinished (phase.symm.trans done))
+      exact ⟨(congrArg State.verifiedPeerChain? same).symm.trans path,
+        (congrArg State.clientCertificateVerified same).symm.trans verified,
+        (congrArg State.peerCertificates same).symm.trans peer⟩
+    | opened _ _ => exact ih unfinished
+    | keyUpdate connected called =>
+      exact False.elim (unfinished ((congrArg State.phase (acceptKeyUpdate_view called)).trans connected))
+    | hello called _ =>
+      obtain ⟨phase, _, _, _, _, _, list, flag, published⟩ := hello_frame called
+      obtain ⟨path, verified, peer⟩ := ih (by rcases phase with p | p <;> rw [p] <;> decide)
+      exact ⟨published.trans path, flag.trans verified, list.trans peer⟩
+    | certificate phase called _ =>
+      have same := (authentication_frame called).2.2.2.2.2
+      obtain ⟨path, verified, peer⟩ := ih (by rw [phase]; decide)
+      exact ⟨(congrArg State.verifiedPeerChain? same).trans path,
+        (congrArg State.clientCertificateVerified same).trans verified,
+        (congrArg State.peerCertificates same).trans peer⟩
+    | requested phase _ called =>
+      have before := ih (by rw [phase]; decide)
+      unfold prepareRequestedClientFlight at called
+      split at called
+      · obtain ⟨⟨_, _⟩, _, called⟩ := bind_ok called
+        cases called
+        exact before
+      · cases called
+        exact before
+    | finished _ called _ =>
+      cases acceptClientFinished_checks called
+      exact False.elim (unfinished rfl)
 
 def CertificateSelection (config : Config) (state : State) : Prop :=
   ∃ before after message,
@@ -833,12 +884,12 @@ private structure Snapshot (config : Config) (state : State) : Prop where
   early : (state.phase = .waitingClientHello ∨ state.phase = .waitingSecondClientHello) →
     state.clientCertificateReceived = false
   pristine : state.clientCertificateReceived = false →
-    state.clientCertificateVerified = false ∧ state.pendingClientCertificates = #[] ∧
+    state.clientAuthenticationComplete = false ∧ state.pendingClientCertificates = #[] ∧
       state.peerCertificates = #[]
   pending : state.phase = .waitingClientFinished → state.clientCertificateReceived = true →
-    state.clientCertificateVerified = false → CertificateSelection config state
+    state.clientAuthenticationComplete = false → CertificateSelection config state
   authenticated : state.phase = .waitingClientFinished → state.clientCertificateReceived = true →
-    state.clientCertificateVerified = true → AuthenticationSelection config state
+    state.clientAuthenticationComplete = true → AuthenticationSelection config state
   finished : state.phase = .connected → FinishedSelection config state
 
 private theorem snapshot_transfer {config : Config} {state next : State}
@@ -846,13 +897,13 @@ private theorem snapshot_transfer {config : Config} {state next : State}
   have phase := congrArg State.phase same
   have policy := congrArg State.clientAuth same
   have received := congrArg State.clientCertificateReceived same
-  have verified := congrArg State.clientCertificateVerified same
+  have verified := congrArg State.clientAuthenticationComplete same
   have pending := congrArg State.pendingClientCertificates same
   have peer := congrArg State.peerCertificates same
   change next.phase = state.phase at phase
   change next.clientAuth = state.clientAuth at policy
   change next.clientCertificateReceived = state.clientCertificateReceived at received
-  change next.clientCertificateVerified = state.clientCertificateVerified at verified
+  change next.clientAuthenticationComplete = state.clientAuthenticationComplete at verified
   change next.pendingClientCertificates = state.pendingClientCertificates at pending
   change next.peerCertificates = state.peerCertificates at peer
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
@@ -879,7 +930,7 @@ private theorem snapshot_hello {config : Config} {state next : State}
     {message : Handshake.Message} {wire : ByteArray}
     (snapshot : Snapshot config state) (call : HelloAccepted state next message wire) :
     Snapshot config next := by
-  obtain ⟨beforePhase, afterPhase, policy, received, verified, pending, peer⟩ := hello_frame call
+  obtain ⟨beforePhase, afterPhase, policy, received, verified, pending, peer, _⟩ := hello_frame call
   have noReceived := snapshot.early beforePhase
   obtain ⟨noVerified, noPending, noPeer⟩ := snapshot.pristine noReceived
   have notConnected : state.phase ≠ .connected := by
@@ -931,7 +982,7 @@ private theorem snapshot_finished {config : Config} {state next : State}
   · intro h; rcases h with h | h <;> cases h
   · intro noReceived
     have pristine := snapshot.pristine noReceived
-    exact ⟨pristine.1, rfl, pristine.2.2⟩
+    exact ⟨pristine.1, rfl, pristine.2.1⟩
   · intro h; cases h
   · intro h; cases h
   · intro _
@@ -953,7 +1004,7 @@ private theorem snapshot_no_policy_received {config : Config} {state : State}
       cases certificateAccepted_checks called with
       | certificate configured _ _ _ => rw [configured] at missing; cases missing
       | signature configured _ _ _ => rw [configured] at missing; cases missing
-    cases verified : state.clientCertificateVerified with
+    cases verified : state.clientAuthenticationComplete with
     | false =>
       obtain ⟨_, _, _, _, _, _, called, _, same⟩ := snapshot.pending phase received verified
       exact False.elim (impossible called same)
@@ -999,13 +1050,13 @@ theorem History.connected_finished {config : Config} {state : State}
 theorem History.pending_certificate {config : Config} {state : State}
     (history : History (start config) state) (phase : state.phase = .waitingClientFinished)
     (received : state.clientCertificateReceived = true)
-    (notVerified : state.clientCertificateVerified = false) : CertificateSelection config state :=
+    (notVerified : state.clientAuthenticationComplete = false) : CertificateSelection config state :=
   (history_snapshot history).pending phase received notVerified
 
 theorem History.verified_authentication {config : Config} {state : State}
     (history : History (start config) state) (phase : state.phase = .waitingClientFinished)
     (received : state.clientCertificateReceived = true)
-    (verified : state.clientCertificateVerified = true) : AuthenticationSelection config state :=
+    (verified : state.clientAuthenticationComplete = true) : AuthenticationSelection config state :=
   (history_snapshot history).authenticated phase received verified
 
 theorem History.configured_policy {config : Config} {state : State}
@@ -1014,7 +1065,7 @@ theorem History.configured_policy {config : Config} {state : State}
 
 theorem History.unreceived_fields {config : Config} {state : State}
     (history : History (start config) state) (notReceived : state.clientCertificateReceived = false) :
-    state.clientCertificateVerified = false ∧ state.pendingClientCertificates = #[] ∧
+    state.clientAuthenticationComplete = false ∧ state.pendingClientCertificates = #[] ∧
       state.peerCertificates = #[] := (history_snapshot history).pristine notReceived
 
 theorem History.no_policy_received {config : Config} {state : State}

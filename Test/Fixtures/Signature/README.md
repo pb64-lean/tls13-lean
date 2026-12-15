@@ -48,3 +48,21 @@ The Ed25519 test also includes RFC 8032 section 7.1 test vector 1 (empty
 message), transcribed directly into the Lean test. Malformed RSA encodings are
 tested at the EMSA boundary so individual padding, DigestInfo, PSS mask, salt,
 and trailer failures are exercised deterministically.
+
+## SHA-2 chain and trust bundle vectors
+
+Run `regenerate-sha2.sh` with OpenSSL 3.6 and Python 3 to regenerate the three
+additional PEM files. The script discards all private keys. The RSA-2048 CA
+has a 160-bit serial and a long Common Name. It issues six Ed25519 leaves
+in this order, each independently verified by OpenSSL.
+
+| Serial | Issuer signature | Expected TLS chain result |
+| --- | --- | --- |
+| 1 | PKCS#1 v1.5 SHA-384 | Accept |
+| 2 | PKCS#1 v1.5 SHA-512 | Accept |
+| 3 | PSS SHA-384, MGF1 SHA-384, 48-byte salt | Accept |
+| 4 | PSS SHA-512, MGF1 SHA-512, 64-byte salt | Accept |
+| 5 | PSS SHA-384, MGF1 SHA-384, 47-byte salt | Reject |
+| 6 | PSS SHA-512, MGF1 SHA-384, 64-byte salt | Reject |
+
+The separate Ed448 anchor exercises diagnostics and recovery in mixed bundles.

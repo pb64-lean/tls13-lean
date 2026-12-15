@@ -92,6 +92,9 @@ private def serve (client : TCP.Socket.Client) (readSize : UInt64)
       logLine s!"HRR cookie={output.state.expectedCookie?.isSome} share={output.state.retryGroup?.isSome}"
     if !state.connected && output.state.connected then
       logLine s!"NEGOTIATED suite={repr output.state.suite} group={repr output.state.groupSelected}"
+      if config.clientAuth.isSome then
+        unless output.state.clientCertificateVerified && output.state.verifiedPeerChain?.isSome do
+          throw (IO.userError "required mTLS completed without a verified client path")
       logLine s!"CLIENT_CERTIFICATES {output.state.peerCertificates.size}"
     state := output.state
     unless output.plaintext.isEmpty do

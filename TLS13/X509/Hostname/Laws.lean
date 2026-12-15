@@ -25,22 +25,15 @@ def DNSReference (host : String) : Prop :=
 the separation between IP addresses and DNS names. -/
 inductive IdentityMatch (host : String) (leaf : Certificate) : Prop
   | ip {address san} :
-      parseIPLiteral host = some address →
+      parseStrictIPLiteral host = some address →
       leaf.tbsCertificate.extensions.subjectAltName = some san →
       address ∈ san.value.ipAddresses →
       IdentityMatch host leaf
   | dnsSAN {san name} :
-      parseIPLiteral host = none →
+      parseStrictIPLiteral host = none →
       DNSReference (normalizedDNSName host) →
       leaf.tbsCertificate.extensions.subjectAltName = some san →
       name ∈ san.value.dnsNames →
-      dnsNameMatches name (normalizedDNSName host) = true →
-      IdentityMatch host leaf
-  | commonName {name} :
-      parseIPLiteral host = none →
-      DNSReference (normalizedDNSName host) →
-      leaf.tbsCertificate.extensions.subjectAltName = none →
-      leaf.tbsCertificate.subject.commonNames[0]? = some name →
       dnsNameMatches name (normalizedDNSName host) = true →
       IdentityMatch host leaf
 
@@ -102,12 +95,13 @@ private theorem normalizeDNSHost_identity {host normalized : String}
 theorem verifyHostname_identity {host : String} {leaf : Certificate}
     (success : verifyHostname host leaf = .ok ()) :
     IdentityEvidence host leaf := by
-  unfold verifyHostname at success
+  unfold verifyHostname verify at success
   obtain ⟨checked, validated, success⟩ := except_bind_success success
   obtain ⟨equal, nonempty, ascii, noNul⟩ := validateHost_identity validated
   subst checked
   refine ⟨nonempty, ascii, noNul, ?_⟩
-  cases parsed : parseIPLiteral host with
+  simp only [profileIP] at success
+  cases parsed : parseStrictIPLiteral host with
   | some address =>
     simp only [parsed] at success
     cases extension : leaf.tbsCertificate.extensions.subjectAltName with
@@ -138,15 +132,7 @@ theorem verifyHostname_identity {host : String} {leaf : Certificate}
           obtain ⟨index, bound, matched⟩ := Array.any_eq_true.mp matching
           exact .dnsSAN parsed reference extension (Array.getElem_mem ..) matched
         · cases success
-      | none =>
-        simp only [extension] at success
-        cases first : leaf.tbsCertificate.subject.commonNames[0]? with
-        | none => simp [first] at success
-        | some name =>
-          simp only [first] at success
-          split at success
-          · exact .commonName parsed reference extension first ‹_›
-          · cases success
+      | none => simp only [extension] at success; cases success
     · cases success
 
 end TLS13.X509.Hostname

@@ -1,6 +1,8 @@
 module
 
 public import TLS13.X509.DER
+import Std.Data.HashMap.Basic
+import Std.Data.HashSet.Basic
 
 set_option backward.do.legacy true
 public section
@@ -15,21 +17,27 @@ abbrev Policy := ByteArray
 
 def anyPolicy : Policy := ⟨#[85,29,32,0]⟩
 
+/-- Bound the number of entries in each CertificatePolicies or PolicyMappings
+extension before allocating further policy data or growing the path graph. -/
+def maxPolicyEntries : Nat := 256
+
 structure Data where
   policies : Array Policy := #[]
   mappings : Array (Policy × Policy) := #[]
   requireExplicit : Option Int := none
   inhibitMapping : Option Int := none
   inhibitAny : Option Int := none
-  deriving Inhabited
+  deriving BEq, Inhabited
 
 private def read (reader : DER.Reader) (tag : DER.Tag) : Except String (DER.TLV × DER.Reader) := do
   let (value,next) ← reader.readTLV
   value.requireTag tag
   return (value,next)
 
-private def head (bytes : ByteArray) (tag : DER.Tag) : Except String DER.TLV := do
-  return (← read (DER.Reader.ofBytes bytes) tag).1
+private def head (bytes : ByteArray) (tag : DER.Tag) (strict : Bool) : Except String DER.TLV := do
+  let (value, tail) ← read (DER.Reader.ofBytes bytes) tag
+  if strict then tail.requireEnd "policy extension"
+  return value
 
 /-- Go's newOIDFromDER checks minimal base-128 groups without imposing an
 artificial arc-size bound or converting the arcs to machine integers. -/
@@ -41,29 +49,85 @@ def validOID (bytes : ByteArray) : Bool := Id.run do
     first := byte < 128
   return first
 
-private def policies (bytes : ByteArray) : Except String (Array Policy) := do
-  let mut reader := (← head bytes DER.Tag.sequence).reader
+private def displayText (value : DER.TLV) : Except String Unit := do
+  if value.tag.tagClass != .universal || value.contents.isEmpty then throw "invalid DisplayText"
+  let valid := match value.tag.number with
+    | 12 => (String.fromUTF8? value.contents).isSome
+    | 22 => value.contents.data.all (· ≤ 127)
+    | 26 => value.contents.data.all (fun b => 32 ≤ b && b ≤ 126)
+    | 30 => value.contents.size % 2 == 0
+    | _ => false
+  unless valid do throw "invalid DisplayText"
+
+/-- Recognize the two RFC 5280 §4.2.1.4 policy qualifiers. Their original
+bytes remain available for display in the enclosing raw extension. -/
+private def checkQualifier (id : ByteArray) (value : DER.TLV) (required : Bool) :
+    Except String Unit := do
+  if id == ByteArray.mk #[43,6,1,5,5,7,2,1] then
+    value.requireTag ⟨.universal,false,22⟩ "CPSuri"
+    unless value.contents.data.all (· ≤ 127) do throw "invalid CPSuri"
+  else if id == ByteArray.mk #[43,6,1,5,5,7,2,2] then
+    value.requireTag DER.Tag.sequence "UserNotice"
+    let mut fields := value.reader
+    if !fields.atEnd then
+      let (field, rest) ← fields.readTLV
+      if field.tag == DER.Tag.sequence then
+        let (organization, cursor) ← field.reader.readTLV
+        displayText organization
+        let (numbers, cursor) ← read cursor DER.Tag.sequence
+        cursor.requireEnd "NoticeReference"
+        for number in ← DER.decodeAll numbers.contents do
+          number.requireTag DER.Tag.integer "noticeNumber"
+        fields := rest
+    if !fields.atEnd then
+      let (text, rest) ← fields.readTLV
+      displayText text
+      rest.requireEnd "UserNotice"
+  else if required then throw "unrecognized policy qualifier"
+
+private def policies (bytes : ByteArray) (strict critical : Bool) : Except String (Array Policy) := do
+  let mut reader := (← head bytes DER.Tag.sequence strict).reader
+  if strict && reader.atEnd then throw "empty policy sequence"
   let mut result := #[]
-  for _ in [:bytes.size] do
+  let mut seen : Std.HashSet Policy := {}
+  for _ in [:maxPolicyEntries] do
     if reader.atEnd then return result
     let (entry,next) ← read reader DER.Tag.sequence
-    let (oid,_) ← read entry.reader DER.Tag.objectIdentifier
-    if !validOID oid.contents || result.any (fun old => old == oid.contents) then throw "invalid OID"
+    let (oid,fields) ← read entry.reader DER.Tag.objectIdentifier
+    unless validOID oid.contents do throw "invalid OID"
+    let (duplicate, updated) := seen.containsThenInsert oid.contents
+    if duplicate then throw "duplicate policy OID"
+    seen := updated
+    if strict && !fields.atEnd then
+      let (qualifiers, tail) ← read fields DER.Tag.sequence
+      tail.requireEnd "PolicyInformation"
+      if qualifiers.contents.isEmpty then throw "empty policy qualifiers"
+      for qualifier in ← DER.decodeAll qualifiers.contents do
+        qualifier.requireTag DER.Tag.sequence "PolicyQualifierInfo"
+        let (id, rest) ← read qualifier.reader DER.Tag.objectIdentifier
+        unless validOID id.contents do throw "invalid policy qualifier OID"
+        let (value, rest) ← rest.readTLV
+        rest.requireEnd "PolicyQualifierInfo"
+        checkQualifier id.contents value (critical || oid.contents == anyPolicy)
     result := result.push oid.contents
     reader := next
-  if reader.atEnd then return result else throw "invalid policy sequence"
+  if reader.atEnd then return result else throw "too many certificate policies"
 
-private def mappings (bytes : ByteArray) : Except String (Array (Policy × Policy)) := do
-  let mut reader := (← head bytes DER.Tag.sequence).reader
+private def mappings (bytes : ByteArray) (strict : Bool) : Except String (Array (Policy × Policy)) := do
+  let mut reader := (← head bytes DER.Tag.sequence strict).reader
+  if strict && reader.atEnd then throw "empty policy sequence"
   let mut result := #[]
-  for _ in [:bytes.size] do
+  for _ in [:maxPolicyEntries] do
     if reader.atEnd then return result
     let (entry,next) ← read reader DER.Tag.sequence
     let (issuer,cursor) ← read entry.reader DER.Tag.objectIdentifier
-    let (subject,_) ← read cursor DER.Tag.objectIdentifier
+    let (subject,tail) ← read cursor DER.Tag.objectIdentifier
+    if strict then
+      tail.requireEnd "PolicyMapping"
+      unless validOID issuer.contents && validOID subject.contents do throw "invalid policy mapping OID"
     result := result.push (issuer.contents,subject.contents)
     reader := next
-  if reader.atEnd then return result else throw "invalid mapping sequence"
+  if reader.atEnd then return result else throw "too many policy mappings"
 
 private def signed (bytes : ByteArray) : Except String Int := do
   if bytes.isEmpty || bytes.size > 8 then throw "invalid integer size"
@@ -82,30 +146,40 @@ private def optionalConstraint (reader : DER.Reader) (number : Nat) :
   let (value,next) ← read reader (constraintTag number)
   return (some (← signed value.contents),next)
 
-private def constraints (bytes : ByteArray) : Except String (Option Int × Option Int) := do
-  let reader := (← head bytes DER.Tag.sequence).reader
+private def constraints (bytes : ByteArray) (strict : Bool) : Except String (Option Int × Option Int) := do
+  let reader := (← head bytes DER.Tag.sequence strict).reader
   let (explicit,reader) ← optionalConstraint reader 0
-  let (mapping,_) ← optionalConstraint reader 1
+  let (mapping,tail) ← optionalConstraint reader 1
+  if strict then
+    tail.requireEnd "PolicyConstraints"
+    if explicit.isNone && mapping.isNone then throw "empty policy constraints"
+    if explicit.any (· < 0) || mapping.any (· < 0) then throw "negative policy constraint"
   return (explicit,mapping)
 
+/-- Both certificate decoders use strict, complete DER framing for path
+controls. The standalone Go policy-vector adapter also supports its source's
+more permissive input grammar. -/
+def parseExtension (data : Data) (oid : OID) (bytes : ByteArray)
+    (critical : Bool := false) (strict : Bool := true) :
+    Except String Data := do
+  if oid.arcs == #[2,5,29,32] then
+    return {data with policies := ← (policies bytes strict critical).mapError (fun _ => "x509: invalid certificate policies")}
+  else if oid.arcs == #[2,5,29,33] then
+    return {data with mappings := ← (mappings bytes strict).mapError (fun _ => "x509: invalid policy mappings extension")}
+  else if oid.arcs == #[2,5,29,36] then
+    let (explicit,mapping) ← (constraints bytes strict).mapError (fun _ => "x509: invalid policy constraints extension")
+    return {data with requireExplicit := explicit, inhibitMapping := mapping}
+  else if oid.arcs == #[2,5,29,54] then
+    let value ← (do signed (← head bytes DER.Tag.integer strict).contents).mapError
+      (fun _ => "x509: invalid inhibit any policy extension")
+    if strict && value < 0 then throw "x509: invalid inhibit any policy extension"
+    return {data with inhibitAny := some value}
+  return data
+
 /-- Source-compatible extension decoding, including ignored qualifiers and
-trailing bytes, duplicate-policy rejection, and signed 64-bit counters. Duplicate
-extension OIDs are rejected by the enclosing receiving certificate parser. -/
-def parse (extensions : Array (OID × ByteArray)) : Except String Data := do
-  let mut result : Data := {}
-  for (oid,bytes) in extensions do
-    if oid.arcs == #[2,5,29,32] then
-      result := {result with policies := ← (policies bytes).mapError (fun _ => "x509: invalid certificate policies")}
-    else if oid.arcs == #[2,5,29,33] then
-      result := {result with mappings := ← (mappings bytes).mapError (fun _ => "x509: invalid policy mappings extension")}
-    else if oid.arcs == #[2,5,29,36] then
-      let (explicit,mapping) ← (constraints bytes).mapError (fun _ => "x509: invalid policy constraints extension")
-      result := {result with requireExplicit := explicit, inhibitMapping := mapping}
-    else if oid.arcs == #[2,5,29,54] then
-      let value ← (do signed (← head bytes DER.Tag.integer).contents).mapError
-        (fun _ => "x509: invalid inhibit any policy extension")
-      result := {result with inhibitAny := some value}
-  return result
+trailing bytes, duplicate-policy rejection, and signed 64-bit counters. -/
+def parse (extensions : Array (OID × ByteArray)) : Except String Data :=
+  extensions.foldlM (fun data (oid, bytes) => parseExtension data oid bytes (strict := false)) {}
 
 structure CertificateData where
   data : Data := {}
@@ -188,11 +262,14 @@ private def applyMappings (graph : Graph) (data : Data) (allowMapping : Bool) : 
       if let some id := findPolicy graph graph.depth issuer then graph := remove graph id
       graph := prune graph
   else
-    let mut seen : Array Policy := #[]
-    for (issuer,_) in data.mappings do
-      if seen.any (· == issuer) then continue
-      seen := seen.push issuer
-      let expected := (data.mappings.filter (fun pair => pair.1 == issuer)).map (·.2)
+    -- Group once while retaining the source order of both issuers and subjects.
+    let mut issuers := #[]
+    let mut subjects : Std.HashMap Policy (Array Policy) := {}
+    for (issuer,subject) in data.mappings do
+      if !subjects.contains issuer then issuers := issuers.push issuer
+      subjects := subjects.alter issuer fun previous => some ((previous.getD #[]).push subject)
+    for issuer in issuers do
+      let expected := subjects.getD issuer #[]
       if let some id := findPolicy graph graph.depth issuer then
         graph := {graph with nodes := graph.nodes.modify id fun node => {node with expected}}
       else if let some id := findPolicy graph graph.depth anyPolicy then

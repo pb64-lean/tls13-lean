@@ -456,7 +456,10 @@ def CompletedHelloFrame (before after : State) : Prop :=
   after.peerCertificates = before.peerCertificates ∧
   after.ticketConfig = none ∧ after.x25519Private = .empty ∧
   after.p256Private = none ∧ after.p384Private = none ∧ after.p521Private = none ∧
-  after.mlkemEntropy = none ∧ after.signingKey = none
+  after.mlkemEntropy = none ∧ after.signingKey = none ∧
+  after.clientAuthenticationComplete = before.clientAuthenticationComplete ∧
+  after.pendingVerifiedChain? = before.pendingVerifiedChain? ∧
+  after.verifiedPeerChain? = before.verifiedPeerChain?
 
 theorem completeCertificateFlight_frame {state next : State} {hello : Handshake.ClientHello}
     {group : Handshake.NamedGroup} {transcriptPrefix serverPublic shared wire : ByteArray}
@@ -465,7 +468,7 @@ theorem completeCertificateFlight_frame {state next : State} {hello : Handshake.
   unfold completeCertificateFlight at completed
   simp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at completed
   repeat' first | (split at completed) | (cases completed)
-  all_goals exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  all_goals exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 theorem completeResumedClientHello_frame {state next : State} {hello : Handshake.ClientHello}
     {group : Handshake.NamedGroup} {transcriptPrefix serverPublic shared wire : ByteArray}
@@ -475,7 +478,7 @@ theorem completeResumedClientHello_frame {state next : State} {hello : Handshake
   unfold completeResumedClientHello at completed
   simp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at completed
   repeat' first | (split at completed) | (cases completed)
-  all_goals exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  all_goals exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 theorem completeClientHello_frame_shared {state next : State} {hello : Handshake.ClientHello}
     {group : Handshake.NamedGroup} {transcriptPrefix wire : ByteArray}

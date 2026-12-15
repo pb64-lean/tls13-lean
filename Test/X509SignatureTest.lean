@@ -512,11 +512,93 @@ private def testCertificateVerifySchemeCompatibility
     (!Signature.certificateVerifySchemeCompatible
       .ecdsaSecp256r1Sha256 ed25519SPKI)
 
+private def readSignaturePEM (name : String) : IO String := do
+  IO.FS.readFile (← resolveFixture s!"Test/Fixtures/Signature/{name}.pem")
+
+private def testResilientTrustStore : IO Certificate := do
+  let pem ← readSignaturePEM "rsa-sha2-root"
+  let legacy ← readSignaturePEM "ed448-root"
+  let malformed := "-----BEGIN CERTIFICATE-----\ninvalid!\n-----END CERTIFICATE-----\n"
+  let incomplete := "-----BEGIN CERTIFICATE-----\nAAAA\n"
+  expectError "strict loader rejects unsupported key" (Chain.TrustStore.decodePEM (pem ++ legacy))
+  expectError "zero supported roots" (Chain.TrustStore.decodePEMResilient legacy)
+  expectError "no roots" (Chain.TrustStore.decodePEMResilient "")
+  let (store, diagnostics) ← expectOk "resilient loader"
+    (Chain.TrustStore.decodePEMResilient (legacy ++ pem ++ malformed ++ pem ++ incomplete))
+  check "skip unsupported Ed448 and malformed blocks, preserve following roots"
+    (store.anchors.size == 2 && diagnostics.size == 3 &&
+      diagnostics[0]!.contains "unsupported SubjectPublicKeyInfo algorithm 1.3.101.113")
+  let root := store.anchors[0]!
+  check "preserve long CA common names" (root.tbsCertificate.subject.commonNames[0]!.length > 64)
+  check "positive serial with 20 unsigned octets"
+    (root.tbsCertificate.serialNumber == 0x80112233445566778899aabbccddeeff00112233)
+  let some offset := findBytes? root.encoded (h "02150080112233445566")
+    | throw (IO.userError "missing serial number")
+  expectError "21 unsigned serial octets" (Certificate.decode (root.encoded.set! (offset + 2) 1))
+  expectError "redundant serial padding" (Certificate.decode (root.encoded.set! (offset + 3) 0x7f))
+  expectError "negative serial" (Certificate.decode (root.encoded.set! (offset + 2) 0x80))
+  return root
+
+private def testSHA2Chains : IO Unit := do
+  let root ← testResilientTrustStore
+  let leaves ← expectOk "SHA-2 leaves" (Certificate.decodePEM (← readSignaturePEM "rsa-sha2-leaves"))
+  let store : Chain.TrustStore := { anchors := #[root] }
+  check "fixture count" (leaves.size == 6)
+  let expected := #[OID.sha384WithRSAEncryption, OID.sha512WithRSAEncryption,
+    OID.rsassaPss, OID.rsassaPss, OID.rsassaPss, OID.rsassaPss]
+  for i in [:leaves.size] do
+    let leaf := leaves[i]!
+    let label := s!"SHA-2 leaf {i+1}"
+    check (label ++ " algorithm") (leaf.signatureAlgorithm.oid == expected[i]!)
+    let peer ← expectOk (label ++ " peer decode") (Certificate.decodePeer leaf.encoded)
+    for certificate in #[leaf, peer] do
+      let validation := Chain.validate 1800000000 certificate #[] store
+      if i < 4 then
+        match validation with
+        | .error reason => throw (IO.userError s!"{label} rejected: {reason}")
+        | .ok verified => check (label ++ " path") (verified.path == #[certificate,root])
+        let changed := {certificate with signature := flipped certificate.signature 9}
+        check (label ++ " signature mutation") (!(Chain.validate 1800000000 changed #[] store).isOk)
+      else
+        -- Valid OpenSSL signatures outside the profile. One has a short
+        -- salt, the other has a mismatched MGF1 digest.
+        expectError (label ++ " PSS profile") (Signature.parsePSSSignatureParameters certificate.signatureAlgorithm)
+        check (label ++ " reject chain") (!validation.isOk)
+  let rsae := root.tbsCertificate.subjectPublicKeyInfo
+  for (index, hash, scheme, other, code) in [
+      (2, RSA.Hash.sha384, Signature.CertificateVerifyScheme.rsaPssPssSha384,
+        Signature.CertificateVerifyScheme.rsaPssPssSha512, (0x080a : UInt16)),
+      (3, .sha512, .rsaPssPssSha512, .rsaPssPssSha384, 0x080b)] do
+    let leaf := leaves[index]!
+    let params ← expectOk "PSS SHA-2 profile" (Signature.parsePSSSignatureParameters leaf.signatureAlgorithm)
+    check "matching hash and salt" (params.hash == hash && params.saltLength == hash.length)
+    let restricted := {rsae with algorithm := leaf.signatureAlgorithm}
+    let unrestricted := {rsae with algorithm := {leaf.signatureAlgorithm with parameters := none}}
+    check "PSS-OID scheme and key constraints"
+      (scheme.code == code && scheme.rsaHash? == some hash &&
+        Signature.certificateVerifySchemeCompatible scheme restricted &&
+        Signature.certificateVerifySchemeCompatible scheme unrestricted &&
+        !Signature.certificateVerifySchemeCompatible scheme rsae &&
+        !Signature.certificateVerifySchemeCompatible other restricted)
+    check "PSS signature with constrained SPKI"
+      (Signature.verifyX509 leaf.signatureAlgorithm restricted leaf.tbsCertificate.encoded leaf.signature)
+    let some raw := restricted.algorithm.parameters
+      | throw (IO.userError "missing PSS key parameters")
+    let some shortSalt := setAtFound raw.encoded (h "a2030201" |>.push (UInt8.ofNat hash.length)) 4 32
+      | throw (IO.userError "missing PSS salt length")
+    let shortAlgorithm ← pssAlgorithmWithParameters "32-byte PSS salt" shortSalt
+    let shortKey := {rsae with algorithm := shortAlgorithm}
+    check "TLS CertificateVerify rejects a 32-byte SPKI salt for SHA-384 and SHA-512"
+      (!Signature.certificateVerifySchemeCompatible scheme shortKey)
+    check "X.509 issuer salt length remains a minimum"
+      (Signature.verifyX509 leaf.signatureAlgorithm shortKey leaf.tbsCertificate.encoded leaf.signature)
+
 def main : IO Unit := do
   testConversions
   testServerCertificateVerifyContent
   testEd25519RFC8032
   testPSSParameterParsing
+  testSHA2Chains
 
   let rsa ← readCertificate (← resolveFixture "Test/Fixtures/X509/rsa2048.pem")
   let p256 ← readCertificate (← resolveFixture "Test/Fixtures/X509/p256.pem")

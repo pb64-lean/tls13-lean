@@ -185,14 +185,14 @@ structure ClientSigning (keyPair : Tls.Signing.Key → TLS13.X509.PublicKey → 
   emission : Signing.ClientEmission source.finishedBefore
     (source.finishedBefore.transcript ++ source.finishedMessage.encoded) bytes
   publicKey : TLS13.X509.PublicKey
-  paired : keyPair (.ed25519 emission.identity.signingKey) publicKey
+  paired : keyPair emission.identity.signingKey publicKey
 
 def ClientSigning.event {keyPair : Tls.Signing.Key → TLS13.X509.PublicKey → Prop}
     (signing : ClientSigning keyPair) : SignatureEmission where
   principal := signing.principal
   session := signing.session
   role := .client
-  scheme := .ed25519
+  scheme := signing.emission.scheme.signatureScheme
   publicKey := signing.publicKey
   transcript := (signing.source.finishedBefore.transcript ++ signing.source.finishedMessage.encoded) ++
     signing.emission.certificate.encoded
@@ -893,12 +893,14 @@ private def bridge_context {model : HaclStar.Model}
 end ServerContext
 
 /-- One honest client signing and a single context for its paired handshake
-suffice even though `ServerSecurity` covers all witnesses of that pairing. -/
+suffice even though `ServerSecurity` covers all witnesses of that pairing.
+The same RSA public key can admit more than one PSS digest. -/
 theorem serverSecurity_nonempty {model : HaclStar.Model} {config : Server.Config}
     {delivery : Server.Authentication.Delivery config} (session : ServerDelivery delivery)
     {policy : Server.ClientAuthPolicy}
     (peer : Peers.ServerEvidence.Peer config session.source.finishedBefore policy)
     {keyPair : Tls.Signing.Key → TLS13.X509.PublicKey → Prop} (signing : ClientSigning keyPair)
+    (scheme : signing.event.scheme = peer.query.scheme)
     (key : signing.publicKey = peer.query.publicKey)
     (transcript : signing.event.transcript = peer.signatureBefore.transcript)
     {authentication : ClientAuthentication signing.source}
@@ -910,7 +912,7 @@ theorem serverSecurity_nonempty {model : HaclStar.Model} {config : Server.Config
   have suite := bridge.paired.suite.trans
     (negotiated.symm.trans (retained.symm.trans peer.signatureSuite.symm))
   obtain ⟨integrity, binding⟩ := singleton_signature (event := signing.event) (query := peer.query)
-    rfl rfl key transcript (congrArg CipherSuite.hash suite)
+    rfl scheme key transcript (congrArg CipherSuite.hash suite)
   refine ⟨⟨keyPair, [signing], [peer.query], fun pk => pk = signing.publicKey,
     integrity, binding, List.mem_singleton_self _, key.symm, ?_⟩⟩
   intro candidate member _ _

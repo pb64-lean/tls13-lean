@@ -22,7 +22,10 @@ theorem Signing.ServerEmission.inputs_equal {call : Signing.ServerCall}
     first.sharedSecret = second.sharedSecret ∧ first.hello = second.hello ∧
       first.transcript = second.transcript ∧ first.verify = second.verify := by
   have keyEq := Option.some.inj (first.keySelected.symm.trans second.keySelected)
-  have schemeEq := Except.ok.inj (first.schemeSelected.symm.trans second.schemeSelected)
+  have spkiEq := Except.ok.inj (first.credential.symm.trans second.credential)
+  have selected := first.schemeSelected
+  rw [spkiEq] at selected
+  have schemeEq := Except.ok.inj (selected.symm.trans second.schemeSelected)
   have exchange := Prod.mk.inj (Except.ok.inj (first.exchange.symm.trans second.exchange))
   have hello := first.helloEncoded
   rw [exchange.1] at hello
@@ -95,7 +98,7 @@ theorem Signing.ServerCall.finished_emission (call : Signing.ServerCall) :
   obtain ⟨⟨publicShare, sharedSecret⟩, exchange, success⟩ := Signing.bind_ok success
   unfold Server.completeCertificateFlight at success
   simp only [pure_bind] at success
-  obtain ⟨_, _, success⟩ := Signing.bind_ok success
+  obtain ⟨spki, credential, success⟩ := Signing.bind_ok success
   obtain ⟨_, success⟩ := Signing.guard_ok success
   obtain ⟨scheme, schemeSelected, success⟩ := Signing.bind_ok success
   have keyPresent : ∃ key, call.before.signingKey = some key := by
@@ -150,7 +153,7 @@ theorem Signing.ServerCall.finished_emission (call : Signing.ServerCall) :
           fields⟩
     obtain ⟨advanced, writeSelected, clientSelected, policy, keptTranscript, fields⟩ := final
     let signing : Signing.ServerEmission call := {
-      key, scheme, keySelected, schemeSelected
+      key, spki, scheme, credential, keySelected, schemeSelected
       publicShare, sharedSecret, hello, extensions, request, certificate, verify
       transcript := (((call.transcriptPrefix ++ hello.encoded) ++ extensions.encoded) ++ request) ++
         certificate.encoded

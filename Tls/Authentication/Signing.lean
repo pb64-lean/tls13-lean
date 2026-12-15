@@ -39,9 +39,13 @@ noncomputable def serverAlpn (state : Server.State) (hello : Handshake.ClientHel
 def ServerRequest (state : Server.State) (bytes : ByteArray) : Prop :=
   Server.certificateRequestFlight state = .ok bytes
 
+def ServerCredential (state : Server.State) (spki : SubjectPublicKeyInfo) : Prop :=
+  Server.checkCertificateConfig state = .ok spki
+
 /-- Exact certificate-signing inputs of one successful server flight. -/
 structure ServerEmission (call : ServerCall) where
   key : Tls.Signing.Key
+  spki : SubjectPublicKeyInfo
   scheme : Tls.Signing.Scheme
   publicShare : ByteArray
   sharedSecret : ByteArray
@@ -53,7 +57,8 @@ structure ServerEmission (call : ServerCall) where
   transcript : ByteArray
   signature : ByteArray
   keySelected : call.before.signingKey = some key
-  schemeSelected : Server.checkSignatureOffer call.before call.hello = .ok scheme
+  credential : ServerCredential call.before spki
+  schemeSelected : Server.checkSignatureOffer call.before call.hello spki = .ok scheme
   exchange : ServerExchange call.before call.hello call.group publicShare sharedSecret
   helloEncoded : Handshake.encodeServerHello call.before.serverRandom
     call.hello.legacySessionId call.group publicShare call.before.suite.code = .ok hello
@@ -124,7 +129,7 @@ theorem ServerCall.emission (call : ServerCall) : Nonempty (ServerEmission call)
   obtain ⟨⟨publicShare, sharedSecret⟩, exchange, success⟩ := bind_ok success
   unfold Server.completeCertificateFlight at success
   simp only [pure_bind] at success
-  obtain ⟨_, _, success⟩ := bind_ok success
+  obtain ⟨spki, credential, success⟩ := bind_ok success
   obtain ⟨_, success⟩ := guard_ok success
   obtain ⟨scheme, schemeSelected, success⟩ := bind_ok success
   have keyPresent : ∃ key, call.before.signingKey = some key := by
@@ -144,7 +149,7 @@ theorem ServerCall.emission (call : ServerCall) : Nonempty (ServerEmission call)
     obtain ⟨signature, signed, success⟩ := bind_ok success
     obtain ⟨verify, verifyEncoded, _⟩ := bind_ok success
     exact ⟨{
-      key, scheme, keySelected, schemeSelected
+      key, spki, scheme, credential, keySelected, schemeSelected
       publicShare, sharedSecret, hello, extensions, request, certificate, verify
       transcript := (((call.transcriptPrefix ++ hello.encoded) ++ extensions.encoded) ++ request) ++
         certificate.encoded
@@ -236,16 +241,19 @@ def ClientAuthentication (state : Client.State) (transcript bytes : ByteArray) :
 /-- Exact certificate-signing inputs of an authenticated client flight. -/
 structure ClientEmission (state : Client.State) (transcriptPrefix bytes : ByteArray) where
   identity : Identity
+  scheme : Tls.Signing.Scheme
   certificate : Handshake.Message
   verify : Handshake.Message
   signature : ByteArray
   requested : state.certificateRequested = true
-  permitted : state.clientSignaturePermitted = true
   selected : state.identity = some identity
+  schemeSelected : Tls.Signing.selectScheme identity.signingKey
+    (Tls.Signing.compatibleOffers identity.subjectPublicKeyInfo state.clientSignatureAlgorithms) = some scheme
   certificateEncoded : Handshake.encodeClientCertificate identity.certificateChain = .ok certificate
-  signed : signature = HaclStar.Signature.ed25519Sign identity.signingKey
+  signed : Tls.Signing.sign identity.signingKey scheme
     (Role.signedContent .client (transcriptPrefix ++ certificate.encoded) state.suite.hash)
-  verifyEncoded : Handshake.encodeCertificateVerify Handshake.ed25519 signature = .ok verify
+    state.clientSigningEntropy = .ok signature
+  verifyEncoded : Handshake.encodeCertificateVerify scheme.code signature = .ok verify
   bytesEq : bytes = certificate.encoded ++ verify.encoded
 
 inductive ClientFlight (state : Client.State) (transcriptPrefix : ByteArray) : ByteArray → Prop where
@@ -253,7 +261,7 @@ inductive ClientFlight (state : Client.State) (transcriptPrefix : ByteArray) : B
       ClientFlight state transcriptPrefix ByteArray.empty
   | anonymous {certificate : Handshake.Message}
       (requested : state.certificateRequested = true)
-      (noIdentity : (if state.clientSignaturePermitted then state.identity else none) = none)
+      (noIdentity : state.clientCredential? = none)
       (encoded : Handshake.encodeClientCertificate #[] = .ok certificate) :
       ClientFlight state transcriptPrefix certificate.encoded
   | signed {bytes : ByteArray} (emission : ClientEmission state transcriptPrefix bytes) :
@@ -271,34 +279,43 @@ theorem client_authentication_flight {state : Client.State} {transcriptPrefix by
   · rename_i requested
     simp only [pure_bind] at success
     obtain ⟨certificate, certificateEncoded, success⟩ := bind_ok success
-    cases selected : (if state.clientSignaturePermitted then state.identity else none) with
+    cases selected : state.clientCredential? with
     | none =>
       simp only [selected] at success certificateEncoded
       cases success
       exact .anonymous (by simpa using requested) selected
         (client_liftHandshake_ok certificateEncoded)
-    | some identity =>
+    | some pair =>
+      obtain ⟨identity, scheme⟩ := pair
       simp only [selected] at success certificateEncoded
       obtain ⟨content, encoded, success⟩ := bind_ok success
+      obtain ⟨signature, signed, success⟩ := bind_ok success
       obtain ⟨verify, verifyEncoded, success⟩ := bind_ok success
       cases success
-      have permitted : state.clientSignaturePermitted = true := by
-        split at selected
-        · assumption
-        · cases selected
-      have identitySelected : state.identity = some identity := by
-        simpa only [permitted, ↓reduceIte] using selected
+      unfold Client.State.clientCredential? at selected
+      obtain ⟨_, identitySelected, selected⟩ := Option.bind_eq_some_iff.mp selected
+      obtain ⟨_, schemeSelected, selected⟩ := Option.bind_eq_some_iff.mp selected
+      cases selected
       exact .signed {
-        identity, certificate, verify
-        signature := HaclStar.Signature.ed25519Sign identity.signingKey content
+        identity, scheme, certificate, verify, signature
         requested := by simpa using requested
-        permitted
         selected := identitySelected
+        schemeSelected
         certificateEncoded := client_liftHandshake_ok certificateEncoded
-        signed := congrArg (HaclStar.Signature.ed25519Sign identity.signingKey)
-          (client_content (client_liftHandshake_ok encoded))
+        signed := by
+          simpa only [client_content (client_liftHandshake_ok encoded)] using
+            client_liftHandshake_ok signed
         verifyEncoded := client_liftHandshake_ok verifyEncoded
         bytesEq := rfl }
+
+/-- The signed client scheme was offered by the server and permitted by the
+selected identity. -/
+theorem ClientEmission.scheme_offered {state : Client.State} {transcriptPrefix bytes : ByteArray}
+    (emission : ClientEmission state transcriptPrefix bytes) :
+    state.clientSignatureAlgorithms.contains emission.scheme.code = true ∧
+    emission.identity.signingKey.supports emission.scheme = true :=
+  ⟨Tls.Signing.compatibleOffers_subset (Tls.Signing.selectScheme_offered emission.schemeSelected),
+    Tls.Signing.sign_supported emission.signed⟩
 
 /-- One successful client Finished flight construction. -/
 structure ClientCall where
@@ -328,7 +345,7 @@ theorem ClientCall.authentication (call : ClientCall) :
 theorem ClientEmission.verifier_message {state : Client.State} {transcriptPrefix bytes : ByteArray}
     (emission : ClientEmission state transcriptPrefix bytes) :
     Handshake.parseCertificateVerify emission.verify = .ok {
-      algorithm := Handshake.ed25519, signature := emission.signature,
+      algorithm := emission.scheme.code, signature := emission.signature,
       encoded := emission.verify.encoded } :=
   Handshake.encodeCertificateVerify_parse emission.verifyEncoded
 

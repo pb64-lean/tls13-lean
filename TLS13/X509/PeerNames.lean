@@ -59,6 +59,14 @@ def domainValidBytes (bytes : ByteArray) (constraint : Bool := false) : Bool := 
 def domainValid (text : String) (constraint : Bool := false) : Bool :=
   domainValidBytes text.toUTF8 constraint
 
+/-- ASCII hostname syntax for SNI and constrained URI hosts. The caller
+handles IP literals and any leading constraint or trailing root dot. -/
+def validDNSHost (host : String) : Bool :=
+  !host.isEmpty && host.utf8ByteSize ≤ 253 && (host.splitOn ".").all fun label =>
+    !label.isEmpty && label.utf8ByteSize ≤ 63 &&
+      !label.startsWith "-" && !label.endsWith "-" &&
+      label.toList.all (fun c => c.isAlphanum || c == '-')
+
 /-- The chain verifier's domain parser differs from the parser's length gate. -/
 def labels? (text : String) : Option (List String) :=
   if text.isEmpty then some [] else
@@ -123,6 +131,7 @@ def mailbox? (text : String) : Option Mailbox := do
         (localText.splitOn "..").length > 1 then return ← none
   unless index < bytes.size && bytes.get! index == 64 do return ← none
   let domain := String.fromUTF8! (bytes.extract (index+1) bytes.size)
+  if domain.isEmpty then return ← none
   let _ ← labels? domain
   return {localPart := String.fromUTF8! localPart, domain}
 
@@ -139,12 +148,29 @@ def matchDomain (domain constraint : String) : Except String Bool := do
   return (domainLabels.take constraintLabels.length).map String.toLower ==
     constraintLabels.map String.toLower
 
+/-- A permitted subtree must cover the whole SAN. For exclusions also
+reject a subtree rooted below the wildcard suffix, even when its first
+label differs from the literal `*`. Compare on label boundaries. -/
+def overlapsExcludedDNS (name constraint : String) : Except String Bool := do
+  if ← matchDomain name constraint then return true
+  unless name.startsWith "*." do return false
+  let base := if constraint.startsWith "." then (constraint.drop 1).toString else constraint
+  matchDomain base (name.drop 2).toString
+
+/-- RFC 5280 §4.2.1.10 gives a bare URI or rfc822Name host an exact
+meaning. Only a leading period allows descendants. DNS constraints retain
+their suffix semantics. Keep the empty-constraint compatibility rule. -/
+private def matchHost (host constraint : String) : Except String Bool := do
+  let matchesDomain ← matchDomain host constraint
+  return matchesDomain && (constraint.isEmpty || constraint.startsWith "." ||
+    host.toLower == constraint.toLower)
+
 def matchEmail (mailbox : Mailbox) (constraint : String) : Except String Bool := do
   if constraint.contains '@' then
     let some wanted := mailbox? constraint
       | throw s!"x509: internal error: cannot parse constraint {quote constraint}"
     return mailbox.localPart == wanted.localPart && mailbox.domain.toLower == wanted.domain.toLower
-  else matchDomain mailbox.domain constraint
+  else matchHost mailbox.domain constraint
 
 /-- Compatibility projection for callers needing a display host. Production
 certificate admission and matching retain `PeerURI.Parsed.host` as bytes. -/
@@ -159,28 +185,43 @@ def renderURI (text : String) : Except String String :=
   ((PeerURI.parse text.toUTF8).mapError (fun error => decodeUTF8Replacing error.detail)).map
     (fun parsed => decodeUTF8Replacing (PeerURI.render parsed))
 
-/-- The source URI-specific gates precede domain matching, including its empty
-constraint fast path. SplitHostPort retains decoded bytes and exact errors. -/
-def constraintHost (parsed : PeerURI.Parsed) : Except String ByteArray := do
+/-- A URI subtree names a DNS host or a leading-dot domain. Empty subtrees
+are retained for the receiving verifier and rejected by strict validation. -/
+def checkURIConstraint (constraint : String) : Except String Unit := do
+  if constraint.isEmpty then return ()
+  let host := if constraint.startsWith "." then (constraint.drop 1).toString else constraint
+  if (PeerIP.parseAddr host.toUTF8).isOk then
+    throw s!"x509: failed to parse URI constraint {quote constraint}: cannot be IP address"
+  unless validDNSHost host do throw s!"x509: failed to parse URI constraint {quote constraint}"
+
+/-- Extract the host before matching. Go compatibility allows a relative
+authority and preserves raw host bytes for its empty-constraint rule. -/
+def constraintHost (parsed : PeerURI.Parsed) (strictURI : Bool := true) : Except String ByteArray := do
   let uri := PeerQuote.goQuote (PeerURI.render parsed)
-  if parsed.host.isEmpty then throw s!"URI with empty host ({uri}) cannot be matched against constraints"
+  if strictURI && parsed.scheme.isEmpty then
+    throw s!"URI without scheme ({uri}) cannot be matched against constraints"
   let host ← if parsed.host.data.contains 58 && !PeerURI.ends parsed.host 93 then
       ((PeerIP.splitHostPort parsed.host).mapError decodeUTF8Replacing).map (·.1)
     else pure parsed.host
+  if host.isEmpty then throw s!"URI with empty host ({uri}) cannot be matched against constraints"
   if (PeerIP.parseAddr host).isOk || (PeerURI.starts host "[".toUTF8 && PeerURI.ends host 93) then
     throw s!"URI with IP ({uri}) cannot be matched against constraints"
+  if strictURI && !(String.fromUTF8? host).any validDNSHost then
+    throw s!"URI with invalid DNS host ({uri}) cannot be matched against constraints"
   return host
 
-def matchParsedURI (parsed : PeerURI.Parsed) (constraint : String) : Except String Bool := do
-  let host ← constraintHost parsed
+def matchParsedURI (parsed : PeerURI.Parsed) (constraint : String) (strictURI : Bool := true) :
+    Except String Bool := do
+  let host ← constraintHost parsed strictURI
   if constraint.isEmpty then return true
   let some text := String.fromUTF8? host
     | throw s!"x509: internal error: cannot parse domain {quoteBytes host}"
-  matchDomain text constraint
+  matchHost text constraint
 
-def matchURI (uri constraint : String) : Except String Bool := do
+def matchURI (uri constraint : String) (strictURI : Bool := true) : Except String Bool := do
   let parsed ← (PeerURI.parse uri.toUTF8).mapError (fun error => decodeUTF8Replacing error.detail)
-  matchParsedURI parsed constraint
+  checkURIConstraint constraint
+  matchParsedURI parsed constraint strictURI
 
 theorem matchParsedURI_empty (parsed : PeerURI.Parsed) :
     matchParsedURI parsed "" = (constraintHost parsed).map (fun _ => true) := by
@@ -205,7 +246,15 @@ theorem matchParsedURI_source {parsed : PeerURI.Parsed} {constraint : String}
       cases decoded : String.fromUTF8? host with
       | none => simp [matchParsedURI,checked,empty,decoded,Bind.bind,Except.bind,Pure.pure,Except.pure] at accepted
       | some text =>
-        exact ⟨text,rfl,by simpa [matchParsedURI,checked,empty,decoded,Bind.bind,Except.bind,Pure.pure,Except.pure] using accepted⟩
+        refine ⟨text, rfl, ?_⟩
+        cases matched : matchDomain text constraint with
+        | error => simp [matchParsedURI, checked, empty, decoded, matchHost, matched,
+            Bind.bind, Except.bind, Pure.pure, Except.pure] at accepted
+        | ok result =>
+          cases result
+          · simp [matchParsedURI, checked, empty, decoded, matchHost, matched,
+              Bind.bind, Except.bind, Pure.pure, Except.pure] at accepted
+          · rfl
 
 def ascii (bytes : ByteArray) : Bool := bytes.data.all (· ≤ 127)
 
@@ -244,7 +293,16 @@ private def subtrees (bytes : ByteArray) : Except String (ConstraintSet × Bool)
   while !reader.atEnd do
     let (sequence, next) ← reader.readTLV
     sequence.requireTag DER.Tag.sequence "x509: invalid NameConstraints extension"
-    let (name, _) ← sequence.reader.readTLV
+    let (name, fields) ← sequence.reader.readTLV
+    -- The only supported BaseDistance is minimum zero. Reject maximum,
+    -- repeated fields and unknown trailing fields even for unknown name forms.
+    if !fields.atEnd then
+      let (minimum, rest) ← fields.readTLV
+      minimum.requireTag {tagClass := .contextSpecific, constructed := false, number := 0}
+        "x509: unsupported GeneralSubtree maximum or invalid minimum"
+      unless minimum.contents == ByteArray.mk #[0] do
+        throw "x509: GeneralSubtree minimum must be zero"
+      rest.requireEnd "x509: GeneralSubtree maximum must be absent"
     if name.tag == {tagClass := .contextSpecific, constructed := false, number := 7} then
       unless name.contents.size == 8 || name.contents.size == 32 do
         throw s!"x509: IP constraint contained value of length {name.contents.size}"
@@ -264,9 +322,7 @@ private def subtrees (bytes : ByteArray) : Except String (ConstraintSet × Bool)
         unless domainValid text true do throw s!"x509: failed to parse dnsName constraint {quote text}"
         result := {result with dns := result.dns.push text}
       else
-        if (PeerIP.parseAddr text.toUTF8).toOption.any (fun address => address.zone.isEmpty) then
-          throw s!"x509: failed to parse URI constraint {quote text}: cannot be IP address"
-        unless domainValid text true do throw s!"x509: failed to parse URI constraint {quote text}"
+        checkURIConstraint text
         result := {result with uris := result.uris.push text}
     else unhandled := true
     reader := next
@@ -281,12 +337,14 @@ def parseConstraints (bytes : ByteArray) : Except String Constraints := do
   if !reader.atEnd then
     let (field, next) ← reader.readTLV
     if field.tag == {tagClass := .contextSpecific, constructed := true, number := 0} then
+      if field.contents.isEmpty then throw "x509: empty permittedSubtrees"
       permitted := field.contents
       reader := next
   if !reader.atEnd then
     let (field, next) ← reader.readTLV
     field.requireTag {tagClass := .contextSpecific, constructed := true, number := 1}
       "x509: invalid NameConstraints extension"
+    if field.contents.isEmpty then throw "x509: empty excludedSubtrees"
     excluded := field.contents
     reader := next
   reader.requireEnd "x509: invalid NameConstraints extension"
@@ -296,7 +354,8 @@ def parseConstraints (bytes : ByteArray) : Except String Constraints := do
   return {permitted := permitSet, excluded := excludeSet, unhandled := unhandledA || unhandledB}
 
 def matchIP (address : ByteArray) (range : IPRange) : Bool :=
-  address.size == range.address.size && (List.range address.size).all fun i =>
-    address.get! i &&& range.mask.get! i == range.address.get! i &&& range.mask.get! i
+  address.size == range.address.size && address.size == range.mask.size &&
+    (List.range address.size).all fun i =>
+      address.get! i &&& range.mask.get! i == range.address.get! i &&& range.mask.get! i
 
 end TLS13.X509.PeerNames

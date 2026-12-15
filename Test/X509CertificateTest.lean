@@ -113,10 +113,13 @@ private def checkCommon (label : String) (der : ByteArray) (certificate : Certif
   check (label ++ " signature algorithms exact")
     (tbs.signatureAlgorithm.encoded == certificate.signatureAlgorithm.encoded)
   check (label ++ " signature nonempty") (!certificate.signature.isEmpty)
-  check (label ++ " unknown extensions retained")
-    (tbs.extensions.unhandled.size == 2 &&
-      tbs.extensions.unhandled.any (fun ext => ext.oid == OID.subjectKeyIdentifier) &&
-      tbs.extensions.unhandled.any (fun ext => ext.oid == OID.authorityKeyIdentifier))
+  check (label ++ " key IDs recognized and retained")
+    (tbs.extensions.unhandled.isEmpty && tbs.extensions.subjectKeyIdentifier.isSome &&
+      tbs.extensions.subjectKeyIdentifier == tbs.extensions.authorityKeyIdentifier &&
+      tbs.extensions.peerRaw.any (fun ext => ext.oid == OID.subjectKeyIdentifier) &&
+      tbs.extensions.peerRaw.any (fun ext => ext.oid == OID.authorityKeyIdentifier))
+  let peer ← expectOk (label ++ " peer parse") (Certificate.decodePeer der)
+  check (label ++ " extension views agree") (tbs.extensions == peer.tbsCertificate.extensions)
 
   -- Independently walk the outer framing and confirm the parser retained the
   -- original signed TBS TLV byte-for-byte.
@@ -305,6 +308,21 @@ private def testPEMBundle : IO Unit := do
   check "certificate PEM bundle order"
     (certificates.map (·.tbsCertificate.serialNumber) == #[4097, 4098, 4099])
 
+private def testPSSPublicKeys : IO Unit := do
+  let pem ← IO.FS.readFile (← resolveFixture "Test/Fixtures/PKIX/clients.pem")
+  let ders ← expectOk "PKIX clients" (PEM.decodeCertificates pem)
+  check "PKIX client fixture count" (ders.size == 7)
+  for (index, scheme) in [(4, Signature.CertificateVerifyScheme.rsaPssPssSha256),
+      (5, .rsaPssPssSha384), (6, .rsaPssPssSha512)] do
+    let label := s!"PSS client {index + 40}"
+    let strict ← expectOk label (Certificate.decode ders[index]!)
+    let peer ← expectOk (label ++ " peer") (Certificate.decodePeer ders[index]!)
+    let spki := strict.tbsCertificate.subjectPublicKeyInfo
+    check (label ++ " both parsers retain the same RSA key and restrictions")
+      ((spki.key matches .rsa _) && spki.algorithm.oid == OID.rsassaPss &&
+        spki.algorithm.parameters.isSome && spki == peer.tbsCertificate.subjectPublicKeyInfo &&
+        Signature.certificateVerifySchemeCompatible scheme spki)
+
 private def testMalformedCertificates (rsaDER p256DER edDER : ByteArray) : IO Unit := do
   expectError "certificate trailing bytes" (Certificate.decode (rsaDER.push 0))
 
@@ -332,18 +350,19 @@ private def testMalformedCertificates (rsaDER p256DER edDER : ByteArray) : IO Un
     absentSANCertificate.tbsCertificate.extensions.subjectAltName.isNone
 
   let encodedDNS := (h "8210") ++ "rsa.example.test".toUTF8
-  let some ignoredURI := setAtFound rsaDER encodedDNS 0 0x86
+  let some uriDER := setAtFound rsaDER encodedDNS 0 0x86
     | throw (IO.userError "RSA SAN DNS pattern not found")
-  let ignoredCertificate ←
-    expectOk "unneeded SAN GeneralName choice" (Certificate.decode ignoredURI)
-  let some ignoredSAN := ignoredCertificate.tbsCertificate.extensions.subjectAltName
+  let uriCertificate ←
+    expectOk "SAN URI choice" (Certificate.decode uriDER)
+  let some uriSAN := uriCertificate.tbsCertificate.extensions.subjectAltName
     | throw (IO.userError "mutated RSA subjectAltName missing")
-  check "unneeded SAN GeneralName is skipped"
-    (ignoredSAN.value.dnsNames.isEmpty && ignoredSAN.value.ipAddresses.size == 1)
+  check "URI SAN is retained"
+    (uriSAN.value.dnsNames.isEmpty && uriSAN.value.ipAddresses.size == 1 &&
+      uriSAN.value.uris == #["rsa.example.test"])
 
   let some malformedURI := setAtFound rsaDER encodedDNS 0 0xa6
     | throw (IO.userError "RSA SAN DNS pattern not found for constructed mutation")
-  expectError "malformed skipped SAN GeneralName" (Certificate.decode malformedURI)
+  expectError "malformed SAN URI" (Certificate.decode malformedURI)
 
   let encodedCN := (h "0c10") ++ "rsa.example.test".toUTF8
   let some ia5CommonName := setAtFound rsaDER encodedCN 0 0x16
@@ -360,6 +379,26 @@ private def testMalformedCertificates (rsaDER p256DER edDER : ByteArray) : IO Un
   expectError "unsupported EC named curve" (Certificate.decode wrongCurve)
 
   let rsaCertificate ← expectOk "RSA parse for parameter mutation" (Certificate.decode rsaDER)
+  let spki := rsaCertificate.tbsCertificate.subjectPublicKeyInfo
+  let some start := findBytes? rsaDER spki.encoded
+    | throw (IO.userError "RSA SPKI not found")
+  -- Insert a duplicate NULL and grow the lengths of Certificate, TBS, SPKI
+  -- and AlgorithmIdentifier. Only the last sequence uses a short length.
+  let afterAlgorithm := start + 4 + spki.algorithm.encoded.size
+  let mut duplicate := rsaDER.extract 0 afterAlgorithm ++ h "0500" ++
+    rsaDER.extract afterAlgorithm rsaDER.size
+  for offset in #[3, 7, start + 3, start + 5] do
+    duplicate := duplicate.set! offset (duplicate.get! offset + 2)
+  let .error reason := Certificate.decodePeer duplicate
+    | throw (IO.userError "peer accepted duplicate RSA NULL parameters")
+  check "duplicate RSA NULL rejected at AlgorithmIdentifier boundary"
+    (reason == s!"AlgorithmIdentifier has 2 trailing bytes at offset {afterAlgorithm}")
+
+  let some pssWithNull := setAtFound rsaDER (h "06092a864886f70d0101010500") 10 0x0a
+    | throw (IO.userError "RSA SPKI OID not found")
+  expectError "PSS SPKI with NULL parameters" (Certificate.decode pssWithNull)
+  expectError "peer PSS SPKI with NULL parameters" (Certificate.decodePeer pssWithNull)
+
   let some tbsSignatureParameters :=
       rsaCertificate.tbsCertificate.signatureAlgorithm.parameters
     | throw (IO.userError "RSA TBS signature parameters missing")
@@ -391,6 +430,7 @@ private def testMalformedCertificates (rsaDER p256DER edDER : ByteArray) : IO Un
 def main : IO Unit := do
   testTimes
   testPEMBundle
+  testPSSPublicKeys
   let rsaDER ← testRSA
   let p256DER ← testP256
   let edDER ← testEd25519

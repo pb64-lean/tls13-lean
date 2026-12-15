@@ -5,7 +5,7 @@ public import TLS13.X509
 public section
 
 /-!
-Pure libpq-style server-name verification tests.
+Strict SAN verification and opt-in libpq compatibility tests.
 -/
 
 open TLS13.X509
@@ -40,6 +40,10 @@ private def expectFailure
   match Hostname.verifyHostname host certificate with
   | .error actual => check label (actual == expected)
   | .ok () => throw (IO.userError s!"{label}: mismatched hostname was accepted")
+
+private def expectLibpq (label host : String) (certificate : Certificate)
+    (expected : Bool := true) : IO Unit :=
+  check label ((Hostname.verifyHostnameWithProfile .libpq host certificate).isOk == expected)
 
 private def withSAN
     (certificate : Certificate) (dnsNames : Array String)
@@ -99,12 +103,12 @@ private def testIPAddresses (rsa p256 : Certificate) : IO Unit := do
   expectMatch "IPv4 SAN exact" "127.0.0.1" rsa
   expectFailure "IPv4 SAN mismatch" "127.0.0.2" rsa .ipAddressMismatch
 
-  -- libpq deliberately recognizes inet_aton-compatible IPv4 spellings.
-  expectMatch "IPv4 shorthand" "127.1" rsa
-  expectMatch "IPv4 octal" "0177.0.0.1" rsa
-  expectMatch "IPv4 hexadecimal" "0x7f000001" rsa
-  expectFailure "IPv4 trailing dot is a DNS reference" "127.0.0.1." rsa
-    .dnsSubjectAltNameMismatch
+  for host in ["127.1", "0177.0.0.1", "0x7f000001", "0x7f.0.0.1", "2130706433"] do
+    expectFailure s!"strict IPv4 {host}" host rsa .invalidHost
+    expectFailure s!"numeric DNS SAN {host}" host (withSAN rsa #[host] #[]) .invalidHost
+    expectLibpq s!"libpq IPv4 {host}" host rsa
+  for host in ["127.0.0.1.", "127.0.0.08", "999.1.1.1", "::ffff:0177.0.0.1"] do
+    expectFailure s!"malformed IPv4 {host}" host rsa .invalidHost
 
   expectMatch "IPv6 compressed" "2001:db8::1" p256
   expectMatch "IPv6 expanded/case-insensitive" "2001:0DB8:0:0:0:0:0:1" p256
@@ -142,24 +146,18 @@ private def testSANPrecedence
   expectFailure "SAN without dNSName still suppresses CN"
     "cn.example.test" ipOnlySAN .dnsSubjectAltNameMismatch
 
-  expectMatch "CN fallback without SAN"
-    "m3-rsa-pss.example.test" commonNameOnly
-  expectMatch "CN fallback case-insensitive"
-    "M3-RSA-PSS.Example.TEST" commonNameOnly
-  expectMatch "CN fallback trailing dot"
-    "m3-rsa-pss.example.test." commonNameOnly
-  expectFailure "CN fallback mismatch"
-    "other.example.test" commonNameOnly .commonNameMismatch
+  expectLibpq "libpq SAN still suppresses CN" "cn.example.test" ipOnlySAN false
+  for host in ["m3-rsa-pss.example.test", "M3-RSA-PSS.Example.TEST", "m3-rsa-pss.example.test."] do
+    expectFailure "strict CN-only" host commonNameOnly .dnsSubjectAltNameMismatch
+    check "strict profile rejects CN-only"
+      (!(Hostname.verifyHostnameWithProfile .strict host commonNameOnly).isOk)
+    expectLibpq "CN fallback without SAN" host commonNameOnly
+  expectLibpq "CN fallback mismatch" "other.example.test" commonNameOnly false
 
-  let wildcardCN :=
-    withCommonNames commonNameOnly #["*.fallback.example"]
-  expectMatch "CN wildcard fallback" "one.fallback.example" wildcardCN
-  expectFailure "CN wildcard depth" "a.b.fallback.example" wildcardCN
-    .commonNameMismatch
-
-  let noIdentity := withCommonNames commonNameOnly #[]
-  expectFailure "missing CN without SAN"
-    "missing.example.test" noIdentity .commonNameMissing
+  let wildcardCN := withCommonNames commonNameOnly #["*.fallback.example"]
+  expectLibpq "CN wildcard fallback" "one.fallback.example" wildcardCN
+  expectLibpq "CN wildcard depth" "a.b.fallback.example" wildcardCN false
+  expectLibpq "missing CN without SAN" "missing.example.test" (withCommonNames commonNameOnly #[]) false
 
 private def testInvalidHosts (rsa : Certificate) : IO Unit := do
   expectFailure "empty host" "" rsa .invalidHost

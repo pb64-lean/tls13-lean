@@ -72,10 +72,13 @@ theorem server_verification_checks_signed_content (scheme : Signature.Certificat
         cases scheme <;> exact accepted
       · cases encoded
 
-theorem client_verification_checks_signed_content (spki : SubjectPublicKeyInfo)
+theorem client_verification_checks_signed_content (scheme : Signature.CertificateVerifyScheme)
+    (spki : SubjectPublicKeyInfo)
     (transcript signature : ByteArray)
-    (hash : TLS13.KeySchedule.Hash) (accepted : Signature.verifyClientCertificateVerify spki (hash.digest transcript) signature hash = true) :
-    Signature.verify .ed25519 spki.key (Role.signedContent .client transcript hash) signature = true := by
+    (hash : TLS13.KeySchedule.Hash) (accepted : Signature.verifyClientCertificateVerify spki
+      (hash.digest transcript) signature hash scheme = true) :
+    Signature.verify scheme.signatureScheme spki.key
+      (Role.signedContent .client transcript hash) signature = true := by
   have verified := (Bool.and_eq_true_iff.mp accepted).2
   split at verified
   · cases verified

@@ -34,24 +34,31 @@ def IssuerValid (path : Array Certificate) (issuer child : Certificate) : Prop :
     (∀ limit, constraints.value.pathLenConstraint = some limit →
       intermediateCACount path ≤ limit)
 
+/-- Each certificate's role and its name restrictions on the prefix below it. -/
+def CandidateValid (now : Int) (purpose : Purpose) (preceding : Array Certificate)
+    (current : Certificate) : Prop :=
+  CertificateValid now current ∧ permitsPurpose current purpose = true ∧
+    NameConstraints.check current preceding = .ok ()
+
 /-- A selected leaf-to-anchor path, with checks at every certificate and link. -/
 inductive PathFrom (now : Int) (presented : Array Certificate)
-    (trustStore : TrustStore) :
+    (trustStore : TrustStore) (purpose : Purpose) :
     Array Certificate → Certificate → Certificate → Array Certificate → Prop
   | anchor {preceding current anchor} :
-      CertificateValid now current →
+      CandidateValid now purpose preceding current →
       (∀ previous ∈ preceding, previous.encoded ≠ current.encoded) →
       anchor ∈ trustStore.anchors → anchor.encoded = current.encoded →
-      PathFrom now presented trustStore preceding current anchor
+      PeerPolicies.valid ((preceding.push current).map policyInput) = true →
+      PathFrom now presented trustStore purpose preceding current anchor
         (preceding.push current)
   | issuer {preceding current issuer anchor selected} :
-      CertificateValid now current →
+      CandidateValid now purpose preceding current →
       (∀ previous ∈ preceding, previous.encoded ≠ current.encoded) →
       (issuer ∈ presented ∨ issuer ∈ trustStore.anchors) →
       issuer.tbsCertificate.subject.encoded = current.tbsCertificate.issuer.encoded →
       IssuerValid (preceding.push current) issuer current →
-      PathFrom now presented trustStore (preceding.push current) issuer anchor selected →
-      PathFrom now presented trustStore preceding current anchor selected
+      PathFrom now presented trustStore purpose (preceding.push current) issuer anchor selected →
+      PathFrom now presented trustStore purpose preceding current anchor selected
 
 /-- Validation evidence for the exact selected path and endpoint policy. -/
 structure ValidationEvidence (now : Int) (leaf : Certificate)
@@ -59,7 +66,7 @@ structure ValidationEvidence (now : Int) (leaf : Certificate)
     (maximumDepth : Nat) (purpose : Purpose) (requireExplicitLeafPurpose : Bool)
     (verified : VerifiedChain) : Prop where
   leaf_eq : verified.leaf = leaf
-  path : PathFrom now presented trustStore #[] leaf verified.anchor verified.path
+  path : PathFrom now presented trustStore purpose #[] leaf verified.anchor verified.path
   depth : verified.path.size ≤ maximumDepth
   leaf_keyUsage : leafKeyUsagePermitsDigitalSignature leaf = true
   leaf_purpose : permitsPurpose leaf purpose requireExplicitLeafPurpose = true
@@ -134,6 +141,23 @@ private theorem checkCertificate_valid {now : Int} {certificate : Certificate}
   · cases current
   · simpa using ‹¬extension.critical = true›
 
+private theorem checkCandidate_valid {now : Int} {purpose : Purpose}
+    {path : Array Certificate} {current : Certificate}
+    (success : checkCandidate now purpose path current = .ok ()) :
+    CandidateValid now purpose path current := by
+  unfold checkCandidate at success
+  obtain ⟨checked, valid, success⟩ := except_bind_success success
+  cases checked
+  dsimp only at success
+  split at success
+  · refine ⟨checkCertificate_valid valid, ‹_›, ?_⟩
+    cases names : NameConstraints.check current path with
+    | error => simp [names, Except.mapError] at success
+    | ok result =>
+      cases result
+      rfl
+  · cases success
+
 theorem checkIssuer_valid {path : Array Certificate} {issuer child : Certificate}
     (success : checkIssuer path issuer child = .ok ()) :
     IssuerValid path issuer child := by
@@ -173,18 +197,16 @@ theorem checkIssuer_valid {path : Array Certificate} {issuer child : Certificate
 
 private theorem appendIssuerCandidates_eq_fold (result candidates path : Array Certificate)
     (child : Certificate) :
-    appendIssuerCandidates result candidates path child = candidates.foldl
+    appendIssuerCandidates result candidates path child = (rankedIssuers child candidates).foldl
       (fun result candidate =>
-        if candidate.tbsCertificate.subject.encoded == child.tbsCertificate.issuer.encoded &&
-            !containsCertificate path candidate && !containsCertificate result candidate then
+        if !containsCertificate path candidate && !containsCertificate result candidate then
           result.push candidate
         else result) result := by
   unfold appendIssuerCandidates
   simp only [pure_bind, bind_pure, ← apply_ite (fun value =>
     (pure (ForInStep.yield value) : Id (ForInStep (Array Certificate))))]
-  change (ForIn.forIn candidates result (fun candidate result =>
+  change (ForIn.forIn (rankedIssuers child candidates) result (fun candidate result =>
     pure (ForInStep.yield (if
-      candidate.tbsCertificate.subject.encoded == child.tbsCertificate.issuer.encoded &&
         !containsCertificate path candidate && !containsCertificate result candidate then
       result.push candidate else result))) : Id (Array Certificate)) = _
   rw [Array.forIn_pure_yield_eq_foldl]
@@ -203,20 +225,16 @@ private theorem appendIssuerCandidates_all (property : Certificate → Prop)
     ∀ certificate ∈ result, property certificate) initial
   intro index accumulated invariant
   split
-  · rename_i accepted
-    intro certificate member
+  · intro certificate member
     rcases Array.mem_push.mp member with previous | added
     · exact invariant certificate previous
     · subst certificate
-      exact eligible candidates[index] (Array.getElem_mem ..)
-        (by
-          have names := (Bool.and_eq_true_iff.mp
-            (Bool.and_eq_true_iff.mp accepted).1).1
-          change (_ == _) = true at names
-          have equal := eq_of_beq (show
-            (candidates[index].tbsCertificate.subject.encoded.data ==
-              child.tbsCertificate.issuer.encoded.data) = true from names)
-          exact ByteArray.ext equal)
+      let issuer := (rankedIssuers child candidates)[index]
+      have member : issuer ∈ rankedIssuers child candidates := Array.getElem_mem ..
+      simp only [rankedIssuers, Array.mem_mergeSort, Array.mem_filter] at member
+      exact eligible issuer member.1 (ByteArray.ext (eq_of_beq
+        (show (issuer.tbsCertificate.subject.encoded.data ==
+          child.tbsCertificate.issuer.encoded.data) = true from member.2)))
   · exact invariant
 
 private theorem issuerCandidates_eligible {presented : Array Certificate}
@@ -251,44 +269,47 @@ private theorem containsCertificate_false {path : Array Certificate}
   exact beq_self_eq_true current.encoded.data
 
 private theorem buildPath_valid (now : Int) (maximumDepth maximumIssuerAttempts : Nat)
-    (leaf current : Certificate) (presented : Array Certificate) (trustStore : TrustStore)
-    (path : Array Certificate) (attemptsRemaining : Nat) :
-    ∀ verified, (buildPath now maximumDepth maximumIssuerAttempts leaf current
+    (purpose : Purpose) (leaf current : Certificate) (presented : Array Certificate)
+    (trustStore : TrustStore) (path : Array Certificate) (attemptsRemaining : Nat) :
+    ∀ verified, (buildPath now maximumDepth maximumIssuerAttempts purpose leaf current
       presented trustStore path attemptsRemaining).result = .ok verified →
       verified.leaf = leaf ∧ verified.path.size ≤ maximumDepth ∧
-        PathFrom now presented trustStore path current verified.anchor verified.path := by
-  apply buildPath.induct now maximumDepth maximumIssuerAttempts leaf presented trustStore
+        PathFrom now presented trustStore purpose path current verified.anchor verified.path := by
+  apply buildPath.induct now maximumDepth maximumIssuerAttempts purpose leaf presented trustStore
     (motive1 := fun current path attemptsRemaining =>
-      ∀ verified, (buildPath now maximumDepth maximumIssuerAttempts leaf current
+      ∀ verified, (buildPath now maximumDepth maximumIssuerAttempts purpose leaf current
         presented trustStore path attemptsRemaining).result = .ok verified →
         verified.leaf = leaf ∧ verified.path.size ≤ maximumDepth ∧
-          PathFrom now presented trustStore path current verified.anchor verified.path)
+          PathFrom now presented trustStore purpose path current verified.anchor verified.path)
     (motive2 := fun current path candidates firstFailure attemptsRemaining =>
-      ∀ verified, (tryIssuers now maximumDepth maximumIssuerAttempts leaf current
+      ∀ verified, (tryIssuers now maximumDepth maximumIssuerAttempts purpose leaf current
         presented trustStore path candidates firstFailure attemptsRemaining).result =
           .ok verified →
         verified.leaf = leaf ∧ verified.path.size ≤ maximumDepth ∧
           ∃ issuer ∈ candidates, IssuerValid path issuer current ∧
-            PathFrom now presented trustStore path issuer verified.anchor verified.path)
+            PathFrom now presented trustStore purpose path issuer verified.anchor verified.path)
     (current := current) (path := path) (attemptsRemaining := attemptsRemaining)
   · intro current path attempts depth verified success
     rw [buildPath] at success
-    simp only [dif_pos depth, searchFailed] at success
+    simp only [dite_eq_left depth, searchFailed] at success
     cases success
   · intro current path attempts depth repeated verified success
     rw [buildPath] at success
-    simp only [dif_neg depth, if_pos repeated, searchFailed] at success
+    simp only [dite_eq_right depth, ite_eq_left repeated, searchFailed] at success
     cases success
   · intro current path attempts depth repeated failure checked verified success
     rw [buildPath] at success
-    simp only [dif_neg depth, if_neg repeated, checked, searchFailed] at success
+    simp only [dite_eq_right depth, ite_eq_right repeated, checked, searchFailed] at success
     cases success
   · intro current path attempts depth repeated checked anchor found verified success
     rw [buildPath] at success
-    simp only [dif_neg depth, if_neg repeated, checked, found] at success
+    simp only [dite_eq_right depth, ite_eq_right repeated, checked, found, completePath] at success
+    split at success
+    case isFalse => cases success
+    rename_i policies
     cases success
-    refine ⟨rfl, ?_, .anchor (checkCertificate_valid checked)
-      (containsCertificate_false repeated) (Array.mem_of_find?_eq_some found) ?_⟩
+    refine ⟨rfl, ?_, .anchor (checkCandidate_valid checked)
+      (containsCertificate_false repeated) (Array.mem_of_find?_eq_some found) ?_ policies⟩
     · simp only [Array.size_push]
       omega
     · have encoded : sameCertificate anchor current = true :=
@@ -300,43 +321,43 @@ private theorem buildPath_valid (now : Int) (maximumDepth maximumIssuerAttempts 
     dsimp only
     intro empty loop verified success
     rw [buildPath] at success
-    simp only [dif_neg depth, if_neg repeated, checked, anchor, if_pos empty,
-      if_pos loop, searchFailed] at success
+    simp only [dite_eq_right depth, ite_eq_right repeated, checked, anchor, ite_eq_left empty,
+      ite_eq_left loop, searchFailed] at success
     cases success
   · intro current path attempts depth repeated checked anchor
     dsimp only
     intro empty loop verified success
     rw [buildPath] at success
-    simp only [dif_neg depth, if_neg repeated, checked, anchor, if_pos empty,
-      if_neg loop, searchFailed] at success
+    simp only [dite_eq_right depth, ite_eq_right repeated, checked, anchor, ite_eq_left empty,
+      ite_eq_right loop, searchFailed] at success
     cases success
   · intro current path attempts depth repeated checked anchor
     dsimp only
     intro empty ih verified success
     rw [buildPath] at success
-    simp only [dif_neg depth, if_neg repeated, checked, anchor, if_neg empty] at success
+    simp only [dite_eq_right depth, ite_eq_right repeated, checked, anchor, ite_eq_right empty] at success
     obtain ⟨leafEq, bound, issuer, member, valid, selected⟩ := ih verified success
     obtain ⟨eligible, names⟩ := issuerCandidates_eligible (by simpa using member)
-    exact ⟨leafEq, bound, .issuer (checkCertificate_valid checked)
+    exact ⟨leafEq, bound, .issuer (checkCandidate_valid checked)
       (containsCertificate_false repeated) eligible names valid selected⟩
   · intro current path failure attempts verified success
     rw [tryIssuers] at success
     cases success
   · intro current path failure attempts issuer rest exhausted verified success
     rw [tryIssuers] at success
-    simp only [if_pos exhausted, searchFailed] at success
+    simp only [ite_eq_left exhausted, searchFailed] at success
     cases success
   · intro current path firstFailure attempts issuer rest exhausted failure checked ih
       verified success
     rw [tryIssuers] at success
-    simp only [if_neg exhausted, checked] at success
+    simp only [ite_eq_right exhausted, checked] at success
     obtain ⟨leafEq, bound, selected, member, valid, selectedPath⟩ := ih verified success
     exact ⟨leafEq, bound, selected, List.mem_cons_of_mem _ member, valid, selectedPath⟩
   · intro current path firstFailure attempts issuer rest exhausted checked
     dsimp only
     intro selected branch ih verified success
     rw [tryIssuers] at success
-    simp only [if_neg exhausted, checked, branch] at success
+    simp only [ite_eq_right exhausted, checked, branch] at success
     have equal : selected = verified := Except.ok.inj success
     subst verified
     obtain ⟨leafEq, bound, selectedPath⟩ := ih selected branch
@@ -345,15 +366,44 @@ private theorem buildPath_valid (now : Int) (maximumDepth maximumIssuerAttempts 
     dsimp only
     intro failure branch limit ih verified success
     rw [tryIssuers] at success
-    simp only [if_neg exhausted, checked, branch, if_pos limit] at success
+    simp only [ite_eq_right exhausted, checked, branch, ite_eq_left limit] at success
     cases success
   · intro current path firstFailure attempts issuer rest exhausted checked
     dsimp only
     intro failure branch limit ihBranch ihRest verified success
     rw [tryIssuers] at success
-    simp only [if_neg exhausted, checked, branch, if_neg limit] at success
+    simp only [ite_eq_right exhausted, checked, branch, ite_eq_right limit] at success
     obtain ⟨leafEq, bound, selected, member, valid, selectedPath⟩ := ihRest verified success
     exact ⟨leafEq, bound, selected, List.mem_cons_of_mem _ member, valid, selectedPath⟩
+
+private def PrefixValid (purpose : Purpose) (path : Array Certificate) : Prop :=
+  ∀ (index : Nat) (_ : index < path.size), permitsPurpose path[index] purpose = true ∧
+    NameConstraints.check path[index] (path.extract 0 index) = .ok ()
+
+private theorem PrefixValid.push {now : Int} {purpose : Purpose} {path : Array Certificate}
+    {current : Certificate} (prior : PrefixValid purpose path)
+    (checked : CandidateValid now purpose path current) :
+    PrefixValid purpose (path.push current) := by
+  intro index bound
+  by_cases earlier : index < path.size
+  · rw [Array.getElem_push_lt earlier, Array.extract_push_of_le (Nat.le_of_lt earlier)]
+    exact prior index earlier
+  · have last : index = path.size := by
+      simp only [Array.size_push] at bound
+      omega
+    subst index
+    rw [Array.getElem_push_eq, Array.extract_push_of_le (Nat.le_refl _), Array.extract_size]
+    exact checked.2
+
+private theorem PathFrom.constraints {now : Int} {presented : Array Certificate}
+    {trustStore : TrustStore} {purpose : Purpose} {preceding : Array Certificate}
+    {current anchor : Certificate} {selected : Array Certificate}
+    (path : PathFrom now presented trustStore purpose preceding current anchor selected)
+    (prior : PrefixValid purpose preceding) :
+    PeerPolicies.valid (selected.map policyInput) = true ∧ PrefixValid purpose selected := by
+  induction path with
+  | anchor checked _ _ _ policies => exact ⟨policies, prior.push checked⟩
+  | issuer checked _ _ _ _ _ ih => exact ih (prior.push checked)
 
 theorem validate_authenticated_path {now : Int} {leaf : Certificate}
     {presented : Array Certificate} {trustStore : TrustStore}
@@ -366,61 +416,43 @@ theorem validate_authenticated_path {now : Int} {leaf : Certificate}
   unfold validate at success
   obtain ⟨checked, leafUsage, success⟩ := except_bind_success success
   cases checked
-  obtain ⟨selected, searched, success⟩ := except_bind_success success
   split at success
   · rename_i leafPurpose
-    simp only [pure_bind] at success
-    obtain ⟨checked, pathPurpose, success⟩ := except_bind_success success
-    cases checked
-    have equal : selected = verified := Except.ok.inj success
-    subst verified
     obtain ⟨leafEq, bound, path⟩ := buildPath_valid now maximumDepth maximumIssuerAttempts
-      leaf leaf presented trustStore #[] maximumIssuerAttempts selected searched
+      purpose leaf leaf presented trustStore #[] maximumIssuerAttempts verified success
     refine ⟨leafEq, path, bound, ?_, leafPurpose, ?_⟩
     · unfold checkLeafKeyUsage at leafUsage
       split at leafUsage
       · assumption
       · cases leafUsage
-    · let check := fun certificate : Certificate =>
-        if permitsPurpose certificate purpose then Except.ok ()
-        else Except.error (Failure.purposeNotPermitted certificate.tbsCertificate.serialNumber purpose)
-      have loop : ForIn.forIn selected.path ()
-          (fun certificate _ => do check certificate; pure (ForInStep.yield ())) =
-          Except.ok () := by
-        apply Eq.trans ?_ pathPurpose
-        congr 1
-        funext certificate ignored
-        cases permits : permitsPurpose certificate purpose <;> simp [check, permits] <;> rfl
-      intro certificate member
-      have checked := array_checks selected.path check loop certificate member
-      dsimp only [check] at checked
-      split at checked
-      · assumption
-      · cases checked
+    · intro certificate member
+      obtain ⟨index, bound, value⟩ := Array.mem_iff_getElem.mp member
+      rw [← value]
+      exact ((path.constraints (by simp [PrefixValid])).2 index bound).1
   · cases success
 
 theorem PathFrom.anchor_mem {now : Int} {presented : Array Certificate}
-    {trustStore : TrustStore} {preceding : Array Certificate}
+    {trustStore : TrustStore} {purpose : Purpose} {preceding : Array Certificate}
     {current anchor : Certificate} {selected : Array Certificate}
-    (path : PathFrom now presented trustStore preceding current anchor selected) :
+    (path : PathFrom now presented trustStore purpose preceding current anchor selected) :
     anchor ∈ trustStore.anchors := by
   induction path with
-  | anchor _ _ member _ => exact member
+  | anchor _ _ member _ _ => exact member
   | issuer _ _ _ _ _ _ ih => exact ih
 
 theorem PathFrom.last_anchor {now : Int} {presented : Array Certificate}
-    {trustStore : TrustStore} {preceding : Array Certificate}
+    {trustStore : TrustStore} {purpose : Purpose} {preceding : Array Certificate}
     {current anchor : Certificate} {selected : Array Certificate}
-    (path : PathFrom now presented trustStore preceding current anchor selected) :
+    (path : PathFrom now presented trustStore purpose preceding current anchor selected) :
     selected.back?.map Certificate.encoded = some anchor.encoded := by
   induction path with
-  | anchor valid distinct member same => simp [same]
+  | anchor valid distinct member same _ => simp [same]
   | issuer _ _ _ _ _ _ ih => exact ih
 
 theorem PathFrom.extends {now : Int} {presented : Array Certificate}
-    {trustStore : TrustStore} {preceding : Array Certificate}
+    {trustStore : TrustStore} {purpose : Purpose} {preceding : Array Certificate}
     {current anchor : Certificate} {selected : Array Certificate}
-    (path : PathFrom now presented trustStore preceding current anchor selected) :
+    (path : PathFrom now presented trustStore purpose preceding current anchor selected) :
     ∃ following, selected.toList = preceding.toList ++ current :: following := by
   induction path with
   | anchor => exact ⟨[], by simp⟩
@@ -429,23 +461,23 @@ theorem PathFrom.extends {now : Int} {presented : Array Certificate}
     exact ⟨issuer :: following, by simpa [List.append_assoc] using equal⟩
 
 theorem PathFrom.all_valid {now : Int} {presented : Array Certificate}
-    {trustStore : TrustStore} {preceding : Array Certificate}
+    {trustStore : TrustStore} {purpose : Purpose} {preceding : Array Certificate}
     {current anchor : Certificate} {selected : Array Certificate}
-    (path : PathFrom now presented trustStore preceding current anchor selected)
+    (path : PathFrom now presented trustStore purpose preceding current anchor selected)
     (prior : ∀ certificate ∈ preceding, CertificateValid now certificate) :
     ∀ certificate ∈ selected, CertificateValid now certificate := by
   induction path with
-  | anchor valid distinct member same =>
+  | anchor valid distinct member same _ =>
     intro certificate member
     rcases Array.mem_push.mp member with previous | last
     · exact prior certificate previous
-    · simpa [last] using valid
+    · simpa [last] using valid.1
   | issuer valid distinct source names authority rest ih =>
     apply ih
     intro certificate member
     rcases Array.mem_push.mp member with previous | last
     · exact prior certificate previous
-    · simpa [last] using valid
+    · simpa [last] using valid.1
 
 theorem ValidationEvidence.path_endpoints {now : Int} {leaf : Certificate}
     {presented : Array Certificate} {trustStore : TrustStore} {maximumDepth : Nat}
@@ -467,5 +499,19 @@ theorem ValidationEvidence.all_valid {now : Int} {leaf : Certificate}
       requireExplicitLeafPurpose verified) :
     ∀ certificate ∈ verified.path, CertificateValid now certificate :=
   evidence.path.all_valid (by simp)
+
+/-- Every member of the selected path is authorized for the requested purpose,
+its name constraints have passed against the exact preceding certificates,
+and the whole path satisfies the RFC 9618 policy graph. -/
+theorem ValidationEvidence.constraints {now : Int} {leaf : Certificate}
+    {presented : Array Certificate} {trustStore : TrustStore} {maximumDepth : Nat}
+    {purpose : Purpose} {requireExplicitLeafPurpose : Bool} {verified : VerifiedChain}
+    (evidence : ValidationEvidence now leaf presented trustStore maximumDepth purpose
+      requireExplicitLeafPurpose verified) :
+    PeerPolicies.valid (verified.path.map policyInput) = true ∧
+      ∀ (index : Nat) (bound : index < verified.path.size),
+        permitsPurpose verified.path[index] purpose = true ∧
+        NameConstraints.check verified.path[index] (verified.path.extract 0 index) = .ok () :=
+  evidence.path.constraints (by simp [PrefixValid])
 
 end TLS13.X509.Chain

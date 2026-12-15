@@ -22,10 +22,6 @@ structure Block where
   der : ByteArray
   deriving BEq, Inhabited
 
-private structure OpenBlock where
-  label : String
-  body : ByteArray
-
 private def beginPrefix : String := "-----BEGIN "
 private def endPrefix : String := "-----END "
 private def boundarySuffix : String := "-----"
@@ -95,12 +91,6 @@ private def beginLabel? (line : String) : Option String :=
 private def endLabel? (line : String) : Option String :=
   boundaryLabel? endPrefix line
 
-private def looksLikeBeginBoundary (line : String) : Bool :=
-  line.startsWith "-----BEGIN"
-
-private def looksLikeEndBoundary (line : String) : Bool :=
-  line.startsWith "-----END"
-
 private def isAsciiWhitespace (octet : UInt8) : Bool :=
   octet == 0x09 || octet == 0x0a || octet == 0x0b ||
     octet == 0x0c || octet == 0x0d || octet == 0x20
@@ -161,43 +151,63 @@ private def decodeBase64 (raw : ByteArray) : Except String ByteArray := do
     | _ => throw "invalid PEM Base64 padding"
   pure out
 
+/-- Both loaders track all armor labels. Only a clean top-level BEGIN starts
+a body. A framing error discards that body, and a mismatched END cannot close
+an enclosing block. A malformed BEGIN occupies a stack slot until an END.
+Strict decoding stops on the first error and checks every block's Base64.
+Resilient decoding collects diagnostics and only decodes certificates. -/
+private def scanBlocks (text : String) (strict : Bool) :
+    Array (Except String Block) := Id.run do
+  let mut blocks : Array (Except String Block) := #[]
+  let mut labels : List (Option String) := []
+  let mut body : Option ByteArray := none
+  let lines := splitLines text
+  for line in lines, number in [1:lines.size + 1] do
+    -- Treat indented boundaries as malformed armor, even outside a block.
+    let marker := line.trimAsciiStart
+    if marker.startsWith "-----BEGIN" then
+      let label := beginLabel? line
+      body := none
+      match label with
+      | none => blocks := blocks.push (.error s!"malformed PEM BEGIN boundary at line {number}")
+      | some name =>
+        if !labels.isEmpty then
+          blocks := blocks.push (.error s!"nested PEM BEGIN {name} at line {number}")
+        else if strict || name == "CERTIFICATE" then
+          body := some .empty
+      labels := label :: labels
+    else if marker.startsWith "-----END" then
+      match endLabel? line, labels with
+      | none, _ => blocks := blocks.push (.error s!"malformed PEM END boundary at line {number}")
+      | some name, [] =>
+        blocks := blocks.push (.error s!"PEM END {name} without a matching BEGIN at line {number}")
+      | some _, none :: rest => labels := rest
+      | some label, some expected :: rest =>
+        if label != expected then
+          blocks := blocks.push (.error
+            s!"PEM END label {label} does not match BEGIN label {expected} at line {number}")
+        else
+          labels := rest
+          if let some bytes := body then
+            blocks := blocks.push ((decodeBase64 bytes).map fun der => { label, der })
+      body := none
+    else
+      if let some bytes := body then
+        body := some (appendBodyLine bytes line)
+      continue
+    if strict && blocks.back?.any (fun block => !block.isOk) then
+      return blocks
+  if let some label :: _ := labels then
+    blocks := blocks.push (.error s!"PEM block {label} has no END boundary")
+  return blocks
+
 /-- Decode every well-formed textual-armor block in `text`.
 
 Non-boundary explanatory text outside blocks is ignored, as permitted by
-RFC 7468. A line beginning with a five-hyphen BEGIN/END token but having a
-malformed boundary, a stray END, nested BEGIN, bad Base64, or an unclosed block
-rejects the whole input. -/
-def decodeBlocks (text : String) : Except String (Array Block) := do
-  let mut blocks := #[]
-  let mut current : Option OpenBlock := none
-  for line in splitLines text do
-    match current with
-    | none =>
-      match beginLabel? line with
-      | some label =>
-        current := some { label, body := ByteArray.empty }
-      | none =>
-        if looksLikeBeginBoundary line then
-          throw "malformed PEM BEGIN boundary"
-        if (endLabel? line).isSome || looksLikeEndBoundary line then
-          throw "PEM END boundary without a matching BEGIN"
-    | some openBlock =>
-      match endLabel? line with
-      | some label =>
-        if label != openBlock.label then
-          throw s!"PEM END label {label} does not match BEGIN label {openBlock.label}"
-        let der ← decodeBase64 openBlock.body
-        blocks := blocks.push { label, der }
-        current := none
-      | none =>
-        if (beginLabel? line).isSome || looksLikeBeginBoundary line then
-          throw s!"nested or malformed PEM BEGIN boundary inside {openBlock.label}"
-        if looksLikeEndBoundary line then
-          throw s!"malformed PEM END boundary inside {openBlock.label}"
-        current := some { openBlock with body := appendBodyLine openBlock.body line }
-  match current with
-  | some openBlock => throw s!"PEM block {openBlock.label} has no END boundary"
-  | none => pure blocks
+RFC 7468. Malformed BEGIN/END boundaries, a stray END, nested BEGIN, bad
+Base64, or an unclosed block reject the whole input. -/
+def decodeBlocks (text : String) : Except String (Array Block) :=
+  (scanBlocks text true).mapM id
 
 /-- Short name for generic textual-armor decoding. -/
 def decode (text : String) : Except String (Array Block) :=
@@ -218,6 +228,11 @@ def decodeCertificates (text : String) : Except String (Array ByteArray) := do
   if certificates.isEmpty then
     throw "PEM bundle contains no CERTIFICATE blocks"
   pure certificates
+
+/-- Top-level CERTIFICATE blocks and framing errors in input order, for
+system trust bundles only. Recovery requires returning to the top level. -/
+def certificateBlocks (text : String) : Array (Except String ByteArray) :=
+  (scanBlocks text false).map fun block => block.map (·.der)
 
 end PEM
 end X509

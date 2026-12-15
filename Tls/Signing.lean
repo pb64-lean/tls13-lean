@@ -64,7 +64,8 @@ def Key.compatible (key : Key)
   | .p384 _ => TLS13.X509.Signature.certificateVerifySchemeCompatible .ecdsaSecp384r1Sha384 spki
   | .p521 _ => TLS13.X509.Signature.certificateVerifySchemeCompatible .ecdsaSecp521r1Sha512 spki
   | .rsa material =>
-    TLS13.X509.Signature.certificateVerifySchemeCompatible .rsaPssRsaeSha256 spki &&
+    ([.rsaPssRsaeSha256, .rsaPssPssSha256, .rsaPssPssSha384, .rsaPssPssSha512] : List Scheme).any
+      (fun scheme => TLS13.X509.Signature.certificateVerifySchemeCompatible scheme spki) &&
       match spki.key with
       -- Go tls.X509KeyPair compares only N. Admission is not evidence that a
       -- signature verifies under the leaf's independently retained exponent.
@@ -90,19 +91,30 @@ def Key.supports (key : Key) (scheme : Scheme) : Bool :=
   | .p256 _, .ecdsaSecp256r1Sha256 => true
   | .p384 _, .ecdsaSecp384r1Sha384 => true
   | .p521 _, .ecdsaSecp521r1Sha512 => true
-  | .rsa _, .rsaPssRsaeSha256 | .rsa _, .rsaPssRsaeSha384 | .rsa _, .rsaPssRsaeSha512 =>
+  | .rsa _, .rsaPssRsaeSha256 | .rsa _, .rsaPssRsaeSha384 | .rsa _, .rsaPssRsaeSha512
+  | .rsa _, .rsaPssPssSha256 | .rsa _, .rsaPssPssSha384 | .rsa _, .rsaPssPssSha512 =>
     !smallRSA key scheme
   | _, _ => false
 
 def schemeOfCode? (code : UInt16) : Option Scheme :=
-  if code == 0x0807 then some .ed25519
-  else if code == 0x0403 then some .ecdsaSecp256r1Sha256
-  else if code == 0x0503 then some .ecdsaSecp384r1Sha384
-  else if code == 0x0603 then some .ecdsaSecp521r1Sha512
-  else if code == 0x0804 then some .rsaPssRsaeSha256
-  else if code == 0x0805 then some .rsaPssRsaeSha384
-  else if code == 0x0806 then some .rsaPssRsaeSha512
-  else none
+  let schemes : List Scheme := [
+    .ed25519, .ecdsaSecp256r1Sha256, .ecdsaSecp384r1Sha384, .ecdsaSecp521r1Sha512,
+    .rsaPssRsaeSha256, .rsaPssRsaeSha384, .rsaPssRsaeSha512,
+    .rsaPssPssSha256, .rsaPssPssSha384, .rsaPssPssSha512]
+  schemes.find? (·.code == code)
+
+/-- Preserve peer preference while enforcing the certificate's algorithm OID
+and PSS parameter restrictions, which the RSA key material alone cannot express. -/
+def compatibleOffers (spki : TLS13.X509.SubjectPublicKeyInfo) (offers : Array UInt16) :
+    Array UInt16 :=
+  offers.filter fun code => (schemeOfCode? code).any fun scheme =>
+    TLS13.X509.Signature.certificateVerifySchemeCompatible scheme spki
+
+theorem compatibleOffers_subset {spki : TLS13.X509.SubjectPublicKeyInfo}
+    {offers : Array UInt16} {code : UInt16}
+    (included : (compatibleOffers spki offers).contains code = true) :
+    offers.contains code = true :=
+  Array.contains_iff_mem.mpr (Array.mem_filter.mp (Array.contains_iff_mem.mp included)).1
 
 /-- The first compatible peer offer wins, independently of the TLS cipher. -/
 def selectScheme (key : Key) (offers : Array UInt16) : Option Scheme :=

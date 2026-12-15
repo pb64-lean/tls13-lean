@@ -38,9 +38,9 @@ a mutual X25519MLKEM768 group takes precedence, even if it requires a retry.
 Classical group preference is X25519, P-256, P-384, P-521, preferring an existing mutual
 share before requesting a missing one. A configured cookie forces a single retry,
 requesting a fresh share only when there is no mutual share. Both forms of retry
-use the RFC 8446 synthetic message_hash transcript. Server certificate authentication uses Ed25519,
-NIST ECDSA or RSA; client authentication uses Ed25519 and is optional or required
-by policy. Anonymous PSK-DHE resumption and first-flight tickets use a supplied
+use the RFC 8446 synthetic message_hash transcript. Both roles support Ed25519, NIST ECDSA
+and RSA-PSS certificate authentication. Client authentication is optional or
+required by policy. Anonymous PSK-DHE resumption and first-flight tickets use a supplied
 authenticated ticket capability. ALPN is negotiated and the selected
 protocol is surfaced in `State.alpnSelected` so the caller can route h2 (gRPC)
 versus http/1.1 (REST).
@@ -308,10 +308,16 @@ structure State where
   resumed : Bool := false
   selectedIdentity : Option UInt16 := none
   clientCertificateReceived : Bool := false
-  clientCertificateVerified : Bool := false
+  /-- The client-auth messages are complete, including an optional empty list. -/
+  clientAuthenticationComplete : Bool := false
   pendingClientCertificates : Array TLS13.X509.Certificate := #[]
-  /-- Populated only after chain validation and client proof of possession. -/
+  pendingVerifiedChain? : Option TLS13.X509.Chain.VerifiedChain := none
+  /-- True only after an authenticated client has also passed Finished. -/
+  clientCertificateVerified : Bool := false
+  /-- The client's original wire list after PKIX, proof of possession and Finished. -/
   peerCertificates : Array TLS13.X509.Certificate := #[]
+  /-- The corresponding validated path, including its selected trust anchor. -/
+  verifiedPeerChain? : Option TLS13.X509.Chain.VerifiedChain := none
   clientHandshakeSecret? : Option ByteArray := none
   requestedCertificateReceived : Bool := false
   requestedCertificateVerified : Bool := false
@@ -350,6 +356,11 @@ structure State where
   deriving Inhabited
 
 namespace State
+
+/-- Request-only peer presentation. No chain, EKU, validity time or trust
+assertions follow from this value. Empty if no presentation was published. -/
+def unverifiedPeerPresentation (state : State) : PeerCertificate.Identity :=
+  state.peerIdentity.getD {}
 
 def connected (state : State) : Bool :=
   state.phase == .connected
@@ -658,12 +669,13 @@ private def checkCommonOffers (hello : Handshake.ClientHello)
     throw .noSupportedCipherSuite
 
 /-- Go selects the first compatible peer signature after key exchange/HRR. -/
-def checkSignatureOffer (state : State) (hello : Handshake.ClientHello) : Except Error Signing.Scheme := do
+def checkSignatureOffer (state : State) (hello : Handshake.ClientHello)
+    (spki : TLS13.X509.SubjectPublicKeyInfo) : Except Error Signing.Scheme := do
   unless hello.extensions.any (fun extension =>
       extension.extensionType == Handshake.signatureAlgorithmsExtension) do
     throw (.missingRequiredExtension Handshake.signatureAlgorithmsExtension)
   let some key := state.signingKey | throw (.internalState "missing server signing key")
-  let some scheme := Signing.selectScheme key hello.signatureAlgorithms
+  let some scheme := Signing.selectScheme key (Signing.compatibleOffers spki hello.signatureAlgorithms)
     | throw .noSupportedSignatureScheme
   return scheme
 
@@ -765,7 +777,7 @@ private def checkConfig (state : State) : Except Error Unit := do
     unless HaclStar.ECDSA.validScalar .p521 privateKey do
       throw (.invalidConfig "P-521 private scalar must be 66 bytes and in the group range")
 
-private def checkCertificateConfig (state : State) : Except Error Unit := do
+private def checkCertificateConfig (state : State) : Except Error TLS13.X509.SubjectPublicKeyInfo := do
   if state.clientAuth.isSome && state.requestClientCertificate then
     throw (.invalidConfig "strong and request-only client authentication are mutually exclusive")
   if state.certificateChain.isEmpty then
@@ -793,6 +805,7 @@ private def checkCertificateConfig (state : State) : Except Error Unit := do
       | throw (.invalidConfig "P-256 signing requires a per-connection nonce")
     unless Signing.validNonce nonce do
       throw (.invalidConfig "P-256 signing nonce is not a valid scalar")
+  pure leaf.tbsCertificate.subjectPublicKeyInfo
 
 /-- Choose the first server-preferred ALPN protocol the client also offered. -/
 private def selectAlpn (serverProtocols : List String) (clientProtocols : Array String) :
@@ -884,10 +897,10 @@ def completeCertificateFlight (state : State) (hello : Handshake.ClientHello)
     Except Error (State × ByteArray) := do
   let suite := state.suite
   let hash := suite.hash
-  checkCertificateConfig state
+  let spki ← checkCertificateConfig state
   unless sharedSecret.size == group.sharedBytes do
     throw (.internalState s!"ECDHE returned a {sharedSecret.size}-byte shared secret")
-  let signingScheme ← checkSignatureOffer state hello
+  let signingScheme ← checkSignatureOffer state hello spki
   let some signingKey := state.signingKey | throw (.internalState "missing server signing key")
 
   -- ServerHello and handshake-traffic secrets.
@@ -1231,6 +1244,10 @@ private def acceptClientHello (state : State) (message : Handshake.Message) :
   | phase =>
       throw (.internalState s!"acceptClientHello called while waiting for {phase.render}")
 
+/-- Request-only authentication can never publish a PKIX result. -/
+def State.clientPathForFinished (state : State) : Option TLS13.X509.Chain.VerifiedChain :=
+  if state.clientAuth.isSome && !state.requestClientCertificate then state.pendingVerifiedChain? else none
+
 def acceptClientFinished (state : State) (message : Handshake.Message) :
     Except Error State := do
   let finished ← liftFinishedHandshake (Handshake.parseFinished message state.suite.hash)
@@ -1241,7 +1258,7 @@ def acceptClientFinished (state : State) (message : Handshake.Message) :
   let some clientApplicationKeys := state.clientApplicationKeys?
     | throw (.internalState "missing client application keys")
   if state.clientAuth.isSome then
-    unless state.clientCertificateReceived && state.clientCertificateVerified do
+    unless state.clientCertificateReceived && state.clientAuthenticationComplete do
       throw .clientCertificateRequired
   if state.requestClientCertificate then
     unless state.requestedCertificateReceived && state.requestedCertificateVerified do
@@ -1257,6 +1274,10 @@ def acceptClientFinished (state : State) (message : Handshake.Message) :
     clientAuth := none
     transcript := ByteArray.empty
     pendingClientCertificates := #[]
+    pendingVerifiedChain? := none
+    peerCertificates := state.pendingClientCertificates
+    verifiedPeerChain? := state.clientPathForFinished
+    clientCertificateVerified := state.clientPathForFinished.isSome
     peerIdentity := if state.requestClientCertificate then state.pendingPeerIdentity else state.peerIdentity
     pendingPeerIdentity := none
     pendingPeerLeaf := none
@@ -1363,16 +1384,18 @@ private def acceptClientCertificate (state : State) (policy : ClientAuthPolicy)
       transcript
       expectedClientFinished? := some expected
       clientCertificateReceived := true
-      clientCertificateVerified := true }
+      pendingClientCertificates := #[]
+      pendingVerifiedChain? := none
+      clientAuthenticationComplete := true }
   else
     let certificates ← match entries.mapM (fun entry => TLS13.X509.Certificate.decode entry.der) with
       | .ok certificates => pure certificates
       | .error _ => throw .badClientCertificate
     let leaf := certificates[0]!
-    unless TLS13.X509.Signature.certificateVerifySchemeCompatible .ed25519
-        leaf.tbsCertificate.subjectPublicKeyInfo do
+    if (Signing.compatibleOffers leaf.tbsCertificate.subjectPublicKeyInfo
+        Handshake.clientCertificateVerifySchemes).isEmpty then
       throw .badClientCertificate
-    let _ ← match TLS13.X509.Chain.validate policy.now leaf
+    let verified ← match TLS13.X509.Chain.validate policy.now leaf
         (certificates.extract 1 certificates.size) policy.trustStore
         10 128 .clientAuth policy.requireExplicitPurpose with
       | .ok verified => pure verified
@@ -1381,30 +1404,31 @@ private def acceptClientCertificate (state : State) (policy : ClientAuthPolicy)
       transcript
       expectedClientFinished? := some expected
       clientCertificateReceived := true
-      pendingClientCertificates := certificates }
+      pendingClientCertificates := certificates
+      pendingVerifiedChain? := some verified }
 
 private def acceptClientCertificateVerify (state : State) (message : Handshake.Message)
     (transcript expected : ByteArray) : Except Error State := do
-  unless !state.clientCertificateVerified &&
+  unless !state.clientAuthenticationComplete &&
       message.msgType == Handshake.certificateVerifyType do
     throw (.unexpectedHandshake state.phase message.msgType)
   let verify ← liftHandshake (Handshake.parseCertificateVerify message)
   let some leaf := state.pendingClientCertificates[0]?
     | throw .badClientCertificate
-  unless verify.algorithm == Handshake.ed25519 &&
+  let some scheme := Signing.schemeOfCode? verify.algorithm
+    | throw .clientCertificateVerifyFailed
+  unless Handshake.clientCertificateVerifySchemes.contains verify.algorithm &&
       TLS13.X509.Signature.verifyClientCertificateVerify
         leaf.tbsCertificate.subjectPublicKeyInfo (state.suite.hash.digest state.transcript)
-        verify.signature state.suite.hash do
+        verify.signature state.suite.hash scheme do
     throw .clientCertificateVerifyFailed
   pure { state with
     transcript
     expectedClientFinished? := some expected
-    clientCertificateVerified := true
-    peerCertificates := state.pendingClientCertificates
-    pendingClientCertificates := #[] }
+    clientAuthenticationComplete := true }
 
-/-- Strict two-message client authentication; no certificate identity becomes
-observable until both path validation and proof of possession succeed. -/
+/-- Stage client authentication until Finished binds the validated chain
+and proof of possession to the whole handshake. -/
 private def acceptClientAuthentication (state : State) (message : Handshake.Message) :
     Except Error State := do
   let some policy := state.clientAuth
@@ -1443,9 +1467,9 @@ private def prepareClientFlight (state : State) : Except Error State := do
       transcript := auth.transcript
       expectedClientFinished? := auth.expectedClientFinished?
       clientCertificateReceived := auth.clientCertificateReceived
-      clientCertificateVerified := auth.clientCertificateVerified
+      clientAuthenticationComplete := auth.clientAuthenticationComplete
       pendingClientCertificates := auth.pendingClientCertificates
-      peerCertificates := auth.peerCertificates }
+      pendingVerifiedChain? := auth.pendingVerifiedChain? }
   else pure state
 
 private def emitCloseNotify (state : State) : Except Error (State × ByteArray) := do

@@ -25,7 +25,7 @@ CLIENT_BIN=${TLS_CLIENT_BIN:-$(harness client)}
 echo "[interop] server=$SERVER_BIN client=$CLIENT_BIN"
 CERT=Test/Fixtures/Tls/server_cert.pem
 IDENTITY=Test/Fixtures/Identity
-for tool in "$SERVER_BIN" "$CLIENT_BIN" openssl curl timeout; do
+for tool in "$SERVER_BIN" "$CLIENT_BIN" openssl curl timeout awk; do
   command -v "$tool" >/dev/null || { echo "missing executable: $tool" >&2; exit 1; }
 done
 
@@ -172,6 +172,24 @@ TLS13_TEST_CLIENT_CA="$IDENTITY/root.pem" run_case openssl-mtls handshake 16384 
   openssl_client -cert "$IDENTITY/client.pem" -key "$IDENTITY/client-key.pem" \
     -cert_chain "$IDENTITY/root.pem" </dev/null
 grep -qx 'CLIENT_CERTIFICATES 2' "$SERVER_LOG"
+
+# Exercise independent CertificateVerify implementations with leaf-only
+# presentations. The configured root must complete each verified path.
+openssl_mtls() {
+  local number=$1 key=$2 scheme=$3
+  awk -v n="$number" '/BEGIN CERTIFICATE/ { ++i } i == n' \
+    Test/Fixtures/PKIX/clients.pem >"$WORK/leaf.pem"
+  TLS13_TEST_CLIENT_CA="$IDENTITY/root.pem" run_case "openssl-mtls-$scheme" handshake 7 \
+    openssl_client -cert "$WORK/leaf.pem" -key "Test/Fixtures/$key" \
+    -sigalgs "ed25519:$scheme" </dev/null
+  grep -qx 'CLIENT_CERTIFICATES 1' "$SERVER_LOG"
+}
+openssl_mtls 1 ECDSA/p256-vector-sec1.key ecdsa_secp256r1_sha256
+openssl_mtls 2 ECDSA/p384-sec1.key ecdsa_secp384r1_sha384
+openssl_mtls 3 ECDSA/p521-sec1.key ecdsa_secp521r1_sha512
+for hash in sha256 sha384 sha512; do
+  openssl_mtls 4 RSA/rsa2048-pkcs1.key "rsa_pss_rsae_$hash"
+done
 
 lean_client() {
   timeout 20 "$CLIENT_BIN" --port "$PORT" --cafile "$CERT" \

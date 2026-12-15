@@ -946,6 +946,22 @@ theorem acceptClientFinished_verified {state next : State}
     · cases h
   · cases h
 
+/-- Finished publishes the staged path only for policy-based client
+authentication. An optional empty certificate cannot assert verification. -/
+theorem acceptClientFinished_verifiedChain {state next : State}
+    {message : Handshake.Message}
+    (completed : acceptClientFinished state message = .ok next) :
+    next.clientCertificateVerified = next.verifiedPeerChain?.isSome ∧
+      next.peerCertificates = state.pendingClientCertificates ∧
+      next.pendingVerifiedChain? = none ∧
+      next.verifiedPeerChain? = (if state.clientAuth.isSome && !state.requestClientCertificate
+        then state.pendingVerifiedChain? else none) := by
+  unfold acceptClientFinished at completed
+  simp only [pure_bind] at completed
+  obtain ⟨_, _, completed⟩ := except_bind_ok_inv completed
+  repeat' first | (split at completed) | (cases completed)
+  all_goals exact ⟨rfl, rfl, rfl, rfl⟩
+
 /-- The transition into `connected`: the client application epoch moves into
 `readKeys?`, and the write epoch installed back in `completeClientHello` is
 carried over unchanged — which is why this is the one preservation lemma that
@@ -2820,7 +2836,7 @@ theorem completeClientHello_signature_offered {state next : State}
     split at checked
     case h_2 => cases checked
     cases checked
-    exact Signing.selectScheme_offered ‹_›
+    exact Signing.compatibleOffers_subset (Signing.selectScheme_offered ‹_›)
   split at called
   case h_2 => cases called
   obtain ⟨_, _, called⟩ := except_bind_ok_inv called

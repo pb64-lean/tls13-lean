@@ -38,10 +38,17 @@ def Hash.digest : Hash → ByteArray → ByteArray
 
 inductive Scheme where
   | pkcs1v15Sha256
+  | pkcs1v15Sha384
+  | pkcs1v15Sha512
   | pssSha256 (saltLength : Nat)
   | pssSha384 (saltLength : Nat)
   | pssSha512 (saltLength : Nat)
   deriving Repr, BEq, DecidableEq
+
+def Scheme.hash : Scheme → Hash
+  | .pkcs1v15Sha256 | .pssSha256 _ => .sha256
+  | .pkcs1v15Sha384 | .pssSha384 _ => .sha384
+  | .pkcs1v15Sha512 | .pssSha512 _ => .sha512
 
 /-- RFC 8017 OS2IP: big-endian octets to a nonnegative integer. -/
 def os2ip (bytes : ByteArray) : Nat :=
@@ -113,29 +120,48 @@ private def sha256DigestInfoPrefix : ByteArray :=
     0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20
   ]
 
-/-- Construct the one canonical EMSA-PKCS1-v1_5 encoding for a SHA-256 digest.
-The fixed DigestInfo includes the required NULL parameters. -/
-def encodePKCS1v15Sha256 (digest : ByteArray) (encodedLength : Nat) :
-    Except String ByteArray := do
-  if digest.size != HaclStar.sha256DigestLen then
-    throw "SHA-256 digest must contain exactly 32 bytes"
-  let trailerLength := sha256DigestInfoPrefix.size + digest.size
-  if encodedLength < trailerLength + 11 then
-    throw "RSA modulus is too short for PKCS#1 v1.5 SHA-256"
-  let paddingLength := encodedLength - trailerLength - 3
-  if paddingLength < 8 then
-    throw "PKCS#1 v1.5 padding must contain at least eight FF octets"
-  let mut encoded := ByteArray.mk #[0x00, 0x01]
-  for _ in [0:paddingLength] do
-    encoded := encoded.push 0xff
-  pure (((encoded.push 0x00) ++ sha256DigestInfoPrefix) ++ digest)
+/-- The receiving PKCS#1 digest algorithms. SHA-1 is supplied by the caller;
+this module never introduces a SHA-1 X.509 verification path. -/
+inductive PeerHash where
+  | sha1 | sha256 | sha384 | sha512
+  deriving Repr, BEq, DecidableEq, Inhabited
 
-/-- Exact EMSA-PKCS1-v1_5 verification. No DigestInfo or padding bytes are
-parsed loosely: the complete recovered block must equal the canonical block. -/
-def emsaPKCS1v15Sha256 (digest encoded : ByteArray) : Bool :=
-  match encodePKCS1v15Sha256 digest encoded.size with
-  | .ok expected => encoded == expected
-  | .error _ => false
+def PeerHash.length : PeerHash → Nat
+  | .sha1 => 20 | .sha256 => 32 | .sha384 => 48 | .sha512 => 64
+
+def PeerHash.prefix : PeerHash → ByteArray
+  | .sha1 => ByteArray.mk #[0x30,0x21,0x30,0x09,0x06,0x05,0x2b,0x0e,0x03,0x02,0x1a,0x05,0x00,0x04,0x14]
+  | .sha256 => sha256DigestInfoPrefix
+  | .sha384 => ByteArray.mk #[0x30,0x41,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x02,0x05,0x00,0x04,0x30]
+  | .sha512 => ByteArray.mk #[0x30,0x51,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x03,0x05,0x00,0x04,0x40]
+
+def encodePeerPKCS1 (hash : PeerHash) (digest : ByteArray) (size : Nat) : Option ByteArray :=
+  if digest.size == hash.length && size ≥ hash.prefix.size + digest.size + 11 then
+    some (ByteArray.mk #[0,1] ++
+      ByteArray.mk (Array.replicate (size - hash.prefix.size - digest.size - 3) 0xff) ++
+      ByteArray.mk #[0] ++ hash.prefix ++ digest)
+  else none
+
+def Hash.peerHash : Hash → PeerHash
+  | .sha256 => .sha256
+  | .sha384 => .sha384
+  | .sha512 => .sha512
+
+/-- Each hash has one canonical EMSA-PKCS1-v1_5 encoding, including the
+required NULL parameters, digest width, and at least eight padding bytes. -/
+def encodePKCS1v15 (hash : Hash) (digest : ByteArray) (encodedLength : Nat) :
+    Except String ByteArray := do
+  unless digest.size == hash.length do throw "RSA digest width mismatch"
+  let some encoded := encodePeerPKCS1 hash.peerHash digest encodedLength
+    | throw "RSA modulus is too short for PKCS#1 v1.5"
+  return encoded
+
+/-- Compare the complete recovered block, including DigestInfo and padding. -/
+def emsaPKCS1v15 (hash : Hash) (digest encoded : ByteArray) : Bool :=
+  encodePeerPKCS1 hash.peerHash digest encoded.size == some encoded
+
+def encodePKCS1v15Sha256 := encodePKCS1v15 .sha256
+def emsaPKCS1v15Sha256 := emsaPKCS1v15 .sha256
 
 /-- MGF1 with the same hash used for the PSS message digest. -/
 def mgf1 (hash : Hash) (seed : ByteArray) (maskLength : Nat) :
@@ -253,18 +279,14 @@ def verifyDigest
   let some representative := recoverRepresentative key signature
     | return false
   match scheme with
-  | .pkcs1v15Sha256 =>
+  | .pkcs1v15Sha256 | .pkcs1v15Sha384 | .pkcs1v15Sha512 =>
     let some encoded :=
       (match i2osp representative.value representative.modulusOctets with
       | .ok bytes => some bytes
       | .error _ => none)
       | return false
-    return emsaPKCS1v15Sha256 digest encoded
+    return emsaPKCS1v15 scheme.hash digest encoded
   | .pssSha256 saltLength | .pssSha384 saltLength | .pssSha512 saltLength =>
-    let hash := match scheme with
-      | .pssSha384 _ => Hash.sha384
-      | .pssSha512 _ => Hash.sha512
-      | _ => Hash.sha256
     let encodedBits := representative.modulusBits - 1
     let encodedLength := (encodedBits + 7) / 8
     let some encoded :=
@@ -272,39 +294,13 @@ def verifyDigest
       | .ok bytes => some bytes
       | .error _ => none)
       | return false
-    return emsaPSS hash digest encoded encodedBits saltLength
+    return emsaPSS scheme.hash digest encoded encodedBits saltLength
 
 /-- Verify an RSA signature over `message` using its own selected hash. -/
 def verify
     (key : RSAPublicKey) (scheme : Scheme)
     (message signature : ByteArray) : Bool :=
-  let hash := match scheme with
-    | .pssSha384 _ => Hash.sha384
-    | .pssSha512 _ => Hash.sha512
-    | _ => Hash.sha256
-  verifyDigest key scheme (hash.digest message) signature
-
-/-- The receiving PKCS#1 digest algorithms. SHA-1 is supplied by the caller;
-this module never introduces a SHA-1 X.509 verification path. -/
-inductive PeerHash where
-  | sha1 | sha256 | sha384 | sha512
-  deriving Repr, BEq, DecidableEq, Inhabited
-
-def PeerHash.length : PeerHash → Nat
-  | .sha1 => 20 | .sha256 => 32 | .sha384 => 48 | .sha512 => 64
-
-def PeerHash.prefix : PeerHash → ByteArray
-  | .sha1 => ByteArray.mk #[0x30,0x21,0x30,0x09,0x06,0x05,0x2b,0x0e,0x03,0x02,0x1a,0x05,0x00,0x04,0x14]
-  | .sha256 => sha256DigestInfoPrefix
-  | .sha384 => ByteArray.mk #[0x30,0x41,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x02,0x05,0x00,0x04,0x30]
-  | .sha512 => ByteArray.mk #[0x30,0x51,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x03,0x05,0x00,0x04,0x40]
-
-def encodePeerPKCS1 (hash : PeerHash) (digest : ByteArray) (size : Nat) : Option ByteArray :=
-  if digest.size == hash.length && size ≥ hash.prefix.size + digest.size + 11 then
-    some (ByteArray.mk #[0,1] ++
-      ByteArray.mk (Array.replicate (size - hash.prefix.size - digest.size - 3) 0xff) ++
-      ByteArray.mk #[0] ++ hash.prefix ++ digest)
-  else none
+  verifyDigest key scheme (scheme.hash.digest message) signature
 
 /-- Peer verification checks the modulus and the signed 32-bit exponent
 independently of parsing. Legacy compatibility relaxes only the lower bound. -/

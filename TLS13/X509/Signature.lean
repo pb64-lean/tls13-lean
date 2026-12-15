@@ -28,12 +28,14 @@ inductive Scheme where
   | ecdsa (hash : HaclStar.ECDSA.Hash)
   | ed25519
   | rsaPKCS1v15Sha256
+  | rsaPKCS1v15Sha384
+  | rsaPKCS1v15Sha512
   | rsaPSSSha256 (saltLength : Nat)
   | rsaPSSSha384 (saltLength : Nat)
   | rsaPSSSha512 (saltLength : Nat)
   deriving Repr, BEq, DecidableEq
 
-/-- TLS 1.3 signature schemes accepted for a server CertificateVerify.
+/-- TLS 1.3 signature schemes accepted for either role in CertificateVerify.
 PKCS#1 v1.5 is intentionally absent: TLS 1.3 permits it for certificate-chain
 signatures, but not for CertificateVerify. -/
 inductive CertificateVerifyScheme where
@@ -45,6 +47,8 @@ inductive CertificateVerifyScheme where
   | rsaPssRsaeSha384
   | rsaPssRsaeSha512
   | rsaPssPssSha256
+  | rsaPssPssSha384
+  | rsaPssPssSha512
   deriving Repr, BEq, DecidableEq
 
 def CertificateVerifyScheme.code : CertificateVerifyScheme → UInt16
@@ -56,6 +60,8 @@ def CertificateVerifyScheme.code : CertificateVerifyScheme → UInt16
   | .rsaPssRsaeSha384 => 0x0805
   | .rsaPssRsaeSha512 => 0x0806
   | .rsaPssPssSha256 => 0x0809
+  | .rsaPssPssSha384 => 0x080a
+  | .rsaPssPssSha512 => 0x080b
 
 def CertificateVerifyScheme.signatureScheme : CertificateVerifyScheme → Scheme
   | .ecdsaSecp256r1Sha256 => .ecdsaP256Sha256
@@ -63,16 +69,17 @@ def CertificateVerifyScheme.signatureScheme : CertificateVerifyScheme → Scheme
   | .ecdsaSecp521r1Sha512 => .ecdsa .sha512
   | .ed25519 => .ed25519
   | .rsaPssRsaeSha256 | .rsaPssPssSha256 => .rsaPSSSha256 32
-  | .rsaPssRsaeSha384 => .rsaPSSSha384 48
-  | .rsaPssRsaeSha512 => .rsaPSSSha512 64
+  | .rsaPssRsaeSha384 | .rsaPssPssSha384 => .rsaPSSSha384 48
+  | .rsaPssRsaeSha512 | .rsaPssPssSha512 => .rsaPSSSha512 64
 
 def CertificateVerifyScheme.rsaHash? : CertificateVerifyScheme → Option RSA.Hash
   | .rsaPssRsaeSha256 | .rsaPssPssSha256 => some .sha256
-  | .rsaPssRsaeSha384 => some .sha384
-  | .rsaPssRsaeSha512 => some .sha512
+  | .rsaPssRsaeSha384 | .rsaPssPssSha384 => some .sha384
+  | .rsaPssRsaeSha512 | .rsaPssPssSha512 => some .sha512
   | _ => none
 
 structure PSSParameters where
+  hash : RSA.Hash := .sha256
   saltLength : Nat
   deriving Repr, BEq, Inhabited
 
@@ -157,13 +164,12 @@ private def requireNull (value : DER.TLV) (context : String) :
   unless value.contents.isEmpty do
     throw s!"{context} NULL must be empty"
 
-private def requireSha256 (algorithm : AlgorithmIdentifier) :
-    Except String Unit := do
-  unless algorithm.oid == OID.sha256 do
-    throw s!"unsupported PSS hash algorithm {algorithm.oid}"
-  match algorithm.parameters with
-  | none => pure ()
-  | some parameters => requireNull parameters "SHA-256 parameters"
+private def parsePSSHash (algorithm : AlgorithmIdentifier) : Except String RSA.Hash := do
+  if let some parameters := algorithm.parameters then requireNull parameters "PSS hash parameters"
+  if algorithm.oid == OID.sha256 then return .sha256
+  if algorithm.oid == OID.sha384 then return .sha384
+  if algorithm.oid == OID.sha512 then return .sha512
+  throw s!"unsupported PSS hash algorithm {algorithm.oid}"
 
 private def unwrapExplicit
     (value : DER.TLV) (number : Nat) (context : String) :
@@ -174,12 +180,10 @@ private def unwrapExplicit
   reader.requireEnd context
   pure inner
 
-/-- Parse the RFC 4055 RSASSA-PSS parameters accepted by the SHA-256 verifier.
-The hash and MGF fields must explicitly select SHA-256 because their ASN.1
-defaults select SHA-1. Salt length defaults to 20. RFC 4055 specifically
-requires validators to accept trailer field 1 both absent and explicitly
-present. -/
-def parsePSSSha256Parameters (algorithm : AlgorithmIdentifier) :
+/-- Parse RFC 4055 parameters for either an SPKI or a signature. Both hash
+fields must be explicit because the defaults select SHA-1. An omitted salt
+length means 20, and trailer field 1 may be explicit or omitted. -/
+private def parsePSSParameters (algorithm : AlgorithmIdentifier) :
     Except String PSSParameters := do
   unless algorithm.oid == OID.rsassaPss do
     throw s!"expected id-RSASSA-PSS, got {algorithm.oid}"
@@ -188,8 +192,8 @@ def parsePSSSha256Parameters (algorithm : AlgorithmIdentifier) :
   parameters.requireTag DER.Tag.sequence "RSASSA-PSS-params"
   let mut reader := parameters.reader
   let mut previousTag : Option Nat := none
-  let mut sawHash := false
-  let mut sawMask := false
+  let mut selected := none
+  let mut maskHash := none
   let mut saltLength := 20
   while !reader.atEnd do
     let (field, next) ← reader.readTLV
@@ -204,16 +208,14 @@ def parsePSSSha256Parameters (algorithm : AlgorithmIdentifier) :
     let inner ← unwrapExplicit field field.tag.number "RSASSA-PSS parameter"
     match field.tag.number with
     | 0 =>
-      requireSha256 (← parseAlgorithmIdentifierTLV inner)
-      sawHash := true
+      selected := some (← parsePSSHash (← parseAlgorithmIdentifierTLV inner))
     | 1 =>
       let maskAlgorithm ← parseAlgorithmIdentifierTLV inner
       unless maskAlgorithm.oid == OID.mgf1 do
         throw s!"unsupported PSS mask generation algorithm {maskAlgorithm.oid}"
       let some maskHashValue := maskAlgorithm.parameters
         | throw "MGF1 parameters must contain a hash AlgorithmIdentifier"
-      requireSha256 (← parseAlgorithmIdentifierTLV maskHashValue)
-      sawMask := true
+      maskHash := some (← parsePSSHash (← parseAlgorithmIdentifierTLV maskHashValue))
     | 2 =>
       let parsed ←
         parseNonnegativeInteger inner "RSASSA-PSS saltLength" 8
@@ -228,25 +230,39 @@ def parsePSSSha256Parameters (algorithm : AlgorithmIdentifier) :
     | _ => throw "unreachable RSASSA-PSS parameter"
     previousTag := some field.tag.number
     reader := next
-  unless sawHash do
-    throw "RSASSA-PSS default SHA-1 hash is unsupported"
-  unless sawMask do
-    throw "RSASSA-PSS default MGF1-SHA1 is unsupported"
-  pure { saltLength }
+  let some hash := selected | throw "RSASSA-PSS default SHA-1 hash is unsupported"
+  unless maskHash == some hash do throw "RSASSA-PSS requires MGF1 with the signature hash"
+  return { hash, saltLength }
+
+/-- X.509 signatures accepted by the TLS profile require a digest-width salt.
+An SPKI uses the same syntax but its salt length is a minimum (RFC 4055 §3.3). -/
+def parsePSSSignatureParameters (algorithm : AlgorithmIdentifier) : Except String PSSParameters := do
+  let parameters ← parsePSSParameters algorithm
+  unless parameters.saltLength == parameters.hash.length do
+    throw "RSASSA-PSS signature salt length must equal the digest width"
+  return parameters
+
+def parsePSSSha256Parameters (algorithm : AlgorithmIdentifier) : Except String PSSParameters := do
+  let parameters ← parsePSSSignatureParameters algorithm
+  unless parameters.hash == .sha256 do throw "expected RSASSA-PSS with SHA-256"
+  return parameters
 
 private def parametersAbsent (algorithm : AlgorithmIdentifier) : Bool :=
   algorithm.parameters.isNone
 
-private def rsaPkcs1ParametersValid (algorithm : AlgorithmIdentifier) : Bool :=
-  match algorithm.parameters with
-  | none => true
-  | some parameters =>
-    parameters.tag == DER.Tag.null && parameters.contents.isEmpty
+/-- SHA-2 PKCS#1 signatures accept only absent or DER NULL parameters. -/
+def pkcs1SignatureHash? (algorithm : AlgorithmIdentifier) : Option RSA.Hash := do
+  if let some parameters := algorithm.parameters then
+    guard (parameters.tag == DER.Tag.null && parameters.contents.isEmpty)
+  if algorithm.oid == OID.sha256WithRSAEncryption then return .sha256
+  if algorithm.oid == OID.sha384WithRSAEncryption then return .sha384
+  if algorithm.oid == OID.sha512WithRSAEncryption then return .sha512
+  none
 
 /-- Check the RFC 4055 restrictions carried by a PSS-only RSA public key.
-Absent SPKI parameters impose no restriction. Present SHA-256 parameters fix
+Absent SPKI parameters impose no restriction. Present parameters fix
 the hash/MGF/trailer and establish a minimum salt length. -/
-private def pssKeyAllows
+def pssKeyAllows
     (spki : SubjectPublicKeyInfo) (signatureParameters : PSSParameters) : Bool :=
   if spki.algorithm.oid == OID.rsaEncryption then
     true
@@ -254,9 +270,10 @@ private def pssKeyAllows
     match spki.algorithm.parameters with
     | none => true
     | some _ =>
-      match parsePSSSha256Parameters spki.algorithm with
+      match parsePSSParameters spki.algorithm with
       | .ok keyParameters =>
-        signatureParameters.saltLength ≥ keyParameters.saltLength
+        signatureParameters.hash == keyParameters.hash &&
+          signatureParameters.saltLength ≥ keyParameters.saltLength
       | .error _ => false
   else
     false
@@ -291,6 +308,10 @@ def verify
     HaclStar.Signature.ed25519 key message signature
   | .rsaPKCS1v15Sha256, .rsa key =>
     RSA.verify key .pkcs1v15Sha256 message signature
+  | .rsaPKCS1v15Sha384, .rsa key =>
+    RSA.verify key .pkcs1v15Sha384 message signature
+  | .rsaPKCS1v15Sha512, .rsa key =>
+    RSA.verify key .pkcs1v15Sha512 message signature
   | .rsaPSSSha256 saltLength, .rsa key =>
     RSA.verify key (.pssSha256 saltLength) message signature
   | .rsaPSSSha384 saltLength, .rsa key =>
@@ -313,8 +334,9 @@ theorem verify_p224_source {hash point message signature}
   | error _ => simp only [parsed] at accepted; cases accepted
 
 /-- Whether a leaf SPKI is permitted for the selected TLS 1.3
-CertificateVerify scheme. RSA-PSS uses a 32-byte salt for SHA-256; RSAE and
-PSS-OID schemes remain distinct as required by TLS 1.3. -/
+CertificateVerify scheme. RFC 9846 §4.3.3 requires identical parameters
+when a PSS key is restricted, including the digest-width salt length.
+X.509 issuer checks use the minimum salt length in `pssKeyAllows`. -/
 def certificateVerifySchemeCompatible
     (scheme : CertificateVerifyScheme) (spki : SubjectPublicKeyInfo) : Bool :=
   match scheme with
@@ -331,10 +353,11 @@ def certificateVerifySchemeCompatible
   | .rsaPssRsaeSha256 | .rsaPssRsaeSha384 | .rsaPssRsaeSha512 =>
     spki.algorithm.oid == OID.rsaEncryption &&
       (spki.key matches .rsa _)
-  | .rsaPssPssSha256 =>
-    spki.algorithm.oid == OID.rsassaPss &&
-      (spki.key matches .rsa _) &&
-      pssKeyAllows spki { saltLength := HaclStar.sha256DigestLen }
+  | .rsaPssPssSha256 | .rsaPssPssSha384 | .rsaPssPssSha512 =>
+    spki.algorithm.oid == OID.rsassaPss && (spki.key matches .rsa _) &&
+      (spki.algorithm.parameters.isNone ||
+        (parsePSSSignatureParameters spki.algorithm).toOption.any fun params =>
+          scheme.rsaHash? == some params.hash)
 
 /-- RFC 8446 server CertificateVerify input:
 64 spaces, the server context string, one zero separator, and the negotiated
@@ -356,14 +379,15 @@ def clientCertificateVerifyContent (transcriptHash : ByteArray) (hash : KeySched
   let spaces := ByteArray.mk (Array.replicate 64 0x20)
   pure (((spaces ++ "TLS 1.3, client CertificateVerify".toUTF8).push 0) ++ transcriptHash)
 
-/-- The initial workload-identity profile signs client authentication with
-Ed25519. Certificate chain issuer signatures retain the normal X.509 profile. -/
+/-- Check the negotiated client CertificateVerify scheme against the leaf SPKI
+and the client-specific RFC 8446 context. -/
 def verifyClientCertificateVerify (spki : SubjectPublicKeyInfo)
-    (transcriptHash signature : ByteArray) (hash : KeySchedule.Hash := .sha256) : Bool :=
-  certificateVerifySchemeCompatible .ed25519 spki &&
+    (transcriptHash signature : ByteArray) (hash : KeySchedule.Hash := .sha256)
+    (scheme : CertificateVerifyScheme := .ed25519) : Bool :=
+  certificateVerifySchemeCompatible scheme spki &&
     match clientCertificateVerifyContent transcriptHash hash with
     | .error _ => false
-    | .ok content => verify .ed25519 spki.key content signature
+    | .ok content => verify scheme.signatureScheme spki.key content signature
 
 /-- Verify a TLS 1.3 server CertificateVerify against the leaf SPKI and the
 negotiated transcript hash through Certificate, inclusive. ECDSA and RSA hash
@@ -399,16 +423,20 @@ def verifyX509
     spki.algorithm.oid == OID.ed25519 &&
       parametersAbsent algorithm &&
       verify .ed25519 spki.key message signature
-  else if algorithm.oid == OID.sha256WithRSAEncryption then
-    spki.algorithm.oid == OID.rsaEncryption &&
-      rsaPkcs1ParametersValid algorithm &&
-      verify .rsaPKCS1v15Sha256 spki.key message signature
+  else if let some hash := pkcs1SignatureHash? algorithm then
+    let scheme := match hash with
+      | .sha256 => Scheme.rsaPKCS1v15Sha256
+      | .sha384 => Scheme.rsaPKCS1v15Sha384
+      | .sha512 => Scheme.rsaPKCS1v15Sha512
+    spki.algorithm.oid == OID.rsaEncryption && verify scheme spki.key message signature
   else if algorithm.oid == OID.rsassaPss then
-    match parsePSSSha256Parameters algorithm with
+    match parsePSSSignatureParameters algorithm with
     | .ok parameters =>
-      pssKeyAllows spki parameters &&
-        verify (.rsaPSSSha256 parameters.saltLength)
-          spki.key message signature
+      let scheme := match parameters.hash with
+        | .sha256 => Scheme.rsaPSSSha256 parameters.saltLength
+        | .sha384 => Scheme.rsaPSSSha384 parameters.saltLength
+        | .sha512 => Scheme.rsaPSSSha512 parameters.saltLength
+      pssKeyAllows spki parameters && verify scheme spki.key message signature
     | .error _ => false
   else
     false

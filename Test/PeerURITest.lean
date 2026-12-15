@@ -59,8 +59,9 @@ private def matching : IO Unit := do
     match PeerNames.matchURI uri ".example.test" with
     | .error actual => check (actual == expected) s!"URI host/port mismatch: {actual}"
     | .ok _ => throw (IO.userError "URI host/port unexpectedly matched")
-  check ((PeerNames.matchURI "https://%FF.test/x" "").toOption == some true)
+  check ((PeerNames.matchURI "https://%FF.test/x" "" (strictURI := false)).toOption == some true)
     "empty constraint lost raw-byte host acceptance"
+  check (!(PeerNames.matchURI "https://%FF.test/x" "").isOk) "strict host must be ASCII"
 
 def main (args : List String) : IO Unit := do
   let [file] := args | throw (IO.userError "usage: peer_uri_test VECTORS")

@@ -1,83 +1,140 @@
 # Workload identity
 
-The initial workload profile adds Ed25519 client proof of possession to the
-existing TLS 1.3 handshake. It is not a general PKI manager or a SPIFFE library.
-Certificate issuance, revocation, trust-bundle distribution, workload-name
-authorization, entropy, sockets and process supervision remain caller-owned.
+Use `Tls.Client.Config.peerAuth` to authenticate a server. To require mutual
+TLS, also set `Tls.Client.Config.identity` and `Tls.Server.Config.clientAuth`.
+Once the handshake completes, use `state.verifiedPeerChain?` for authorization.
 
 ## Credentials and rotation
 
-`Tls.Identity.create chain key purpose now requireExplicitPurpose` validates
-strict DER, dates, digital-signature key usage, the endpoint's extended key
-usage, the Ed25519 public-key profile and private-key consistency. The bounded
-input is at most ten certificates / 1 MiB. These local checks do not replace
-the remote peer's trust-path validation. Errors never include private keys.
+`Tls.Identity.create chain seed purpose now requireExplicitPurpose` takes a
+32-byte Ed25519 seed. For any supported signing family, use
+`Tls.Identity.createWithKey chain signingKey purpose now requireExplicitPurpose`.
+The key type is `Tls.Signing.Key`. The chain is a leaf-first array of DER
+certificates, limited to ten certificates and 1 MiB in total.
 
-Create an `IdentityStore` from a validated identity. Capture `store.snapshot`
-exactly once per new handshake and use the certificate and key from that same
-snapshot. `rotate` publishes an already-validated pair under a mutex and
-increments a generation atomically. Concurrent snapshot reads cannot overwrite
-a rotation. Failed validation leaves the old store unchanged; established
-connections and already captured snapshots retain their original generation.
-There is no file watcher, automatic renewal, or private-key zeroization claim.
+Both constructors check strict DER, dates, digital-signature KeyUsage, endpoint
+purpose and key correspondence. Ed25519 signs a local challenge. For ECDSA the
+derived public point must equal the leaf point. For RSA the modulus and public
+exponent must both match, and the modulus must be 2048–8192 bits. The private
+exponent must satisfy `1 < d < n`. If CRT components are supplied, the loader
+checks their encoding, ranges and `p * q == n`. These structural checks do
+not establish full RSA key consistency. The native RSA operation also verifies
+the public image of each signature. Peer trust requires separate path validation.
 
-## Client
+Create an `IdentityStore` from a validated identity and capture one
+`store.snapshot` per handshake. Pass `snapshot.identity` to the client.
+For a serverAuth identity, use `snapshot.identity.certificateChain` and
+`snapshot.identity.signingKey` in the same server configuration.
+`identity.ed25519Seed?` returns a seed only for Ed25519.
 
-Set `Tls.Client.Config.identity` to the captured identity and call
-`Tls.Client.startAuthenticated config peerAuth`. Supply a `PeerAuthPolicy`
-containing trust anchors, current Unix seconds and the intended DNS name or IP
-address. The helper defaults SNI to the DNS name and omits it for IP literals
-unless `config.serverName` is set. The engine rejects an identity without this policy.
-It verifies server Finished, trust path, server purpose and hostname before
-building the client Certificate/CertificateVerify flight. A client with no
-suitable credential sends an empty Certificate only when requested. A server
-that does not request authentication receives no client certificate.
+`store.rotate` publishes an already validated pair under a mutex and increments
+the generation. Validate replacements before rotation. In-flight connections
+keep their original snapshots. Callers own renewal, file watching and secret
+storage. The Lean heap has no private-key zeroization guarantee.
 
-Do not reuse an identity across arbitrary redirected HTTP origins. Transport
-adapters must bind credential selection to the configured peer and must not
-enable insecure verification when credentials are present.
+## Signature selection and entropy
 
-## Server
+The client selects the first compatible algorithm from the server's initial
+CertificateRequest. Selection checks both the key family and the leaf's
+SubjectPublicKeyInfo (SPKI), including restrictions on RSA-PSS keys.
+For CertificateVerify, a restricted PSS key must specify the selected hash,
+matching MGF1 hash and exact digest-width salt length
+([RFC 9846 §4.3.3](https://www.rfc-editor.org/rfc/rfc9846#section-4.3.3)).
+Each signature uses its own hash independently of the TLS transcript hash.
 
-Set `Tls.Server.Config.clientAuth` to `ClientAuthPolicy` with current Unix
-seconds and trusted client roots. The default requires both a certificate and
-an explicit clientAuth EKU; `required := false` allows a missing certificate,
-but never allows an invalid presented certificate. `requireExplicitPurpose :=
-false` permits absent EKU or anyExtendedKeyUsage. All selected chain members'
-present EKU restrictions are respected. No implicit system trust is consulted.
+| Signing key | CertificateVerify | Per-signature `Signing.Entropy` |
+| --- | --- | --- |
+| `.ed25519` | Ed25519 | `{}` |
+| `.p256` | ECDSA with SHA-256 | `nonce` is a fresh 32-byte scalar |
+| `.p384` | ECDSA with SHA-384 | `nonce` is a fresh 48-byte scalar |
+| `.p521` | ECDSA with SHA-512 | `nonce` is a fresh 66-byte scalar |
+| `.rsa` | RSA-PSS with SHA-256, SHA-384 or SHA-512 under the RSAE or PSS OID | `nonce` is a fresh 64-byte salt pool and `blind` is a fresh modulus-width blinding factor |
 
-For server certificate rotation, capture one validated serverAuth identity.
-Use `certificateChain := identity.certificateChain` and
-`signingKey := .ed25519 identity.signingKey` from that same snapshot in the
-per-handshake `Tls.Server.Config`, along with fresh ephemeral keys and random bytes.
+Supply `Client.Config.clientSigningEntropy` or `Server.Config.signingEntropy`
+from a cryptographically secure random source. Sample each ECDSA scalar
+uniformly in the range from 1 through the curve order minus one. Never reuse a
+nonce or derive it from the ECDHE scalar. RSA takes the first digest-width
+bytes of the salt pool and requires an independent uniform invertible factor
+`1 < r < n` encoded in big-endian form. Missing or invalid required entropy
+fails signing. These fields must be refreshed for every new handshake.
 
-After `state.connected`, `state.peerCertificates` contains the peer chain only
-when path validation and the client signature succeeded. An anonymous optional
-handshake has an empty array. Mapping certificate identity to an application
-principal and applying authorization are explicit application decisions.
+## Trust and service identity
 
-## Protocol and assurance
+Supply parsed anchors and a current Unix timestamp in seconds. Use
+`TLS13.X509.Chain.TrustStore.decodePEM` for all-or-nothing loading. For mixed
+system bundles, `decodePEMResilient` loads only top-level certificates. It
+reports framing errors and skipped certificates in input order, and fails
+if no certificate loads. Review the diagnostics before relying on the
+resulting trust set.
 
-CertificateRequest is accepted only in its initial-handshake position, with an
-empty context and a nonempty signature_algorithms extension. Duplicate requests,
-duplicate extensions, unsolicited client entry extensions, omitted required
-proofs, role-reflected signatures, invalid chains and invalid Finished messages
-fail closed. Post-handshake authentication is not negotiated. Client signing
-and client CertificateVerify acceptance currently use Ed25519 only; existing
-server-signature verification algorithms are unchanged.
+Both TLS roles use `Chain.validate`. The bounded search checks issuer
+signatures over retained DER, CA authority, validity, KeyUsage, EKU,
+path length, critical extensions, name constraints and the
+[RFC 9618 policy graph](https://www.rfc-editor.org/rfc/rfc9618).
+Matching key identifiers prioritize candidate issuers. A rejected issuer or
+path leaves alternatives available within the work budget. Trust anchors
+participate in name and purpose checks. Policy processing starts below the
+anchor. Each CertificatePolicies or PolicyMappings extension is limited to
+256 entries. Self-issued intermediates are exempt from constraints on their own
+names and from the path-length count. Their constraints still apply below them.
 
-Application traffic secrets still use the transcript through server Finished.
-Client Finished additionally commits to client Certificate and CertificateVerify.
-Record fragmentation threads a single handshake write epoch. Existing nonce,
-epoch and state-machine proofs remain enforced; the server key-schedule theorem
-now explicitly quantifies optional CertificateRequest bytes in its transcript.
-These are scoped engine proofs, not a whole-library security certification.
+Both certificate decoders retain the same path extensions, including the
+original extension bytes. DNS constraints permit the named domain and its
+descendants. A wildcard SAN must fit within a permitted subtree when present
+and cannot cover an excluded DNS subtree. A constrained URI SAN must include
+a scheme and a DNS host. URI subtrees contain only a domain, without a
+scheme or port. A bare URI host or email domain specifies one host. A
+leading period requires at least one additional label. See
+[RFC 5280 §4.2.1.10](https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10).
 
-The implementation follows [RFC 8446 authentication messages](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.4)
-and [RFC 5280 extended key usage](https://www.rfc-editor.org/rfc/rfc5280.html#section-4.2.1.12).
+For clients, call `Tls.Client.startAuthenticated config peerAuth` or set
+`config.peerAuth` before `start`. The policy requires a hostname. DNS names
+match only dNSName SANs. Use ASCII IDNA A-labels for internationalized names.
+Canonical dotted-decimal IPv4 and RFC 4291 IPv6 match only iPAddress SANs.
+The standalone `TLS13.X509.Hostname.verifyHostnameWithProfile .libpq` opts
+into legacy IPv4 spellings and DNS Common Name fallback when SAN is absent.
+TLS uses the strict profile.
 
-Run `bazel test //Test:workload_identity_test` for mTLS, trust/purpose, fragmented
-input, pre-disclosure rejection and concurrent rotation checks. All keys under
-`Test/Fixtures/Identity` are deliberately public test material, never production
-credentials. `regenerate.sh` creates replacements with OpenSSL; test time is
-derived from the fixture, not the machine clock.
+The authenticated helper uses the DNS name for SNI by default and omits SNI
+for IP literals. An explicit `config.serverName` changes routing independently
+of the authenticated name. The client rejects credentials without a server
+trust policy. It checks the server signature, Finished, path, purpose and
+hostname before disclosing its credential. It sends an empty Certificate when
+requested without a suitable credential. Scope credentials to the intended
+origins, including across redirects.
+
+## Reading peer identity
+
+| Configuration | Result after the peer's Finished verifies |
+| --- | --- |
+| Client with `peerAuth` | `verifiedPeerChain?` holds the validated server path. `peerCertificates` retains the wire list. |
+| Client without `peerAuth` | Only the presented certificates are available. `verifiedPeerChain?` stays `none`. |
+| Server with `clientAuth` and a valid client proof | `clientCertificateVerified` is true. `verifiedPeerChain?` holds the validated client path and `peerCertificates` holds the wire list. |
+| Server with optional authentication and an empty list | `clientCertificateVerified` is false, the path is `none`, and `peerCertificates` is empty. |
+| Server with `requestClientCertificate := true` | `unverifiedPeerPresentation` exposes the raw presentation after possession checks. `peerIdentity` remains available. There is no PKIX result. |
+
+A `VerifiedChain` includes the selected trust anchor and may differ from the
+wire list. Use its `leaf`, `path` and `anchor` only on an established connection.
+Client-side wire certificates may be visible during the handshake. Server-side
+pending fields are internal handshake state. Neither supplies authorization.
+
+The default server `ClientAuthPolicy` requires a certificate and explicit
+clientAuth EKU. Set `required := false` to allow an empty list. An invalid
+presented certificate still fails. Set `requireExplicitPurpose := false` to
+allow absent EKU or anyExtendedKeyUsage. Request-only mode and `clientAuth`
+are mutually exclusive. Certificate issuance, trust distribution, revocation
+and mapping a verified peer to application permissions remain caller-owned.
+
+## Tests and proofs
+
+Run `bazel test //Test:workload_identity_test //Test:x509_chain_test` for
+multi-key handshakes, Finished publication, trust, rotation and mixed-decoder
+path tests. The keys under `Test/Fixtures` are public test data. After replacing
+the Ed25519 credentials with `Test/Fixtures/Identity/regenerate.sh`, also run
+`python3 Test/Fixtures/PKIX/regenerate.py` to reissue dependent fixtures.
+
+The [authentication proofs](../AUTHENTICATION.md) cover the executable
+transitions, selected signing scheme and the Finished boundary. The application
+traffic secrets use the transcript through server Finished. Client Finished
+additionally binds client Certificate and CertificateVerify. Post-handshake
+client authentication is unsupported.

@@ -1,5 +1,6 @@
 module
 
+public import TLS13.X509.NameConstraints
 public import TLS13.X509.Signature
 
 set_option backward.do.legacy true
@@ -53,10 +54,25 @@ namespace TrustStore
 def decodePEM (text : String) : Except String TrustStore := do
   pure { anchors := ← Certificate.decodePEM text }
 
+/-- Load the supported top-level anchors of a heterogeneous system trust
+bundle. Number certificate results and framing diagnostics in input order,
+and fail closed on an empty store. The strict loader is `decodePEM`. -/
+def decodePEMResilient (pem : String) : Except String (TrustStore × Array String) := do
+  let mut anchors := #[]
+  let mut diagnostics := #[]
+  for block in PEM.certificateBlocks pem do
+    match block >>= Certificate.decode with
+    | .ok certificate => anchors := anchors.push certificate
+    | .error reason =>
+      let index := anchors.size + diagnostics.size + 1
+      diagnostics := diagnostics.push s!"PEM entry {index}: {reason}"
+  if anchors.isEmpty then
+    throw (String.intercalate "\n" ("no usable trust anchors in PEM bundle" :: diagnostics.toList))
+  return ({anchors}, diagnostics)
+
 end TrustStore
 
-/-- A specific certificate-path validation failure. Certificate serials make
-errors useful to callers without copying attacker-controlled Names into them. -/
+/-- A specific certificate-path validation failure. -/
 inductive Failure where
   | unknownIssuer (serial : Nat)
   | notYetValid (serial : Nat) (notBefore now : Int)
@@ -64,6 +80,8 @@ inductive Failure where
   | badSignature (childSerial issuerSerial : Nat)
   | leafDigitalSignatureMissing (leafSerial : Nat)
   | purposeNotPermitted (serial : Nat) (purpose : Purpose)
+  | nameConstraints (issuerSerial : Nat) (detail : String)
+  | invalidPolicies
   | notCA (issuerSerial : Nat)
   | keyCertSignMissing (issuerSerial : Nat)
   | pathLenExceeded (issuerSerial limit actual : Nat)
@@ -88,6 +106,9 @@ def render : Failure → String
       s!"leaf certificate {leafSerial} KeyUsage does not permit TLS digital signatures"
   | .purposeNotPermitted serial purpose =>
       s!"certificate {serial} ExtendedKeyUsage does not permit {repr purpose}"
+  | .nameConstraints issuerSerial detail =>
+      s!"issuer certificate {issuerSerial} name constraints failed: {detail}"
+  | .invalidPolicies => "certificate path has invalid certificate policies"
   | .notCA issuerSerial =>
       s!"issuer certificate {issuerSerial} is not a CA"
   | .keyCertSignMissing issuerSerial =>
@@ -163,15 +184,13 @@ private def checkLeafKeyUsage (leaf : Certificate) : Except Failure Unit :=
 /-- Count non-self-issued intermediate CAs strictly between the target leaf and
 an issuer candidate. RFC 5280 excludes self-issued certificates from this
 count; the target certificate at index zero is never an intermediate. -/
-private def intermediateCAsBelow (path : Array Certificate) : Nat := Id.run do
+def intermediateCAsBelow (path : Array Certificate) : Nat := Id.run do
   let mut count := 0
   for index in [1:path.size] do
     let certificate := path[index]!
     match certificate.tbsCertificate.extensions.basicConstraints with
     | some constraints =>
-      if constraints.value.ca &&
-          certificate.tbsCertificate.subject.encoded !=
-            certificate.tbsCertificate.issuer.encoded then
+      if constraints.value.ca && !certificate.isSelfIssued then
         count := count + 1
     | none => pure ()
   return count
@@ -209,15 +228,27 @@ def checkIssuer
       throw (.pathLenExceeded issuerSerial limit actual)
   | none => pure ()
 
+private def issuerRank (authority : ByteArray) (candidate : Certificate) : Nat :=
+  let subject := candidate.tbsCertificate.extensions.subjectKeyIdentifier.getD .empty
+  if subject == authority then 0
+  else if subject.isEmpty || authority.isEmpty then 1
+  else 2
+
+/-- Use the child's AKI and each same-name issuer's SKI as search hints. The
+stable order retains alternatives with missing or different identifiers.
+RFC 5280 §4.2.1.2 does not require matching identifiers for validation. -/
+def rankedIssuers (child : Certificate) (pool : Array Certificate) : Array Certificate :=
+  let authority := child.tbsCertificate.extensions.authorityKeyIdentifier.getD .empty
+  let eligible := pool.filter fun candidate =>
+    candidate.tbsCertificate.subject.encoded == child.tbsCertificate.issuer.encoded
+  eligible.mergeSort fun left right => decide (issuerRank authority left ≤ issuerRank authority right)
+
 private def appendIssuerCandidates
     (result candidates path : Array Certificate) (child : Certificate) :
     Array Certificate := Id.run do
   let mut result := result
-  for candidate in candidates do
-    if candidate.tbsCertificate.subject.encoded ==
-        child.tbsCertificate.issuer.encoded &&
-        !containsCertificate path candidate &&
-        !containsCertificate result candidate then
+  for candidate in rankedIssuers child candidates do
+    if !containsCertificate path candidate && !containsCertificate result candidate then
       result := result.push candidate
   return result
 
@@ -235,6 +266,29 @@ private def hasRepeatedIssuer
     candidate.tbsCertificate.subject.encoded ==
         child.tbsCertificate.issuer.encoded &&
       containsCertificate path candidate
+
+/-- Validate restrictions as soon as their issuer joins the path. A failed
+candidate leaves the search free to try another issuer. -/
+private def checkCandidate (now : Int) (purpose : Purpose) (path : Array Certificate)
+    (current : Certificate) : Except Failure Unit := do
+  checkCertificate now current
+  let serial := current.tbsCertificate.serialNumber
+  if permitsPurpose current purpose then
+    (NameConstraints.check current path).mapError (Failure.nameConstraints serial)
+  else
+    throw (.purposeNotPermitted serial purpose)
+
+/-- Inputs for the RFC 9618 policy graph, in leaf-first path order. -/
+def policyInput (certificate : Certificate) : PeerPolicies.CertificateData :=
+  { data := certificate.tbsCertificate.extensions.policies
+    selfIssued := certificate.isSelfIssued }
+
+/-- Policy processing walks from the anchor towards the target. Keep the
+result inside the search so a policy failure also triggers backtracking. -/
+private def completePath (leaf anchor : Certificate) (path : Array Certificate) :
+    Except Failure VerifiedChain :=
+  if PeerPolicies.valid (path.map policyInput) then .ok {leaf, anchor, path}
+  else .error .invalidPolicies
 
 private structure SearchResult where
   result : Except Failure VerifiedChain
@@ -255,7 +309,7 @@ mutual
 remaining depth budget shrinks on every recursive descent, and the candidate
 list shrinks within one level. -/
 private def buildPath
-    (now : Int) (maximumDepth maximumIssuerAttempts : Nat)
+    (now : Int) (maximumDepth maximumIssuerAttempts : Nat) (purpose : Purpose)
     (leaf current : Certificate)
     (presented : Array Certificate) (trustStore : TrustStore)
     (path : Array Certificate) (attemptsRemaining : Nat) :
@@ -265,19 +319,18 @@ private def buildPath
   else if containsCertificate path current then
     searchFailed (.loop current.tbsCertificate.serialNumber) attemptsRemaining
   else
-    match checkCertificate now current with
+    match checkCandidate now purpose path current with
     | .error failure => searchFailed failure attemptsRemaining
     | .ok () =>
       match findAnchor? trustStore current with
       | some anchor =>
-        { result := .ok { leaf, anchor, path := path.push current }
+        { result := completePath leaf anchor (path.push current)
           attemptsRemaining }
       | none =>
         let candidates :=
           issuerCandidates presented trustStore (path.push current) current
         if candidates.isEmpty then
-          if current.tbsCertificate.subject.encoded !=
-              current.tbsCertificate.issuer.encoded &&
+          if !current.isSelfIssued &&
               hasRepeatedIssuer presented trustStore (path.push current)
                 current then
             searchFailed (.loop current.tbsCertificate.serialNumber)
@@ -286,7 +339,7 @@ private def buildPath
             searchFailed (.unknownIssuer current.tbsCertificate.serialNumber)
               attemptsRemaining
         else
-          tryIssuers now maximumDepth maximumIssuerAttempts leaf current
+          tryIssuers now maximumDepth maximumIssuerAttempts purpose leaf current
             presented trustStore (path.push current) candidates.toList
             none attemptsRemaining
   termination_by (maximumDepth - path.size, 0)
@@ -299,7 +352,7 @@ private def buildPath
 first non-limit failure and the shared attempts budget, exactly like the
 former in-place loop. -/
 private def tryIssuers
-    (now : Int) (maximumDepth maximumIssuerAttempts : Nat)
+    (now : Int) (maximumDepth maximumIssuerAttempts : Nat) (purpose : Purpose)
     (leaf current : Certificate)
     (presented : Array Certificate) (trustStore : TrustStore)
     (path : Array Certificate) (candidates : List Certificate)
@@ -317,13 +370,13 @@ private def tryIssuers
       else
         match checkIssuer path issuer current with
         | .error failure =>
-            tryIssuers now maximumDepth maximumIssuerAttempts leaf current
+            tryIssuers now maximumDepth maximumIssuerAttempts purpose leaf current
               presented trustStore path restCandidates
               (if firstFailure.isNone then some failure else firstFailure)
               (attemptsRemaining - 1)
         | .ok () =>
             let branch :=
-              buildPath now maximumDepth maximumIssuerAttempts
+              buildPath now maximumDepth maximumIssuerAttempts purpose
                 leaf issuer presented trustStore path (attemptsRemaining - 1)
             match branch.result with
             | .ok _ => branch
@@ -331,7 +384,7 @@ private def tryIssuers
                 if isAttemptLimit failure then
                   branch
                 else
-                  tryIssuers now maximumDepth maximumIssuerAttempts leaf
+                  tryIssuers now maximumDepth maximumIssuerAttempts purpose leaf
                     current presented trustStore path restCandidates
                     (if firstFailure.isNone then some failure
                       else firstFailure)
@@ -352,8 +405,9 @@ be set, as required for the TLS CertificateVerify signing certificate.
 Validity is inclusive at both endpoints. Every path certificate,
 including the anchor, is checked for validity and unhandled critical
 extensions. Every parent is checked for signature authority, CA constraints,
-KeyUsage, and pathLenConstraint before it may issue its child. Both path depth
-and the total work spent trying issuer candidates are bounded. -/
+KeyUsage and pathLenConstraint before it may issue its child. Search checks
+each certificate's EKU and name constraints and evaluates RFC 9618 policies
+before accepting a path. Both path depth and total issuer attempts are bounded. -/
 def validate
     (now : Int) (leaf : Certificate) (presented : Array Certificate)
     (trustStore : TrustStore)
@@ -363,16 +417,11 @@ def validate
     (requireExplicitLeafPurpose : Bool := false) :
     Except Failure VerifiedChain := do
   checkLeafKeyUsage leaf
-  let verified ← (buildPath now maximumDepth maximumIssuerAttempts
-    leaf leaf presented trustStore #[] maximumIssuerAttempts).result
-  unless permitsPurpose leaf purpose requireExplicitLeafPurpose do
+  if permitsPurpose leaf purpose requireExplicitLeafPurpose then
+    (buildPath now maximumDepth maximumIssuerAttempts purpose
+      leaf leaf presented trustStore #[] maximumIssuerAttempts).result
+  else
     throw (.purposeNotPermitted leaf.tbsCertificate.serialNumber purpose)
-  -- Honor any purpose restriction on an issuing certificate as well. Checks
-  -- apply only to the selected path, never unrelated presented candidates.
-  for certificate in verified.path do
-    unless permitsPurpose certificate purpose do
-      throw (.purposeNotPermitted certificate.tbsCertificate.serialNumber purpose)
-  pure verified
 
 /-!
 ## The signed-bytes corollary

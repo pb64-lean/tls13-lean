@@ -33,6 +33,7 @@ lean_library(
         "X509/Chain.lean",
         "X509/DER.lean",
         "X509/Hostname.lean",
+        "X509/NameConstraints.lean",
         "X509/OID.lean",
         "X509/PEM.lean",
         "X509/PeerIP.lean",
@@ -121,6 +122,7 @@ lean_assurance_test(
         "TLS13.X509.Chain.validate_authenticated_path",
         "TLS13.X509.Chain.ValidationEvidence.path_endpoints",
         "TLS13.X509.Chain.ValidationEvidence.all_valid",
+        "TLS13.X509.Chain.ValidationEvidence.constraints",
         "TLS13.X509.Hostname.verifyHostname_identity",
         # Key schedule: the RFC 8446 §7.1 derivation tree, as data.
         "TLS13.KeySchedule.Spec.Label.text_rfc8446",

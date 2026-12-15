@@ -36,29 +36,11 @@ inductive HashAlgorithm where
 
 namespace SignatureOID
 
-private def sha384WithRSAEncryption : OID :=
-  { arcs := #[1, 2, 840, 113549, 1, 1, 12] }
-
-private def sha512WithRSAEncryption : OID :=
-  { arcs := #[1, 2, 840, 113549, 1, 1, 13] }
-
-private def ecdsaWithSha384 : OID :=
-  { arcs := #[1, 2, 840, 10045, 4, 3, 3] }
-
-private def ecdsaWithSha512 : OID :=
-  { arcs := #[1, 2, 840, 10045, 4, 3, 4] }
-
 private def dsaWithSha384 : OID :=
   { arcs := #[2, 16, 840, 1, 101, 3, 4, 3, 3] }
 
 private def dsaWithSha512 : OID :=
   { arcs := #[2, 16, 840, 1, 101, 3, 4, 3, 4] }
-
-private def sha384 : OID :=
-  { arcs := #[2, 16, 840, 1, 101, 3, 4, 2, 2] }
-
-private def sha512 : OID :=
-  { arcs := #[2, 16, 840, 1, 101, 3, 4, 2, 3] }
 
 end SignatureOID
 
@@ -136,9 +118,9 @@ private def pssHashAlgorithm
       let (oid, hashParameters) ← parseAlgorithmIdentifier inner
       unless nullOrAbsent hashParameters do
         throw "RSASSA-PSS hash AlgorithmIdentifier has invalid parameters"
-      if oid == SignatureOID.sha384 then
+      if oid == OID.sha384 then
         result := .sha384
-      else if oid == SignatureOID.sha512 then
+      else if oid == OID.sha512 then
         result := .sha512
       else
         result := .sha256
@@ -166,17 +148,17 @@ private def pssHashAlgorithm
 RSASSA-PSS reads the explicit `[0] hashAlgorithm`; its default SHA-1 and
 malformed or unknown parameter sets use SHA-256. -/
 def signatureHashAlgorithm (algorithm : AlgorithmIdentifier) : HashAlgorithm :=
-  if algorithm.oid == SignatureOID.sha384WithRSAEncryption &&
+  if algorithm.oid == OID.sha384WithRSAEncryption &&
       nullOrAbsent algorithm.parameters then
     .sha384
-  else if (algorithm.oid == SignatureOID.ecdsaWithSha384 ||
+  else if (algorithm.oid == OID.ecdsaWithSha384 ||
       algorithm.oid == SignatureOID.dsaWithSha384) &&
       parametersAbsent algorithm.parameters then
     .sha384
-  else if algorithm.oid == SignatureOID.sha512WithRSAEncryption &&
+  else if algorithm.oid == OID.sha512WithRSAEncryption &&
       nullOrAbsent algorithm.parameters then
     .sha512
-  else if (algorithm.oid == SignatureOID.ecdsaWithSha512 ||
+  else if (algorithm.oid == OID.ecdsaWithSha512 ||
       algorithm.oid == SignatureOID.dsaWithSha512) &&
       parametersAbsent algorithm.parameters then
     .sha512

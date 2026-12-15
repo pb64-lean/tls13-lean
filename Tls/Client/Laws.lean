@@ -1977,6 +1977,73 @@ theorem completeServerHandshake_verified {state next : State}
   | none => rw [hs] at hsec; cases hsec
   | some s => rw [hs] at hsec; cases hsec; rfl
 
+/-- The client publishes exactly the path selected by its configured policy,
+or no path when chain and hostname validation were disabled. -/
+def VerifiedPeerPath (policy : Option PeerAuthPolicy)
+    (certificates : Array TLS13.X509.Certificate)
+    (published : Option TLS13.X509.Chain.VerifiedChain) : Prop :=
+  match policy with
+  | none => published = none
+  | some configured => ∃ leaf verified,
+      certificates[0]? = some leaf ∧
+      TLS13.X509.Chain.validate configured.now leaf
+        (certificates.extract 1 certificates.size) configured.trustStore
+        10 128 .serverAuth configured.requireExplicitPurpose = .ok verified ∧
+      TLS13.X509.Hostname.verifyHostname configured.hostname verified.leaf = .ok () ∧
+      published = some verified
+
+private theorem verifyServerIdentity_path {state : State}
+    {path : Option TLS13.X509.Chain.VerifiedChain}
+    (accepted : verifyServerIdentity state = .ok path) :
+    VerifiedPeerPath state.peerAuth state.peerCertificates path := by
+  unfold verifyServerIdentity at accepted
+  split at accepted
+  · rename_i absent
+    cases accepted
+    simp only [VerifiedPeerPath, absent]
+  · rename_i policy configured
+    split at accepted
+    · rename_i leaf selected
+      split at accepted
+      · rename_i verified validated
+        simp only [pure_bind] at accepted
+        split at accepted
+        · rename_i hostname
+          cases accepted
+          rw [configured]
+          exact ⟨leaf, verified, selected, validated, hostname, rfl⟩
+        · cases accepted
+      · cases accepted
+    · cases accepted
+
+/-- Publishing a validated server path also releases the local identity and
+its per-connection signing entropy. -/
+theorem completeServerHandshake_verifiedChain {state next : State}
+    {message : Handshake.Message} {wire : ByteArray}
+    (completed : completeServerHandshake state message = .ok (next, wire)) :
+    VerifiedPeerPath state.peerAuth state.peerCertificates next.verifiedPeerChain? ∧
+      next.identity = none ∧ next.clientSigningEntropy = {} := by
+  unfold completeServerHandshake at completed
+  simp only [pure_bind] at completed
+  obtain ⟨_, _, completed⟩ := except_bind_ok_inv completed
+  obtain ⟨_, _, completed⟩ := except_bind_ok_inv completed
+  obtain ⟨_, completed⟩ := unless_ok completed
+  obtain ⟨_, _, completed⟩ := except_bind_ok_inv completed
+  obtain ⟨_, _, completed⟩ := except_bind_ok_inv completed
+  obtain ⟨_, _, completed⟩ := except_bind_ok_inv completed
+  obtain ⟨_, _, completed⟩ := except_bind_ok_inv completed
+  obtain ⟨_, checked, completed⟩ := except_bind_ok_inv completed
+  obtain ⟨_, _, completed⟩ := except_bind_ok_inv completed
+  obtain ⟨_, _, completed⟩ := except_bind_ok_inv completed
+  obtain ⟨_, _, completed⟩ := except_bind_ok_inv completed
+  obtain ⟨⟨_, _⟩, _, completed⟩ := except_bind_ok_inv completed
+  split at completed
+  · cases completed
+    exact ⟨verifyServerIdentity_path checked, rfl, rfl⟩
+  · obtain ⟨_, _, completed⟩ := except_bind_ok_inv completed
+    cases completed
+    exact ⟨verifyServerIdentity_path checked, rfl, rfl⟩
+
 /-- **A KeyUpdate installs the structural §7.2 successor epoch**: the peer's
 new read traffic secret is derived from the old one by `"traffic upd"`, and its
 record sequence number restarts at zero. This does not claim byte inequality
