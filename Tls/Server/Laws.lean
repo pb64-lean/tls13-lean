@@ -70,15 +70,6 @@ private theorem if_throw_ok {α : Type} {c : Bool} {e : Error}
   · rw [if_neg hc] at h
     exact ⟨Bool.eq_false_iff.mpr hc, h⟩
 
-private theorem guard_lt_ok {α : Type} {m n : Nat} {e : Error}
-    {f : PUnit → Except Error α} {b : α}
-    (h : (if m ≥ n then (throw e : Except Error PUnit) >>= f
-          else (pure PUnit.unit : Except Error PUnit) >>= f) = .ok b) :
-    f PUnit.unit = .ok b := by
-  split at h
-  · cases h
-  · exact h
-
 private theorem liftRecord_ok {α : Type} {r : Except Record.Error α} {v : α}
     (h : liftRecord r = .ok v) : r = .ok v := by
   unfold liftRecord at h
@@ -149,6 +140,22 @@ private theorem extension_eq_of_beq {a b : Handshake.Extension} (h : (a == b) = 
       change ((code₁ == code₂) && (data₁ == data₂)) = true at h
       obtain ⟨code, data⟩ := Bool.and_eq_true_iff.mp h
       rw [eq_of_beq code, byteArray_eq_of_beq data]
+
+/-- Both profiles preserve every opaque ALPN identifier in order, including
+values that have no UTF-8 representation. -/
+theorem checkRetryClientHello_alpn {first second : Handshake.ClientHello}
+    {group : Option Handshake.NamedGroup} {hash : TLS13.KeySchedule.Hash} {cookie : Option ByteArray}
+    {profile : CompatProfile}
+    (checked : checkRetryClientHello first second group hash cookie profile = .ok ()) :
+    second.alpnProtocolBytes = first.alpnProtocolBytes := by
+  unfold checkRetryClientHello at checked
+  simp only [pure_bind] at checked
+  iterate 8 obtain ⟨_, checked⟩ := unless_ok checked
+  obtain ⟨same, _⟩ := unless_ok checked
+  letI : LawfulBEq ByteArray := {
+    rfl := fun {a} => show (a.data == a.data) = true from by simp
+    eq_of_beq := byteArray_eq_of_beq }
+  exact eq_of_beq same
 
 /-- Successful CH2 validation enforces the exact cookie challenge, including
 its absence. A cookie-only challenge preserves the entire key_share extension,
@@ -499,7 +506,7 @@ private theorem processAlert_write {state next : State} {fragment : ByteArray}
     · cases h
       exact Record.Extends.refl _
   · split at h
-    · have h := guard_lt_ok h
+    · obtain ⟨_, h⟩ := if_throw_ok h
       cases h
       exact Record.Extends.refl _
     · cases h
@@ -594,6 +601,7 @@ private theorem completeClientHello_write {state next : State}
   unfold completeCertificateFlight at h
   dsimp only at h
   simp only [pure_bind] at h
+  obtain ⟨_, h⟩ := unless_ok h
   obtain ⟨_, _, h⟩ := except_bind_ok_inv h
   obtain ⟨_, h⟩ := unless_ok h
   obtain ⟨_, _, h⟩ := except_bind_ok_inv h
@@ -634,6 +642,7 @@ private theorem completeResumedClientHello_write {state next : State}
       .ok (next, wire)) (hnone : state.writeKeys? = none) : WriteEffect state next wire := by
   unfold completeResumedClientHello at h
   simp only [pure_bind] at h
+  obtain ⟨_, h⟩ := unless_ok h
   obtain ⟨_, h⟩ := unless_ok h
   obtain ⟨_, h⟩ := unless_ok h
   obtain ⟨serverHello, _, h⟩ := except_bind_ok_inv h
@@ -880,7 +889,7 @@ private theorem processAlert_wellFormed {state next : State} {fragment : ByteArr
     · cases h
       exact wellFormed_transfer hinv rfl rfl (.inl rfl) rfl rfl (.inl rfl)
   · split at h
-    · have h := guard_lt_ok h
+    · obtain ⟨_, h⟩ := if_throw_ok h
       cases h
       exact hinv
     · cases h
@@ -935,6 +944,7 @@ private theorem completeClientHello_wellFormed {state next : State}
   unfold completeCertificateFlight at h
   dsimp only at h
   simp only [pure_bind] at h
+  obtain ⟨_, h⟩ := unless_ok h
   obtain ⟨_, _, h⟩ := except_bind_ok_inv h
   obtain ⟨_, h⟩ := unless_ok h
   obtain ⟨_, _, h⟩ := except_bind_ok_inv h
@@ -972,11 +982,8 @@ private theorem completeResumedClientHello_wellFormed {state next : State}
     {transcriptPrefix serverPublic sharedSecret wire : ByteArray} {selection : SessionTicket.Selection}
     (h : completeResumedClientHello state hello group transcriptPrefix serverPublic sharedSecret selection =
       .ok (next, wire)) : next.WellFormed := by
-  unfold completeResumedClientHello at h
-  simp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at h
-  repeat' first | (split at h) | (cases h)
-  all_goals exact ⟨fun hc => (by cases hc), fun _ => .inl rfl,
-    fun hp => (by rcases hp with hp | hp <;> cases hp)⟩
+  obtain ⟨frame, keys, _⟩ := completeResumedClientHello_fields h
+  simp [State.WellFormed, frame.1, keys]
 
 private theorem completeSelectedClientHello_wellFormed {state next : State}
     {hello : Handshake.ClientHello} {group : Handshake.NamedGroup} {transcriptPrefix wire : ByteArray}
@@ -1236,7 +1243,7 @@ private theorem processRecord_wellFormed {state next : State}
          exact feedPlaintextClientHello_wellFormed hfp hinv)
       | (obtain ⟨_, h⟩ := unless_ok h
          obtain ⟨_, h⟩ := unless_ok h
-         have h := guard_lt_ok h
+         obtain ⟨_, h⟩ := if_throw_ok h
          cases h
          exact hinv)
       | (obtain ⟨_, h⟩ := unless_ok h
@@ -1518,7 +1525,7 @@ private theorem processRecord_write {state next : State}
          exact hw)
       | (obtain ⟨_, h⟩ := unless_ok h
          obtain ⟨_, h⟩ := unless_ok h
-         have h := guard_lt_ok h
+         obtain ⟨_, h⟩ := if_throw_ok h
          cases h
          exact Record.Extends.refl _)
       | (obtain ⟨_, h⟩ := unless_ok h
@@ -1757,7 +1764,6 @@ private theorem checkAcceptHelloErrors {s : State} {message : Handshake.Message}
     | exact checkDecodeErrors
     | (unfold sendHelloRetryRequest checkRetryRequest; check_errors)
     | (unfold selectInitialGroup selectGroup; check_errors)
-    | (unfold checkCommonOffers; check_errors)
 
 private theorem checkTakeErrors {buffer : ByteArray} {certificateLimit : Nat} :
     ChecksErrors before (takeHandshake? buffer certificateLimit) := by
@@ -2065,7 +2071,7 @@ private theorem processAlert_phase {state next : State} {fragment : ByteArray}
     · cases h
       rfl
   · split at h
-    · have h := guard_lt_ok h
+    · obtain ⟨_, h⟩ := if_throw_ok h
       cases h
       rfl
     · cases h
@@ -2220,7 +2226,7 @@ private theorem processRecord_plaintext {state next : State}
            · exact absurd hne (by decide))
         | (obtain ⟨_, h⟩ := unless_ok h
            obtain ⟨_, h⟩ := unless_ok h
-           have h := guard_lt_ok h
+           obtain ⟨_, h⟩ := if_throw_ok h
            cases h
            rcases hp with hc | hne
            · rw [hc] at hph'; cases hph'
@@ -2239,7 +2245,7 @@ private theorem processRecord_plaintext {state next : State}
       first
         | (obtain ⟨_, h⟩ := unless_ok h
            obtain ⟨_, h⟩ := unless_ok h
-           have h := guard_lt_ok h
+           obtain ⟨_, h⟩ := if_throw_ok h
            cases h
            rcases hp with hc | hne
            · rw [hc] at hph'; cases hph'
@@ -3008,6 +3014,7 @@ theorem completeClientHello_suite {state next : State} {hello : Handshake.Client
   unfold completeCertificateFlight at called
   dsimp only at called
   simp only [pure_bind] at called
+  obtain ⟨_, called⟩ := unless_ok called
   obtain ⟨_, _, called⟩ := except_bind_ok_inv called
   obtain ⟨_, called⟩ := unless_ok called
   obtain ⟨_, _, called⟩ := except_bind_ok_inv called
@@ -3072,6 +3079,7 @@ theorem completeClientHello_signing_erased {state next : State}
   unfold completeCertificateFlight at called
   dsimp only at called
   simp only [pure_bind] at called
+  obtain ⟨_, called⟩ := unless_ok called
   obtain ⟨_, _, called⟩ := except_bind_ok_inv called
   obtain ⟨_, called⟩ := unless_ok called
   obtain ⟨_, _, called⟩ := except_bind_ok_inv called
@@ -3113,6 +3121,7 @@ theorem completeClientHello_signature_offered {state next : State}
   unfold completeCertificateFlight at called
   dsimp only at called
   simp only [pure_bind] at called
+  obtain ⟨_, called⟩ := unless_ok called
   obtain ⟨_, _, called⟩ := except_bind_ok_inv called
   obtain ⟨_, called⟩ := unless_ok called
   obtain ⟨scheme, checked, called⟩ := except_bind_ok_inv called
@@ -3207,6 +3216,7 @@ theorem completeClientHello_keySchedule {H : Spec.Hkdf}
   unfold completeCertificateFlight at h
   dsimp only at h
   simp only [pure_bind] at h
+  obtain ⟨_, h⟩ := unless_ok h
   obtain ⟨_, _, h⟩ := except_bind_ok_inv h
   obtain ⟨hsize, h⟩ := unless_ok h
   obtain ⟨_, _, h⟩ := except_bind_ok_inv h
@@ -3467,7 +3477,7 @@ private theorem processAlert_epochs {H : CipherSuite → Spec.Hkdf} {state next 
     · cases h
       exact SpecEffect.unchanged rfl rfl
   · split at h
-    · have h := guard_lt_ok h
+    · obtain ⟨_, h⟩ := if_throw_ok h
       cases h
       exact SpecEffect.unchanged rfl rfl
     · cases h
@@ -3615,6 +3625,7 @@ private theorem completeClientHello_epochs {H : CipherSuite → Spec.Hkdf} (hi :
   unfold completeCertificateFlight at h
   dsimp only at h
   simp only [pure_bind] at h
+  obtain ⟨_, h⟩ := unless_ok h
   obtain ⟨_, _, h⟩ := except_bind_ok_inv h
   obtain ⟨_, h⟩ := unless_ok h
   obtain ⟨_, _, h⟩ := except_bind_ok_inv h
@@ -3667,6 +3678,7 @@ private theorem completeResumedClientHello_epochs {H : CipherSuite → Spec.Hkdf
         hello.legacySessionId group serverPublic state.suite.code selection.index)) next) := by
   unfold completeResumedClientHello at h
   simp only [pure_bind] at h
+  obtain ⟨_, h⟩ := unless_ok h
   obtain ⟨_, h⟩ := unless_ok h
   obtain ⟨_, h⟩ := unless_ok h
   obtain ⟨serverHello, encoded, h⟩ := except_bind_ok_inv h
@@ -3920,7 +3932,7 @@ private theorem processRecord_epochs {H : CipherSuite → Spec.Hkdf} (hi : ∀ s
          exact hw)
       | (obtain ⟨_, h⟩ := unless_ok h
          obtain ⟨_, h⟩ := unless_ok h
-         have h := guard_lt_ok h
+         obtain ⟨_, h⟩ := if_throw_ok h
          cases h
          exact SpecEffect.unchanged rfl rfl)
       | (obtain ⟨_, h⟩ := unless_ok h

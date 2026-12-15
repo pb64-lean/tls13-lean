@@ -51,13 +51,26 @@ private def rsaKey : IO HaclStar.RSA.Key := do
   pure { n := unsigned 1, e := unsigned 2, d := unsigned 3
          crt := some ⟨unsigned 4, unsigned 5, unsigned 6, unsigned 7, unsigned 8⟩ }
 
+open TLS13.X509.RSA in
 private def checkRSAIdentity (der : ByteArray) (rsa : HaclStar.RSA.Key) (now : Int) : IO Unit := do
   let create := fun key => Identity.createWithKey #[der] (.rsa key) .clientAuth now
   let some crt := rsa.crt | throw (IO.userError "missing RSA CRT fixture")
   let _ ← get (create rsa)
   let raw := { rsa with crt := none }
   let _ ← get (create raw)
+  let period := Nat.lcm (os2ip crt.p - 1) (os2ip crt.q - 1)
+  let d := os2ip rsa.d
+  let e := os2ip rsa.e
+  let n := os2ip rsa.n
+  -- This incorrect odd exponent passes public-image tests on both 2 and 4.
+  let wrong := d + period / 2
+  check "half-period mutation fools individual pairwise checks"
+    (wrong % 2 == 1 && wrong < n && (e * wrong) % period != 1 &&
+      modPow 2 (e * wrong) n == 2 && modPow 4 (e * wrong) n == 4)
+  rejected "RSA half-period exponent" (create {raw with d := ← get (i2osp wrong rsa.d.size)})
+  let _ ← get (create {raw with d := ← get (i2osp (d + period) rsa.d.size)})
   for (label, d) in [("zero", ByteArray.mk #[0]), ("one", ByteArray.mk #[1]),
+      ("two", ByteArray.mk #[2]), ("inconsistent odd exponent", ByteArray.mk #[3]),
       ("equal to n", rsa.n), ("above n", ByteArray.mk (Array.replicate rsa.n.size 255))] do
     rejected s!"RSA private exponent {label}" (create {raw with d})
     rejected s!"RSA CRT private exponent {label}" (create {rsa with d})
@@ -67,12 +80,63 @@ private def checkRSAIdentity (der : ByteArray) (rsa : HaclStar.RSA.Key) (now : I
       ("noncanonical q", {crt with q := ByteArray.mk #[0] ++ crt.q}),
       ("wrong factor product", {crt with q := crt.q.push 1}),
       ("noncanonical dp", {crt with dp := ByteArray.mk #[0] ++ crt.dp}),
+      ("inconsistent dp", {crt with dp := ByteArray.mk #[1]}),
+      ("inconsistent dq", {crt with dq := ByteArray.mk #[1]}),
       ("dp equal to p", {crt with dp := crt.p}),
       ("dq equal to q", {crt with dq := crt.q}),
       ("zero dq", {crt with dq := ByteArray.mk #[0]}),
       ("empty qInv", {crt with qInv := .empty}),
+      ("qInv = 1", {crt with qInv := ByteArray.mk #[1]}),
       ("qInv equal to p", {crt with qInv := crt.p})] do
     rejected s!"RSA CRT {label}" (create {rsa with crt := some invalid})
+
+open TLS13.X509 in
+/-- Reissue the same extension-free leaf as v1, v2 and v3. Each has the
+correct issuer signature and key, and no EKU or KeyUsage restriction. -/
+private def checkVersions (clientDer seed : ByteArray) (root : TLS13.X509.Certificate)
+    (now : Int) (hello : Client.Output) (server : Server.Config) : IO Unit := do
+  let file ← resolveFixture "Test/Fixtures/Identity/root-key.pem"
+  let .ed25519 signer ← get (PrivateKey.decodePEM (← IO.FS.readFile file))
+    | throw (IO.userError "missing Ed25519 root key")
+  let fields ← get (DER.decodeAll (← get (DER.decode clientDer)).contents)
+  let tbs ← get (DER.decodeAll fields[0]!.contents)
+  let body := (tbs.extract 1 7).foldl (fun out field => out ++ field.encoded) ByteArray.empty
+  let tlv := fun tag (bytes : ByteArray) => DER.encodeHeader tag bytes.size ++ bytes
+  let trust : Chain.TrustStore := { anchors := #[root] }
+  let flight ← get (Server.feed (Server.start {server with
+    clientAuth := some {trustStore := trust, now, requireExplicitPurpose := false}}) hello.wireBytes)
+  for (version, header) in [(Version.v1, ByteArray.empty), (.v2, tbs[0]!.encoded.set! 4 1),
+      (.v3, tbs[0]!.encoded)] do
+    let signed := tlv .sequence (header ++ body)
+    let signature := HaclStar.Signature.ed25519Sign signer signed
+    let der := tlv .sequence (signed ++ fields[1]!.encoded ++ tlv .bitString (ByteArray.mk #[0] ++ signature))
+    let leaf ← get (Certificate.decode der)
+    check s!"standalone decoder preserves {repr version}" (leaf.tbsCertificate.version == version)
+    let _ ← get (Chain.checkIssuer #[leaf] root leaf)
+    let allowed := version == .v3
+    for purpose in [Chain.Purpose.clientAuth, .serverAuth] do
+      let validation := Chain.validate now leaf #[] trust 10 128 purpose
+      check s!"TLS {repr purpose} version {repr version}"
+        (if allowed then validation.isOk else validation matches .error .unsupportedVersion)
+      check s!"identity {repr purpose} version {repr version}"
+        ((Identity.create #[der] seed purpose now).isOk == allowed)
+    let selected := Server.feed (Server.start {server with
+      certificateChain := #[der], signingKey := .ed25519 seed, enforceLeafPurpose := false}) hello.wireBytes
+    check s!"server credential selection {repr version}"
+      (if allowed then selected.isOk else selected matches .error (.invalidConfig _))
+    let message ← get (Handshake.encodeCertificate #[der])
+    let received := Client.processHandshakeBuffer {hello.state with
+      phase := .waitingCertificate, handshakeBuffer := {front := message.encoded}}
+    check s!"client peer admission {repr version}"
+      (if allowed then received.isOk else received matches .error (.badCertificate _))
+    let (_, wire) ← get (Record.«seal» flight.state.readKeys?.get! .handshake message.encoded)
+    let received := Server.feed flight.state wire
+    check s!"server peer admission {repr version}"
+      (if allowed then received.isOk else received matches .error .badClientCertificate)
+    if !allowed then
+      rejected "non-v3 additional certificate" (Identity.create #[clientDer, der] seed .clientAuth now)
+      rejected "non-v3 server chain entry" (Server.feed (Server.start {server with
+        certificateChain := server.certificateChain.push der}) hello.wireBytes)
 
 /-- Reframe a genuine protected flight immediately before Finished. A second
 version has a bad Finished MAC inside an otherwise valid encrypted record. -/
@@ -121,6 +185,39 @@ private def checkPublication (hello : Client.Output) (flight : Server.Output)
     done.state.pendingVerifiedChain?.isNone && path.leaf.encoded == clientDer &&
     path.anchor.encoded == rootDer && path.path.map (·.encoded) == #[clientDer, rootDer])
 
+/-- The RSAE and SHA-384-restricted PSS certificates share the same RSA key.
+Both signatures verify mathematically. Only the RSAE SPKI is eligible for
+the request-only offer, even if the hash matches the PSS parameters. -/
+private def checkRequestedRSA (rsae pss : ByteArray) (rsa : HaclStar.RSA.Key)
+    (entropy : Signing.Entropy) : IO Unit := do
+  let state : Server.State := { Server.start default with
+    phase := .waitingClientFinished, requestClientCertificate := true
+    clientHandshakeSecret? := some (bytes 1), transcript := "request-only".toUTF8 }
+  for (der, allowed) in [(rsae, true), (pss, false)] do
+    let presented ← get (Handshake.encodeCertificate #[der])
+    let waiting ← get (Server.acceptRequestedCertificate state presented)
+    let some leaf := waiting.pendingPeerLeaf | throw (IO.userError "missing requested leaf")
+    let spki := leaf.tbsCertificate.subjectPublicKeyInfo
+    if !allowed then
+      check "SHA-384 PSS fixture" (leaf.tbsCertificate.serialNumber == 45 &&
+        TLS13.X509.Signature.certificateVerifySchemeCompatible .rsaPssPssSha384 spki &&
+        !TLS13.X509.Signature.certificateVerifySchemeCompatible .rsaPssPssSha256 spki)
+    let content ← get (TLS13.X509.Signature.clientCertificateVerifyContent
+      (waiting.suite.hash.digest waiting.transcript) waiting.suite.hash)
+    let now := leaf.tbsCertificate.validity.notBefore.unixSeconds * 1000000000
+    for profile in [CompatProfile.strict, .go124] do
+      check "request-only ticket SPKI" (PeerCertificate.restorableWithPolicy
+        {certificates := #[der]} true now false 8192 profile == allowed)
+      for scheme in [TLS13.X509.Signature.CertificateVerifyScheme.rsaPssRsaeSha256, .rsaPssRsaeSha384] do
+        let signature ← get (Signing.sign (.rsa rsa) scheme content entropy)
+        check "RSAE proof must verify under the bare RSA key"
+          (TLS13.X509.Signature.verify scheme.signatureScheme spki.key content signature)
+        let proof ← get (Handshake.encodeCertificateVerify scheme.code signature)
+        match Server.acceptRequestedCertificate {waiting with compatProfile := profile} proof with
+        | .ok next => check "request-only accepted PSS as RSAE" (allowed && next.requestedCertificateVerified)
+        | .error .clientCertificateVerifyFailed => check "request-only rejected RSAE" (!allowed)
+        | .error err => throw (IO.userError s!"unexpected request-only error {err}")
+
 private def checkMultiKey (config : Client.Config) (server : Server.Config) (now : Int) : IO Unit := do
   let file ← resolveFixture "Test/Fixtures/PKIX/clients.pem"
   let ders ← get (TLS13.X509.PEM.decodeCertificates (← IO.FS.readFile file))
@@ -136,6 +233,7 @@ private def checkMultiKey (config : Client.Config) (server : Server.Config) (now
     (.rsa rsa, entropy, .rsaPssPssSha512)]
   check "complete client fixture set" (ders.size == cases.size)
   checkRSAIdentity ders[3]! rsa now
+  checkRequestedRSA ders[3]! ders[5]! rsa entropy
   for (der, (key, supplied, scheme)) in ders.zip cases do
     let identity ← get (Identity.createWithKey #[der] key .clientAuth now true)
     check "non-Ed25519 seed projection" identity.ed25519Seed?.isNone
@@ -242,6 +340,7 @@ def main : IO Unit := do
     signingKey := .ed25519 serverKey
     clientAuth := some { trustStore := trust, now } }
   let hello ← get (Client.start config)
+  checkVersions clientDer clientKey root now hello server
   rejected "identity without server verification" (Client.start { config with peerAuth := none })
   let flight ← get (Server.feed (Server.start server) hello.wireBytes)
   checkPublication hello flight clientDer serverDer rootDer

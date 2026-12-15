@@ -21,7 +21,7 @@ The TLS implementation and its cryptographic primitives link no OpenSSL. The Lea
 | **Extensions & lifecycle** | `server_name` (SNI routing), `supported_versions`, `supported_groups`, `key_share`, `cookie`, `signature_algorithms`, `ALPN`, GREASE tolerance, proactive and peer-initiated `KeyUpdate`, directional `close_notify`, [TLS exporters](https://www.rfc-editor.org/rfc/rfc9846#section-7.5) on both endpoints |
 | **Resumption** | Client and server PSK-DHE, including retries, `NewSessionTicket`, rotating AES-256-GCM ticket keys, and custom server ticket providers |
 | **Client auth & mTLS** | [Multi-key workload identities](docs/workload-identity.md), Finished-gated `VerifiedChain` on both endpoints, and opt-in request-only possession checks |
-| **X.509 & PKIX** | Strict DER and PEM, unencrypted PKCS#8, SEC1 and PKCS#1 private keys, exact signed bytes, EKU-aware path search, DNS/IP/URI/email name constraints, RFC 9618 policy processing, SAN-only hostname verification and RFC 5929 channel binding |
+| **X.509 & PKIX** | Strict DER and PEM, unencrypted PKCS#8, SEC1 and PKCS#1 private keys, exact signed bytes, EKU-aware path search, DNS/IP/URI/email/`directoryName` name constraints, RFC 9618 policy processing, SAN-only hostname verification and RFC 5929 channel binding |
 
 RSA signing and signature verification default to **2048–8192 bits**. Where available, `allowWeakRSA := true` relaxes only the minimum for legacy compatibility. The strict X.509 verifier and the client's server CertificateVerify check retain the minimum. The low-level P-224 ECDSA primitives do not enable P-224 as a TLS 1.3 handshake signature scheme or ECDH group.
 
@@ -247,8 +247,11 @@ ClientHello to 64 KiB and enforces `ClientAuthPolicy.maximumCertificates` while
 decoding the certificate list. When declining early data, the strict server
 discards at most 64 KiB of early ciphertext, including record headers.
 
-Both endpoints reject a third compatibility ChangeCipherSpec during a handshake
-and a fifth `user_canceled` alert on a connection. They also limit consecutive
+The client and strict server discard valid compatibility ChangeCipherSpec
+records after the first ClientHello and before the peer's Finished. These
+records and `user_canceled` alerts share a 64-record handshake work budget
+across reads and retries. The `.go124` server retains its two-CCS limit.
+Both endpoints reject a fifth `user_canceled` alert on a connection and limit consecutive
 received KeyUpdates to 16 and empty application records to 32. Sending or
 receiving nonempty application data resets both of these last two counters.
 
@@ -294,10 +297,15 @@ Used in sibling repositories including `lean-object-store`, `pg-lean`, `grpc-lea
 
 ### Peer verification and mutual TLS
 
-For services that require ALPN, set `alpnProtocols` and `requireAlpn := true`
-on `Tls.Client.Config` or `Tls.IO.ClientOptions`. The client checks the
-selection byte for byte in EncryptedExtensions, before sending any client
-credentials. By default the server may omit ALPN.
+For services that require ALPN, set `requireAlpn := true` and supply a
+nonempty `alpnProtocols` list. On `Tls.Client.Config` or `Tls.IO.ClientOptions`,
+the client rejects an empty list at startup and checks the selection byte for
+byte in EncryptedExtensions before sending client credentials. On
+`Tls.Server.Config` or `Tls.IO.ServerAcceptConfig`, the server requires a
+matching ClientHello offer. An empty server list, a missing offer, or no
+match triggers `no_application_protocol` (alert 120) before any server flight,
+including a retry or CertificateRequest. Requiring ALPN also disables the
+`.go124` HTTP fallback. Both endpoints default to optional ALPN.
 
 Configure `Client.Config.peerAuth` and, for mutual TLS, `Client.Config.identity`
 and `Server.Config.clientAuth`. In a certificate handshake, `Client.start`
@@ -305,11 +313,15 @@ without a peer policy checks CertificateVerify but supplies no chain or
 hostname assurance.
 With a policy, `Client.Error.peerChainVerification` and
 `Client.Error.peerHostnameVerification` carry the original X.509 failure
-even when the entire encrypted server flight arrives in one record.
+whether Certificate spans several records or the entire flight shares one.
 
-Both roles use the same `TLS13.X509.Chain.validate` path search, including
-DNS, IP, email and URI NameConstraints and RFC 9618 policy processing. Both
-certificate decoders preserve the same name and policy constraints.
+TLS certificate lists require X.509v3. Both roles use the same
+`TLS13.X509.Chain.validate` path search, including DNS, IP, email, URI and
+`directoryName` constraints and RFC 9618 policy processing. Issuer matching
+and directory subtrees compare PrintableString and UTF8String values with
+[RFC 4518 string preparation](docs/workload-identity.md), including case
+folding, Unicode 3.2 NFKC and space compression. The signed DER stays intact.
+Directory subtrees apply to the subject and to each directoryName SAN.
 Candidate paths are checked during search
 so an unsuitable cross-signature can be skipped. RSA certificate signatures
 support PKCS#1 v1.5 and PSS with SHA-256, SHA-384 or SHA-512. PSS requires the
@@ -326,7 +338,9 @@ After the peer's Finished verifies, `state.verifiedPeerChain?` exposes the
 selected path from leaf through trust anchor. The peer's wire list can differ
 from that path. An optional empty client certificate or request-only proof
 leaves the verified path absent. Use `state.unverifiedPeerPresentation` to
-access request-only data.
+access request-only data. This mode offers RSAE schemes for RSA and requires
+an `rsaEncryption` public key, including on ticket restoration. Ed25519
+verification rejects noncanonical and small-order public keys.
 
 Use `Tls.Identity.create` for an Ed25519 seed or `Tls.Identity.createWithKey`
 for any supported `Tls.Signing.Key`. Use `TLS13.X509.PrivateKey.decodePEM` and
@@ -368,10 +382,10 @@ the following counts from `scope.modules`, `principal_theorems` and `extern`.
 
 | Exact audit | Production modules | Pinned principal theorems | `@[extern]` declarations | Scope |
 | --- | ---: | ---: | ---: | --- |
-| [`//HaclStar:haclstar_assurance`](HaclStar/BUILD.bazel) | 17 | 33 | 35 | Native symbols and targets, 34 opaque constants, model correspondence and input/output guards |
-| [`//TLS13:tls13_assurance`](TLS13/BUILD.bazel) | 25 | 64 | 0 | Key schedule and exporter refinement, DER, X.509, hostname, RSA and peer policy |
-| [`//Tls:tls_assurance`](Tls/BUILD.bazel) | 45 | 356 | 0 | Record and handshake laws, state machines, authentication, tickets, exporters and the runtime import closure |
-| **Total** | **87** | **453** | **35** | All three production namespaces |
+| [`//HaclStar:haclstar_assurance`](HaclStar/BUILD.bazel) | 17 | 34 | 35 | Native symbols and targets, 34 opaque constants, model correspondence and input/output guards |
+| [`//TLS13:tls13_assurance`](TLS13/BUILD.bazel) | 25 | 65 | 0 | Key schedule and exporter refinement, DER, X.509, hostname, RSA and peer policy |
+| [`//Tls:tls_assurance`](Tls/BUILD.bazel) | 45 | 357 | 0 | Record and handshake laws, state machines, authentication, tickets, exporters and the runtime import closure |
+| **Total** | **87** | **456** | **35** | All three production namespaces |
 
 The build files pin the principal theorem names and types, with the protocol
 statements in [assurance_types.bzl](assurance_types.bzl). All audited constants

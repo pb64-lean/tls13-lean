@@ -62,6 +62,8 @@ structure ServerEmission (call : ServerCall) where
   exchange : ServerExchange call.before call.hello call.group publicShare sharedSecret
   helloEncoded : Handshake.encodeServerHello call.before.serverRandom
     call.hello.legacySessionId call.group publicShare call.before.suite.code = .ok hello
+  alpnSatisfied : call.before.requireAlpn = true →
+    (serverAlpn call.before call.hello).isSome = true
   extensionsEncoded : Handshake.encodeEncryptedExtensions (serverAlpn call.before call.hello) =
     .ok extensions
   requestEncoded : ServerRequest call.before request
@@ -125,10 +127,10 @@ private theorem client_content {transcript content : ByteArray} {hash : TLS13.Ke
 theorem ServerCall.emission (call : ServerCall) : Nonempty (ServerEmission call) := by
   have success := call.completed
   unfold Server.completeClientHello at success
-  simp only [pure_bind] at success
   obtain ⟨⟨publicShare, sharedSecret⟩, exchange, success⟩ := bind_ok success
   unfold Server.completeCertificateFlight at success
   simp only [pure_bind] at success
+  obtain ⟨alpn, success⟩ := guard_ok success
   obtain ⟨spki, credential, success⟩ := bind_ok success
   obtain ⟨_, success⟩ := guard_ok success
   obtain ⟨scheme, schemeSelected, success⟩ := bind_ok success
@@ -156,6 +158,9 @@ theorem ServerCall.emission (call : ServerCall) : Nonempty (ServerEmission call)
       signature
       exchange
       helloEncoded := server_liftHandshake_ok helloEncoded
+      alpnSatisfied := by
+        intro required
+        simpa [required, serverAlpn] using alpn
       extensionsEncoded := server_liftHandshake_ok extensionsEncoded
       requestEncoded
       certificateEncoded := server_liftHandshake_ok certificateEncoded

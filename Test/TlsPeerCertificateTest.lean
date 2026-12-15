@@ -1,4 +1,6 @@
-import Tls.PeerCertificate
+import Tls.Server
+import Tls.Client
+import Tls.PeerTrust.Signature
 import HaclStar.Hex
 
 open Tls TLS13.X509
@@ -23,12 +25,15 @@ private def tlv (tag : UInt8) (body : ByteArray) : ByteArray :=
 
 private def hex := HaclStar.Hex.decode!
 private def edAlgorithm := hex "300506032b6570"
-private def edSPKI := tlv 0x30 (edAlgorithm ++ tlv 3 (ByteArray.mk (Array.replicate 33 0)))
+private def edKey := hex "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+private def edPublicKey (key : ByteArray) := tlv 0x30 (edAlgorithm ++ tlv 3 (hex "00" ++ key))
+private def edSPKI := edPublicKey edKey
 private def unknownSPKI := tlv 0x30 (hex "300506032b657f" ++ tlv 3 (ByteArray.mk #[0]))
 private def name (value : String) := tlv 0x30 (tlv 0x31 (tlv 0x30 (hex "0603550403" ++ tlv 12 value.toUTF8)))
-private def synthetic (spki : ByteArray := edSPKI) (subject : ByteArray := name "") : ByteArray :=
+private def synthetic (spki : ByteArray := edSPKI) (subject : ByteArray := name "")
+    (version : ByteArray := hex "a003020102") : ByteArray :=
   let validity := tlv 0x30 (tlv 23 "000101000000Z".toUTF8 ++ tlv 23 "010101000000Z".toUTF8)
-  let tbs := tlv 0x30 (hex "020100" ++ edAlgorithm ++ name "" ++ validity ++ subject ++ spki)
+  let tbs := tlv 0x30 (version ++ hex "020100" ++ edAlgorithm ++ name "" ++ validity ++ subject ++ spki)
   tlv 0x30 (tbs ++ edAlgorithm ++ hex "030100")
 
 private def rsaSPKI (modulus exponent : ByteArray) : ByteArray :=
@@ -96,6 +101,16 @@ private def wireTests : IO Unit := do
   let empty ← get (PeerCertificate.decodeTLS13 (← get (Handshake.frame 11 (hex "00000000"))))
   check (empty.certificates.isEmpty && (PeerCertificate.admitIdentity empty).isOk) "optional empty presentation rejected"
 
+private def offersCachedTicket (chain : Array Certificate) : IO Bool := do
+  let ticket : Client.ResumptionTicket := {
+    ticket := hex "01020304", psk := Record.zeroBytes 32, suite := .aes128GcmSha256
+    ticketAgeAdd := 0, receivedAtNanos := 0, lifetimeSeconds := 60, peerCertificates := chain }
+  let .ok hello := Client.start {
+      clientRandom := Record.zeroBytes 32, x25519Private := Record.zeroBytes 32
+      resumptionTicket := some ticket }
+    | throw (IO.userError "client ticket setup")
+  return hello.state.offeredTicket?.isSome
+
 private def parserTests : IO Unit := do
   let emptyCN := synthetic
   let longCN := synthetic edSPKI (name (String.ofList (List.replicate 100 'x')))
@@ -111,6 +126,14 @@ private def parserTests : IO Unit := do
   let expiry := leaf.tbsCertificate.validity.notAfter.unixSeconds*1000000000
   let identity : PeerCertificate.Identity := {certificates := #[emptyCN]}
   let start := leaf.tbsCertificate.validity.notBefore.unixSeconds*1000000000
+  for version in [ByteArray.empty, hex "a003020101"] do
+    let old := synthetic (version := version)
+    check (Certificate.decodePeer old).isOk "standalone v1/v2 parser"
+    for chain in [#[old], #[emptyCN, old]] do
+      check (admissionBad {certificates := chain} &&
+        !PeerCertificate.restorableWithPolicy {certificates := chain} true start false 8192 &&
+        !(← offersCachedTicket (← get (chain.mapM Certificate.decodePeer))))
+        "pre-v3 TLS certificate admitted or restored"
   check (PeerCertificate.restorableWithPolicy identity true start false 8192 &&
     !PeerCertificate.restorableWithPolicy identity true (start-1) false 8192)
     "restoration ignored leaf notBefore"
@@ -143,6 +166,70 @@ private def parserTests : IO Unit := do
   check ((PeerCertificate.admitIdentity {certificates := Array.replicate 11 emptyCN}).isOk)
     "unrelated ten-certificate limit applied to TLS"
 
+/-- Each negative vector satisfies the unguarded Ed25519 equation with R
+the identity and S = 0. Check the challenge for the precise TLS inputs and
+signed TBS below so incidental changes cannot make the tests vacuous. -/
+private def ed25519Tests : IO Unit := do
+  let zero := Record.zeroBytes 32
+  let one := zero.set! 0 1
+  let minusOne := hex "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+  let order8 := hex "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"
+  let other8 := hex "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"
+  let flip := fun (key : ByteArray) => key.set! 31 (key[31]! ^^^ 0x80)
+  let seed := hex "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+  let vectors := [(one, 1, "0", "0"), (minusOne, 2, "4", "0"),
+    (zero, 4, "10", "0"), (flip zero, 4, "18", "0"),
+    (order8, 8, "55", "3"), (flip order8, 8, "11", "1"),
+    (other8, 8, "61", "3"), (flip other8, 8, "151", "6"),
+    (edKey, 0, "0", "0")]
+  for (key, order, transcript, cn) in vectors do
+    let valid := order == 0
+    let cert := synthetic (edPublicKey key)
+    let issuer ← get (Certificate.decodePeer cert)
+    let spki := issuer.tbsCertificate.subjectPublicKeyInfo
+    let child ← get (Certificate.decodePeer (synthetic edSPKI (name cn)))
+    let tbs := child.tbsCertificate.encoded
+    let hash := HaclStar.sha256 transcript.toUTF8
+    let client ← get (Signature.clientCertificateVerifyContent hash)
+    let server ← get (Signature.serverCertificateVerifyContent hash)
+    let signature := fun msg => if valid then HaclStar.Signature.ed25519Sign seed msg else one ++ zero
+    check (HaclStar.Signature.admissibleEd25519Key key == valid) s!"Ed25519 key order {order}"
+    for msg in [client, server, tbs] do
+      if !valid then
+        let digest := HaclStar.sha512 (one ++ key ++ msg)
+        let challenge := RSA.os2ip (ByteArray.mk digest.data.reverse) %
+          (2^252 + 27742317777372353535851937790883648493)
+        check (challenge % order == 0) s!"invalid order-{order} regression vector"
+      check (HaclStar.Signature.ed25519 key msg (signature msg) == valid)
+        s!"Ed25519 primitive order {order}"
+    check (Signature.verifyClientCertificateVerify spki hash (signature client) == valid &&
+      Signature.verifyServerCertificateVerify .ed25519 spki hash (signature server) == valid &&
+      PeerCertificate.verifyRequested .ed25519 spki client (signature client) == valid)
+      s!"Ed25519 CertificateVerify order {order}"
+    check (Signature.verifyX509 child.signatureAlgorithm spki tbs (signature tbs) == valid &&
+      (PeerTrust.Signature.verify {child with signature := signature tbs} issuer).isOk == valid)
+      s!"Ed25519 issuer order {order}"
+    check ((PeerCertificate.admitIdentity {certificates := #[cert]}).isOk == valid)
+      s!"Ed25519 admission order {order}"
+    let now := issuer.tbsCertificate.validity.notBefore.unixSeconds * 1000000000
+    let session : SessionTicket.Session := {
+      version := 0x0304, cipherSuite := 0x1301, createdAt := SessionTicket.unixSeconds now
+      secret := zero, extMasterSecret := false, peerCertificates := #[cert] }
+    let ring : SessionTicket.KeyRing := {keys := #[{keyId := hex "01020304", secret := zero}]}
+    let config := SessionTicket.authenticatedConfig ring ((HaclStar.sha256 cert).extract 0 12)
+      (hex "05060708") now
+    let some ticket := config.seal session | throw (IO.userError "ticket sealing failed")
+    check ((config.open ticket).isSome &&
+      ((Server.requestedTicketConfig true config).open ticket).isSome == valid &&
+      (← offersCachedTicket #[issuer]) == valid)
+      s!"Ed25519 ticket order {order}"
+  for key in [flip one, flip minusOne] do
+    check (!HaclStar.Signature.admissibleEd25519Key key) "invalid sign for x = 0"
+  for i in [:19] do
+    let y := minusOne.set! 0 (0xed + i.toUInt8)
+    for key in [y, flip y] do
+      check (!HaclStar.Signature.admissibleEd25519Key key) "Ed25519 y ≥ p"
+
 private def signatureTests (directory : System.FilePath) : IO Unit := do
   let certs ← get (PEM.decodeCertificates (← IO.FS.readFile (directory/"p224.crt")))
   let certificate ← get (Certificate.decodePeer certs[0]!)
@@ -165,7 +252,6 @@ private def signatureTests (directory : System.FilePath) : IO Unit := do
     (PeerCertificate.tls13Prepared (.ecdsa .sha1) message).isNone &&
     (PeerCertificate.tls13Prepared (.rsaPKCS1 .sha256) message).isNone)
     "TLS13 signature exclusions"
-  let edKey := hex "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
   let edSig := hex ("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e0652249015" ++
     "55fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
   check (PeerCertificate.verifyPrepared .ed25519 (.ed25519 edKey) .empty edSig &&
@@ -208,5 +294,6 @@ def main (args : List String) : IO Unit := do
   let some path := args.head? | throw (IO.userError "P224 fixture path required")
   wireTests
   parserTests
+  ed25519Tests
   signatureTests ((System.FilePath.mk path).parent.getD ".")
   IO.println "peer certificate wire metadata, parser admission, resumption and receiving signature tests passed"

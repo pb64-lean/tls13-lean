@@ -202,7 +202,17 @@ def decodeCertificateVerify (message : Handshake.Message) : Except String Handsh
 
 def supportedLeaf : TLS13.X509.PublicKey → Bool
   | .unsupported => false
+  | .ed25519 key => HaclStar.Signature.admissibleEd25519Key key
   | _ => true
+
+/-- The request-only offer contains only RSAE schemes for RSA. An RSASSA-PSS
+SPKI cannot satisfy any of them, even when its parameters are absent.
+Reapply the same restriction to tickets, which carry no signature scheme. -/
+def requestSPKICompatible (spki : TLS13.X509.SubjectPublicKeyInfo) : Bool :=
+  supportedLeaf spki.key && match spki.key with
+    | .rsa _ => spki.algorithm.oid == TLS13.X509.OID.rsaEncryption
+    | .ed25519 _ => spki.algorithm.oid == TLS13.X509.OID.ed25519
+    | _ => spki.algorithm.oid == TLS13.X509.OID.ecPublicKey
 
 def rsaWithinLimit (maximum : Nat) : TLS13.X509.Certificate → Bool
   | certificate => match certificate.tbsCertificate.subjectPublicKeyInfo.key with
@@ -215,23 +225,29 @@ def parseForAdmission (bytes : ByteArray) (maxRSABits : Nat) :
   match TLS13.X509.Certificate.decodePeer bytes with
   | .error error => .error (.badCertificate error)
   | .ok certificate =>
-    if rsaWithinLimit maxRSABits certificate then .ok certificate
+    if certificate.tbsCertificate.version ≠ .v3 then
+      .error (.badCertificate "TLS requires an X.509 v3 certificate")
+    else if rsaWithinLimit maxRSABits certificate then .ok certificate
     else .error (.badCertificate "RSA modulus exceeds configured maximum")
 
 theorem parseForAdmission_source {bytes : ByteArray} {maximum : Nat}
     {certificate : TLS13.X509.Certificate}
     (accepted : parseForAdmission bytes maximum = .ok certificate) :
     TLS13.X509.Certificate.decodePeer bytes = .ok certificate ∧
+      certificate.tbsCertificate.version = .v3 ∧
       rsaWithinLimit maximum certificate = true := by
   unfold parseForAdmission at accepted
   split at accepted
   · cases accepted
   · rename_i parsed decoded
     split at accepted
-    · rename_i bounded
-      cases accepted
-      exact ⟨decoded, bounded⟩
     · cases accepted
+    · rename_i version
+      split at accepted
+      · rename_i bounded
+        cases accepted
+        exact ⟨decoded, by simpa using version, bounded⟩
+      · cases accepted
 
 /-- Every DER is parsed and every RSA modulus checked before leaf-family
 admission. RequestClientCert imposes no PKIX, time or EKU policy. -/
@@ -257,7 +273,9 @@ private def restorableChain? (identity : Identity) (requested : Bool) (now : Int
     | .ok certificates => match certificates[0]? with
       | none => none
       | some leaf =>
-        if leaf.tbsCertificate.validity.notBefore.unixSeconds * 1000000000 ≤ now ∧
+        if certificates.all (fun c => c.tbsCertificate.version == .v3) ∧
+            requestSPKICompatible leaf.tbsCertificate.subjectPublicKeyInfo ∧
+            leaf.tbsCertificate.validity.notBefore.unixSeconds * 1000000000 ≤ now ∧
             now ≤ leaf.tbsCertificate.validity.notAfter.unixSeconds * 1000000000 then
           some (leaf, certificates)
         else none
@@ -305,6 +323,8 @@ theorem restorable_source {identity : Identity} {now : Int}
     ∃ certificates leaf,
       identity.certificates.mapM TLS13.X509.Certificate.decodePeer = .ok certificates ∧
       certificates[0]? = some leaf ∧
+      certificates.all (fun c => c.tbsCertificate.version == .v3) = true ∧
+      requestSPKICompatible leaf.tbsCertificate.subjectPublicKeyInfo = true ∧
       leaf.tbsCertificate.validity.notBefore.unixSeconds * 1000000000 ≤ now ∧
       now ≤ leaf.tbsCertificate.validity.notAfter.unixSeconds * 1000000000 := by
   simp only [restorable, nonempty, Bool.false_or, restorableChain?, Bool.not_true,
@@ -392,8 +412,10 @@ private def verifyEC (curve : HaclStar.ECDSA.Curve) (hash : Hash)
     | .ok (r,s) => HaclStar.ECDSA.verifyHandshakeDigest curve point prepared r s
     | .error _ => false
 
-/-- TLS 1.3 binds ECDSA hash schemes to exact curves. Go compatibility
-admits independent digest and curve choices, including legacy P-224. -/
+/-- Raw public-key verification. Certificate callers must also enforce
+`requestSPKICompatible` before discarding the AlgorithmIdentifier.
+TLS 1.3 binds ECDSA hash schemes to exact curves. Go compatibility admits
+independent digest and curve choices, including legacy P-224. -/
 def verifyPrepared (scheme : Scheme) (key : TLS13.X509.PublicKey)
     (prepared signature : ByteArray) (allowWeakRSA : Bool := false)
     (profile : CompatProfile := .strict) : Bool :=
@@ -406,6 +428,12 @@ def verifyPrepared (scheme : Scheme) (key : TLS13.X509.PublicKey)
   | .rsaPSS hash, .rsa key => TLS13.X509.RSA.verifyPeerPSS key hash prepared signature allowWeakRSA
   | .ed25519, .ed25519 key => HaclStar.Signature.ed25519 key prepared signature
   | _, _ => false
+
+/-- Request-only CertificateVerify, retaining the SPKI algorithm restrictions. -/
+@[expose] def verifyRequested (scheme : Scheme) (spki : TLS13.X509.SubjectPublicKeyInfo)
+    (prepared signature : ByteArray) (allowWeakRSA : Bool := false)
+    (profile : CompatProfile := .strict) : Bool :=
+  requestSPKICompatible spki && verifyPrepared scheme spki.key prepared signature allowWeakRSA profile
 
 def tls13Prepared (scheme : Scheme) (content : ByteArray) : Option ByteArray :=
   match scheme with

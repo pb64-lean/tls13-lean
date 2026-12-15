@@ -44,6 +44,16 @@ namespace ContentType
 
 end ContentType
 
+/-- Per-handshake work budget shared by discarded compatibility CCS records
+and informational alerts. Counts persist across reads and retries. -/
+def maxHandshakeControlRecords : Nat := 64
+
+def handshakeControlLimitReached (ccs warnings : Nat) : Bool :=
+  ccs + warnings ≥ maxHandshakeControlRecords
+
+def validCompatibilityChangeCipherSpec (fragment : ByteArray) : Bool :=
+  fragment.size == 1 && fragment.get! 0 == 1
+
 /-- A well-formed fatal alert takes priority even in the middle of a
 fragmented handshake. The two closure descriptions can only be informational
 when the peer has not explicitly marked them fatal. -/

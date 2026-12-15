@@ -2,6 +2,7 @@ module
 
 public import TLS13.X509.Chain
 import all TLS13.X509.Chain
+import all TLS13.X509.PeerNames
 import Std.Tactic
 
 set_option backward.do.legacy true
@@ -40,6 +41,11 @@ def CandidateValid (now : Int) (purpose : Purpose) (preceding : Array Certificat
   CertificateValid now current ∧ permitsPurpose current purpose = true ∧
     NameConstraints.check current preceding = .ok ()
 
+/-- Both distinguished names on a link prepare successfully to the same key. -/
+def NormalizedLink (issuer child : Certificate) : Prop :=
+  ∃ key, issuer.tbsCertificate.subject.comparisonKey = some key ∧
+    child.tbsCertificate.issuer.comparisonKey = some key
+
 /-- A selected leaf-to-anchor path, with checks at every certificate and link. -/
 inductive PathFrom (now : Int) (presented : Array Certificate)
     (trustStore : TrustStore) (purpose : Purpose) :
@@ -55,7 +61,7 @@ inductive PathFrom (now : Int) (presented : Array Certificate)
       CandidateValid now purpose preceding current →
       (∀ previous ∈ preceding, previous.encoded ≠ current.encoded) →
       (issuer ∈ presented ∨ issuer ∈ trustStore.anchors) →
-      issuer.tbsCertificate.subject.encoded = current.tbsCertificate.issuer.encoded →
+      NormalizedLink issuer current →
       IssuerValid (preceding.push current) issuer current →
       PathFrom now presented trustStore purpose (preceding.push current) issuer anchor selected →
       PathFrom now presented trustStore purpose preceding current anchor selected
@@ -68,6 +74,8 @@ structure ValidationEvidence (now : Int) (leaf : Certificate)
   leaf_eq : verified.leaf = leaf
   path : PathFrom now presented trustStore purpose #[] leaf verified.anchor verified.path
   depth : verified.path.size ≤ maximumDepth
+  leaf_version : leaf.tbsCertificate.version = .v3
+  presented_version : ∀ certificate ∈ presented, certificate.tbsCertificate.version = .v3
   leaf_keyUsage : leafKeyUsagePermitsDigitalSignature leaf = true
   leaf_purpose : permitsPurpose leaf purpose requireExplicitLeafPurpose = true
   path_purpose : ∀ certificate ∈ verified.path, permitsPurpose certificate purpose = true
@@ -215,9 +223,7 @@ private theorem appendIssuerCandidates_eq_fold (result candidates path : Array C
 private theorem appendIssuerCandidates_all (property : Certificate → Prop)
     (result candidates path : Array Certificate) (child : Certificate)
     (initial : ∀ certificate ∈ result, property certificate)
-    (eligible : ∀ candidate ∈ candidates,
-      candidate.tbsCertificate.subject.encoded = child.tbsCertificate.issuer.encoded →
-      property candidate) :
+    (eligible : ∀ candidate ∈ candidates, NormalizedLink candidate child → property candidate) :
     ∀ certificate ∈ appendIssuerCandidates result candidates path child,
       property certificate := by
   rw [appendIssuerCandidates_eq_fold]
@@ -231,24 +237,21 @@ private theorem appendIssuerCandidates_all (property : Certificate → Prop)
     · subst certificate
       let issuer := (rankedIssuers child candidates)[index]
       have member : issuer ∈ rankedIssuers child candidates := Array.getElem_mem ..
-      simp only [rankedIssuers, Array.mem_mergeSort, Array.mem_filter] at member
-      exact eligible issuer member.1 (ByteArray.ext (eq_of_beq
-        (show (issuer.tbsCertificate.subject.encoded.data ==
-          child.tbsCertificate.issuer.encoded.data) = true from member.2)))
+      simp only [rankedIssuers, Array.mem_mergeSort, Array.mem_filter, Name.matchesKey,
+        Bool.and_eq_true, Option.isSome_iff_exists] at member
+      obtain ⟨inPool, ⟨key, prepared⟩, equal⟩ := member
+      exact eligible issuer inPool ⟨key, (eq_of_beq equal).trans prepared, prepared⟩
   · exact invariant
 
 private theorem issuerCandidates_eligible {presented : Array Certificate}
     {trustStore : TrustStore} {path : Array Certificate} {child issuer : Certificate}
     (member : issuer ∈ issuerCandidates presented trustStore path child) :
-    (issuer ∈ presented ∨ issuer ∈ trustStore.anchors) ∧
-      issuer.tbsCertificate.subject.encoded = child.tbsCertificate.issuer.encoded := by
+    (issuer ∈ presented ∨ issuer ∈ trustStore.anchors) ∧ NormalizedLink issuer child := by
   apply appendIssuerCandidates_all
-    (fun issuer => (issuer ∈ presented ∨ issuer ∈ trustStore.anchors) ∧
-      issuer.tbsCertificate.subject.encoded = child.tbsCertificate.issuer.encoded)
+    (fun issuer => (issuer ∈ presented ∨ issuer ∈ trustStore.anchors) ∧ NormalizedLink issuer child)
     _ _ _ _ ?_ ?_ issuer member
   · apply appendIssuerCandidates_all
-      (fun issuer => (issuer ∈ presented ∨ issuer ∈ trustStore.anchors) ∧
-        issuer.tbsCertificate.subject.encoded = child.tbsCertificate.issuer.encoded)
+      (fun issuer => (issuer ∈ presented ∨ issuer ∈ trustStore.anchors) ∧ NormalizedLink issuer child)
       _ _ _ _ ?_ ?_
     · simp
     · intro candidate member names
@@ -414,13 +417,18 @@ theorem validate_authenticated_path {now : Int} {leaf : Certificate}
     ValidationEvidence now leaf presented trustStore maximumDepth purpose
       requireExplicitLeafPurpose verified := by
   unfold validate at success
+  simp only [pure_bind] at success
+  split at success
+  case isFalse => cases success
+  rename_i versions
+  simp only [Array.all_eq_true', decide_eq_true_eq] at versions
   obtain ⟨checked, leafUsage, success⟩ := except_bind_success success
   cases checked
   split at success
   · rename_i leafPurpose
     obtain ⟨leafEq, bound, path⟩ := buildPath_valid now maximumDepth maximumIssuerAttempts
       purpose leaf leaf presented trustStore #[] maximumIssuerAttempts verified success
-    refine ⟨leafEq, path, bound, ?_, leafPurpose, ?_⟩
+    refine ⟨leafEq, path, bound, versions.1, versions.2, ?_, leafPurpose, ?_⟩
     · unfold checkLeafKeyUsage at leafUsage
       split at leafUsage
       · assumption
@@ -460,6 +468,29 @@ theorem PathFrom.extends {now : Int} {presented : Array Certificate}
     obtain ⟨following, equal⟩ := ih
     exact ⟨issuer :: following, by simpa [List.append_assoc] using equal⟩
 
+private theorem PathFrom.normalized_links {now : Int} {presented : Array Certificate}
+    {trustStore : TrustStore} {purpose : Purpose} {preceding : Array Certificate}
+    {current anchor : Certificate} {selected : Array Certificate}
+    (path : PathFrom now presented trustStore purpose preceding current anchor selected) :
+    ∀ (index : Nat) (_ : preceding.size ≤ index) (_ : index + 1 < selected.size),
+      NormalizedLink selected[index + 1] selected[index] := by
+  induction path with
+  | anchor =>
+    intro index lower upper
+    simp only [Array.size_push] at upper
+    omega
+  | @issuer preceding current issuer anchor selected _ _ _ names _ rest ih =>
+    intro index lower upper
+    rcases Nat.eq_or_lt_of_le lower with first | later
+    · subst index
+      obtain ⟨following, equal⟩ := rest.extends
+      have pair : selected[preceding.size] = current ∧ selected[preceding.size + 1] = issuer := by
+        simp only [Array.getElem_eq_iff, ← Array.getElem?_toList]
+        simp [equal]
+      rw [pair.1, pair.2]
+      exact names
+    · exact ih index (by rw [Array.size_push]; omega) upper
+
 theorem PathFrom.all_valid {now : Int} {presented : Array Certificate}
     {trustStore : TrustStore} {purpose : Purpose} {preceding : Array Certificate}
     {current anchor : Certificate} {selected : Array Certificate}
@@ -491,6 +522,18 @@ theorem ValidationEvidence.path_endpoints {now : Int} {leaf : Certificate}
   refine ⟨evidence.leaf_eq, ?_, evidence.path.anchor_mem, evidence.path.last_anchor⟩
   have : verified.path.toList[0]? = some leaf := by simp [equal]
   simpa using this
+
+/-- Each child's issuer name and the next certificate's subject name both
+prepare successfully to the same key. -/
+theorem ValidationEvidence.normalized_links {now : Int} {leaf : Certificate}
+    {presented : Array Certificate} {trustStore : TrustStore} {maximumDepth : Nat}
+    {purpose : Purpose} {requireExplicitLeafPurpose : Bool} {verified : VerifiedChain}
+    (evidence : ValidationEvidence now leaf presented trustStore maximumDepth purpose
+      requireExplicitLeafPurpose verified) :
+    ∀ (index : Nat) (_ : index + 1 < verified.path.size),
+      ∃ key, verified.path[index + 1].tbsCertificate.subject.comparisonKey = some key ∧
+        verified.path[index].tbsCertificate.issuer.comparisonKey = some key :=
+  fun index bound => evidence.path.normalized_links index (Nat.zero_le _) bound
 
 theorem ValidationEvidence.all_valid {now : Int} {leaf : Certificate}
     {presented : Array Certificate} {trustStore : TrustStore} {maximumDepth : Nat}

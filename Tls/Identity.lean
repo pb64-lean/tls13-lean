@@ -30,26 +30,21 @@ structure Identity where
 
 namespace Identity
 
+/-- RFC 9846 §4.5.1.2 requires X.509v3 throughout the TLS certificate list.
+The standalone X.509 decoder also accepts older versions. -/
+def decodeCertificate (der : ByteArray) : Except String TLS13.X509.Certificate :=
+  match TLS13.X509.Certificate.decode der with
+  | .error error => .error error
+  | .ok certificate =>
+    if certificate.tbsCertificate.version == .v3 then .ok certificate
+    else .error "TLS requires X.509v3 certificates"
+
 /-- Access the seed of an Ed25519 identity without treating other key
 representations as Ed25519 seeds. -/
 def ed25519Seed? (identity : Identity) : Option ByteArray :=
   match identity.signingKey with
   | .ed25519 seed => some seed
   | _ => none
-
-open TLS13.X509.RSA in
-/-- Reject malformed CRT components before signing. Bound their byte lengths
-before converting to integers, just as `Key.inputValid` does for the exponent. -/
-private def validCRT (crt : HaclStar.RSA.CRT) (width modulus : Nat) : Bool :=
-  [crt.p, crt.q, crt.dp, crt.dq, crt.qInv].all (fun bytes =>
-    bytes.size ≤ width && bytes[0]?.any (· != 0)) &&
-  let p := os2ip crt.p
-  let q := os2ip crt.q
-  let dp := os2ip crt.dp
-  let dq := os2ip crt.dq
-  let qInv := os2ip crt.qInv
-  1 < p && p < modulus && 1 < q && q < modulus && p * q == modulus &&
-    0 < dp && dp < p && 0 < dq && dq < q && 0 < qInv && qInv < p
 
 /-- Require a usable TLS 1.3 signing family and match the leaf key itself.
 RSA retains both public components. Its native private operation separately
@@ -65,15 +60,9 @@ private def matchesLeaf (key : Signing.Key) (spki : TLS13.X509.SubjectPublicKeyI
   | .p384 scalar, .p384 point => HaclStar.ECDSA.publicKey .p384 scalar == some point
   | .p521 scalar, .p521 point => HaclStar.ECDSA.publicKey .p521 scalar == some point
   | .rsa material, .rsa publicKey =>
-    let bits := Signing.rsaBits material
-    let d := TLS13.X509.RSA.os2ip material.d
-    TLS13.X509.RSA.minRSABits ≤ bits && bits ≤ TLS13.X509.RSA.maxRSABits &&
-      material.n[0]? != some 0 && material.e[0]? != some 0 && material.d[0]? != some 0 &&
-      1 < d && d < publicKey.modulus &&
-      publicKey.modulus % 2 == 1 && publicKey.exponent ≤ 0x7fffffff &&
-      publicKey.modulus == TLS13.X509.RSA.os2ip material.n &&
+    publicKey.modulus == TLS13.X509.RSA.os2ip material.n &&
       publicKey.exponent == TLS13.X509.RSA.os2ip material.e &&
-      material.crt.all (fun crt => validCRT crt material.n.size publicKey.modulus)
+      TLS13.X509.PrivateKey.consistentRSA material
   | _, _ => false
 
 /-- Validate local credentials before publishing them. Peer trust, revocation,
@@ -88,7 +77,7 @@ def createWithKey (chain : Array ByteArray) (key : Signing.Key)
     throw "identity certificate chain exceeds 1 MiB"
   unless key.inputValid do
     throw "identity signing key has invalid component widths or scalar"
-  let parsed ← chain.mapM TLS13.X509.Certificate.decode
+  let parsed ← chain.mapM decodeCertificate
   let leaf := parsed[0]!
   for certificate in parsed do
     let validity := certificate.tbsCertificate.validity

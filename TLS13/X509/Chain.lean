@@ -12,7 +12,7 @@ Pure X.509 path construction and validation.
 
 The caller supplies the current Unix epoch second and parsed trust anchors, so
 the validation core performs no clock, environment, or filesystem I/O. Paths
-are built by byte-exact issuer Name DER to subject Name DER equality. The
+link issuer and subject DNs using RFC 5280 §7.1 comparison keys. The
 server-presented certificates are searched before trust anchors, with bounded
 backtracking for same-name and cross-signed alternatives.
 
@@ -78,6 +78,7 @@ inductive Failure where
   | notYetValid (serial : Nat) (notBefore now : Int)
   | expired (serial : Nat) (notAfter now : Int)
   | badSignature (childSerial issuerSerial : Nat)
+  | unsupportedVersion
   | leafDigitalSignatureMissing (leafSerial : Nat)
   | purposeNotPermitted (serial : Nat) (purpose : Purpose)
   | nameConstraints (issuerSerial : Nat) (detail : String)
@@ -102,6 +103,7 @@ def render : Failure → String
       s!"certificate {serial} expired at {notAfter} (now {now})"
   | .badSignature childSerial issuerSerial =>
       s!"certificate {childSerial} has an invalid signature from issuer {issuerSerial}"
+  | .unsupportedVersion => "TLS requires X.509v3 certificates"
   | .leafDigitalSignatureMissing leafSerial =>
       s!"leaf certificate {leafSerial} KeyUsage does not permit TLS digital signatures"
   | .purposeNotPermitted serial purpose =>
@@ -239,8 +241,9 @@ stable order retains alternatives with missing or different identifiers.
 RFC 5280 §4.2.1.2 does not require matching identifiers for validation. -/
 def rankedIssuers (child : Certificate) (pool : Array Certificate) : Array Certificate :=
   let authority := child.tbsCertificate.extensions.authorityKeyIdentifier.getD .empty
+  let issuer := child.tbsCertificate.issuer.comparisonKey
   let eligible := pool.filter fun candidate =>
-    candidate.tbsCertificate.subject.encoded == child.tbsCertificate.issuer.encoded
+    candidate.tbsCertificate.subject.matchesKey issuer
   eligible.mergeSort fun left right => decide (issuerRank authority left ≤ issuerRank authority right)
 
 private def appendIssuerCandidates
@@ -262,10 +265,9 @@ private def issuerCandidates
 private def hasRepeatedIssuer
     (presented : Array Certificate) (trustStore : TrustStore)
     (path : Array Certificate) (child : Certificate) : Bool :=
+  let issuer := child.tbsCertificate.issuer.comparisonKey
   (presented ++ trustStore.anchors).any fun candidate =>
-    candidate.tbsCertificate.subject.encoded ==
-        child.tbsCertificate.issuer.encoded &&
-      containsCertificate path candidate
+    candidate.tbsCertificate.subject.matchesKey issuer && containsCertificate path candidate
 
 /-- Validate restrictions as soon as their issuer joins the path. A failed
 candidate leaves the search free to try another issuer. -/
@@ -400,7 +402,9 @@ end
 /-- Build and validate a path from `leaf` to an exact trust-store anchor.
 
 `presented` should contain the remaining certificates sent by the peer, in any
-order. When the leaf has a KeyUsage extension, its `digitalSignature` bit must
+order. RFC 9846 §4.5.1.2 requires v3 for every presented certificate, including
+the leaf. Trust anchors supplied separately are outside the transmitted list.
+When the leaf has a KeyUsage extension, its `digitalSignature` bit must
 be set, as required for the TLS CertificateVerify signing certificate.
 Validity is inclusive at both endpoints. Every path certificate,
 including the anchor, is checked for validity and unhandled critical
@@ -416,6 +420,8 @@ def validate
     (purpose : Purpose := .serverAuth)
     (requireExplicitLeafPurpose : Bool := false) :
     Except Failure VerifiedChain := do
+  unless leaf.tbsCertificate.version = .v3 ∧ presented.all (fun cert => cert.tbsCertificate.version = .v3) do
+    throw .unsupportedVersion
   checkLeafKeyUsage leaf
   if permitsPurpose leaf purpose requireExplicitLeafPurpose then
     (buildPath now maximumDepth maximumIssuerAttempts purpose
@@ -476,6 +482,9 @@ theorem validate_leaf_keyUsage {now : Int} {leaf : Certificate}
       maximumIssuerAttempts = .ok verified) :
     leafKeyUsagePermitsDigitalSignature leaf = true := by
   unfold validate at h
+  simp only [pure_bind] at h
+  split at h
+  case isFalse => cases h
   obtain ⟨checked, hcheck, -⟩ := bind_ok_ex h
   cases checked
   unfold checkLeafKeyUsage at hcheck

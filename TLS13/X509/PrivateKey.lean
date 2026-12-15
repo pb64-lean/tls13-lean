@@ -3,6 +3,7 @@ module
 public import HaclStar.RSA
 public import TLS13.X509.Signature
 import all TLS13.X509.Certificate
+import all TLS13.X509.PeerNames
 import all TLS13.X509.Signature
 
 set_option backward.do.legacy true
@@ -42,17 +43,56 @@ private def component (r : DER.Reader) (maxBytes : Nat) :
   unless 0 < unsigned.size && unsigned.size ≤ maxBytes do throw "invalid RSA key component width"
   pure (unsigned, r)
 
+private def consistentFactors (n de p q : Nat) : Bool :=
+  1 < p && 1 < q && p * q == n && Nat.gcd p q == 1 &&
+    de % (p - 1) == 1 && de % (q - 1) == 1
+
+/-- Recover candidate factors for a local raw exponent using NIST SP 800-56B
+Rev. 2, Appendix C.2. For a valid two-prime key, a is a multiple of φ(n)
+and b recovers p + q. Check the factors and both congruences independently.
+Reject if recovery fails, including for keys outside the recovery bounds. -/
+private def rawExponentConsistent (n de : Nat) : Bool :=
+  let k := de - 1
+  let a := k * Nat.gcd (n - 1) k
+  let denom := a / n + 1
+  let num := n - a % n
+  let b := num / denom + 1
+  num % denom == 0 && b * b > 4 * n &&
+  let discriminant := b * b - 4 * n
+  let delta := Nat.sqrt discriminant
+  delta * delta == discriminant &&
+    consistentFactors n de ((b + delta) / 2) ((b - delta) / 2)
+
 open RSA in
-/-- Load a two-prime PKCS#1 RSAPrivateKey (RFC 8017 A.1.2). Check the
-relationships between the supplied components. This is a local loading
-operation using variable-time integers and does not test primality. -/
+/-- Check the two-prime PKCS#1 relationships (RFC 8017 §3.2) for either key
+format. This uses variable-time integers on bounded local inputs and does
+not test primality. -/
+def consistentRSA (key : HaclStar.RSA.Key) : Bool :=
+  let canonical := fun (bytes : ByteArray) (limit : Nat) =>
+    bytes.size ≤ limit && bytes[0]?.any (· != 0)
+  canonical key.n (maxRSABits / 8) && canonical key.e 4 && canonical key.d key.n.size &&
+  let n := os2ip key.n
+  let e := os2ip key.e
+  let d := os2ip key.d
+  minRSABits ≤ n.log2 + 1 && n % 2 == 1 && 3 ≤ e && e ≤ 0x7fffffff && e % 2 == 1 &&
+  1 < d && d < n && d % 2 == 1 &&
+  match key.crt with
+  | none => rawExponentConsistent n (d * e)
+  | some crt =>
+    [crt.p, crt.q, crt.dp, crt.dq, crt.qInv].all (canonical · key.n.size) &&
+    let p := os2ip crt.p
+    let q := os2ip crt.q
+    let inverse := os2ip crt.qInv
+    consistentFactors n (d * e) p q &&
+      os2ip crt.dp == d % (p - 1) && os2ip crt.dq == d % (q - 1) &&
+      inverse < p && (q * inverse) % p == 1
+
+open RSA in
+/-- Load a two-prime PKCS#1 RSAPrivateKey (RFC 8017 A.1.2). -/
 def decodePKCS1 (der : ByteArray) : Except String PrivateKey := do
   let (v, r) ← version (← sequence der)
   unless v == 0 do throw "expected a two-prime RSA key"
   let (n, r) ← component r (maxRSABits / 8)
-  let modulus := os2ip n
-  let bits := modulus.log2 + 1
-  unless minRSABits ≤ bits && bits ≤ maxRSABits do throw "RSA key must be 2048–8192 bits"
   let (e, r) ← component r 4
   let (d, r) ← component r n.size
   let (p, r) ← component r n.size
@@ -61,17 +101,9 @@ def decodePKCS1 (der : ByteArray) : Except String PrivateKey := do
   let (dq, r) ← component r q.size
   let (qInv, r) ← component r p.size
   r.requireEnd "RSAPrivateKey"
-  let a := os2ip p
-  let b := os2ip q
-  let pub := os2ip e
-  let priv := os2ip d
-  unless 1 < a && 1 < b && a != b && modulus % 2 == 1 && a * b == modulus &&
-      3 ≤ pub && pub ≤ 0x7fffffff && pub % 2 == 1 && 1 < priv && priv < modulus &&
-      (priv * pub) % (a - 1) == 1 && (priv * pub) % (b - 1) == 1 &&
-      os2ip dp == priv % (a - 1) && os2ip dq == priv % (b - 1) &&
-      os2ip qInv < a && (b * os2ip qInv) % a == 1 do
-    throw "inconsistent RSA private key"
-  return .rsa { n, e, d, crt := some { p, q, dp, dq, qInv } }
+  let key : HaclStar.RSA.Key := { n, e, d, crt := some { p, q, dp, dq, qInv } }
+  unless consistentRSA key do throw "inconsistent RSA private key"
+  return .rsa key
 
 private def matchesPublic (key : PrivateKey) (bits : ByteArray) : Except String Bool := do
   match key with
@@ -153,7 +185,7 @@ private def decodeInner (algorithm : AlgorithmIdentifier) (bytes : ByteArray) :
 private def orderedSet (contents : ByteArray) : Except String (Array DER.TLV) := do
   let members ← DER.decodeAll contents
   for i in [1:members.size] do
-    if Certificate.byteArrayLess members[i]!.encoded members[i-1]!.encoded then
+    if Name.byteArrayLess members[i]!.encoded members[i-1]!.encoded then
       throw "noncanonical private key attribute ordering"
   pure members
 
@@ -174,7 +206,7 @@ private def checkAttributeValue (depth : Nat) (value : DER.TLV) : Except String 
     let children ← if value.tag == .set then orderedSet value.contents else DER.decodeAll value.contents
     for child in children do checkAttributeValue depth child
   | _ =>
-    unless (← Certificate.decodeNameText value).isSome do
+    unless (← Name.decodeNameText value).isSome do
       throw "unsupported private key attribute value"
 
 /-- Validate optional PKCS#8 attributes before discarding them. -/

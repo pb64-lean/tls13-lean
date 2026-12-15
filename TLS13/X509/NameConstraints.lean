@@ -65,33 +65,46 @@ def checkOne {α : Type} (count : Nat) (kind name : String) (permitted excluded 
   unless accepted do throw (failure s!"{kind} {PeerNames.quote name} is not permitted by any constraint")
   return count
 
+private inductive GeneralName where
+  | directory (name : Name)
+  | other (kind : Nat) (contents : ByteArray)
+
 /-- Preserve SAN wire order for diagnostics. When there is no SAN, §4.2.1.10
 requires constrained rfc822Name checks on legacy subject emailAddress fields. -/
 private def names (certificate : Certificate) (constrainEmail : Bool) :
-    Except String (Array (Nat × ByteArray)) := do
+    Except String (Array GeneralName) := do
   let some san := certificate.tbsCertificate.extensions.subjectAltName | do
     unless constrainEmail do return #[]
-    let mut addresses := #[]
+    let mut addresses : Array GeneralName := #[]
     for rdn in certificate.tbsCertificate.subject.rdns do
       for attr in rdn.attributes do
         if attr.oid.arcs == #[1,2,840,113549,1,9,1] then
           attr.value.requireTag {tagClass := .universal, constructed := false, number := 22}
             "x509: invalid subject emailAddress"
           unless PeerNames.ascii attr.value.contents do throw "x509: invalid subject emailAddress"
-          addresses := addresses.push (1,attr.value.contents)
+          addresses := addresses.push (.other 1 attr.value.contents)
     return addresses
   if san.value.rawValue.isEmpty then
-    return san.value.dnsNames.map (fun name => (2,name.toUTF8)) ++
-      san.value.emailAddresses.map (fun name => (1,name.toUTF8)) ++
-      san.value.ipAddresses.map (fun name => (7,name)) ++
-      san.value.uris.map (fun name => (6,name.toUTF8))
+    return san.value.dnsNames.map (fun name => GeneralName.other 2 name.toUTF8) ++
+      san.value.emailAddresses.map (fun name => GeneralName.other 1 name.toUTF8) ++
+      san.value.ipAddresses.map (GeneralName.other 7) ++
+      san.value.uris.map (fun name => GeneralName.other 6 name.toUTF8) ++
+      san.value.directoryNames.map GeneralName.directory
   let (sequence, _) ← ({bytes := san.value.rawValue} : DER.Reader).readTLV
   let mut reader := sequence.reader
-  let mut names := #[]
+  let mut names : Array GeneralName := #[]
+  let mut directoryIndex := 0
   while !reader.atEnd do
     let (value, next) ← reader.readTLV
-    if value.tag.tagClass == .contextSpecific && !value.tag.constructed then
-      names := names.push (value.tag.number, value.contents)
+    if value.tag.tagClass == .contextSpecific && value.tag.number == 4 then
+      unless value.tag.constructed do throw "x509: invalid directoryName SAN"
+      let directory ← match san.value.directoryNames[directoryIndex]? with
+        | some parsed => pure parsed
+        | none => Name.decode value.contents
+      names := names.push (.directory directory)
+      directoryIndex := directoryIndex + 1
+    else if value.tag.tagClass == .contextSpecific && !value.tag.constructed then
+      names := names.push (.other value.tag.number value.contents)
     reader := next
   return names
 
@@ -102,6 +115,14 @@ private def constraints? (extensions : Extensions) : Except String (Option PeerN
   let some extension := extensions.peerRaw.find? (fun e => e.oid == OID.nameConstraints)
     | return none
   return some (← PeerNames.parseConstraints extension.valueDER)
+
+private def renderDirectory (name : Name) : String :=
+  String.intercalate "," (name.rdns.toList.map fun rdn =>
+    String.intercalate "+" (rdn.attributes.toList.map fun attr =>
+      let value := match attr.text with
+        | some text => text
+        | none => toString attr.value.encoded.data
+      s!"{attr.oid}={value}"))
 
 /-- Enforce this issuer's permitted and excluded subtrees on the entire
 leaf-first prefix. A self-issued rollover certificate at any position above
@@ -117,28 +138,44 @@ def check (issuer : Certificate) (path : Array Certificate)
   -- Structured constraints may have been supplied without the DER decoder.
   for constraint in p.uris do PeerNames.checkURIConstraint constraint
   for constraint in e.uris do PeerNames.checkURIConstraint constraint
+  -- Prepare each DN once, even when checking many SANs and subtrees.
+  let prepare := fun (name : Name) => do
+    let some key := name.comparisonKey | throw "x509: invalid directoryName for comparison"
+    return (name, key)
+  let permitted ← p.directoryNames.mapM prepare
+  let excluded ← e.directoryNames.mapM prepare
+  let checkDirectory := fun (count : Nat) (name : Name) => do
+    if permitted.isEmpty && excluded.isEmpty then return count
+    let (_, key) ← prepare name
+    checkOne count "directoryName" (renderDirectory name) permitted excluded
+      (fun base => renderDirectory base.1) (fun base => .ok (base.2.isPrefixOf key))
   let mut count := 0
   for index in [:path.size] do
     let certificate := path[index]!
     if index != 0 && certificate.isSelfIssued then continue
-    for (kind, bytes) in ← names certificate (!p.emails.isEmpty || !e.emails.isEmpty) do
-      let name := PeerNames.decodeUTF8Replacing bytes
-      if kind == 2 then
-        unless (PeerNames.labels? name).isSome do throw s!"x509: cannot parse dnsName {PeerNames.quote name}"
-        count ← checkOne count "DNS name" name p.dns e.dns id (PeerNames.matchDomain name)
-          (PeerNames.overlapsExcludedDNS name)
-      else if kind == 1 then
-        let some mailbox := PeerNames.mailbox? name | throw "x509: cannot parse rfc822Name {\"\" \"\"}"
-        count ← checkOne count "email address" name p.emails e.emails id (PeerNames.matchEmail mailbox)
-      else if kind == 6 then
-        let parsed ← (PeerURI.parse bytes).mapError (fun _ =>
-          s!"x509: internal error: URI SAN {PeerNames.quote name} failed to parse")
-        count ← checkOne count "URI" name p.uris e.uris id
-          (fun constraint => PeerNames.matchParsedURI parsed constraint strictURI)
-      else if kind == 7 then
-        unless bytes.size == 4 || bytes.size == 16 do throw "x509: invalid IP address length"
-        count ← checkOne count "IP address" (ipString bytes) p.ips e.ips rangeString
-          (fun range => .ok (PeerNames.matchIP bytes range))
+    let subject := certificate.tbsCertificate.subject
+    unless subject.rdns.isEmpty do count ← checkDirectory count subject
+    for entry in ← names certificate (!p.emails.isEmpty || !e.emails.isEmpty) do
+      match entry with
+      | .directory directory => count ← checkDirectory count directory
+      | .other kind bytes =>
+        let name := PeerNames.decodeUTF8Replacing bytes
+        if kind == 2 then
+          unless (PeerNames.labels? name).isSome do throw s!"x509: cannot parse dnsName {PeerNames.quote name}"
+          count ← checkOne count "DNS name" name p.dns e.dns id (PeerNames.matchDomain name)
+            (PeerNames.overlapsExcludedDNS name)
+        else if kind == 1 then
+          let some mailbox := PeerNames.mailbox? name | throw "x509: cannot parse rfc822Name {\"\" \"\"}"
+          count ← checkOne count "email address" name p.emails e.emails id (PeerNames.matchEmail mailbox)
+        else if kind == 6 then
+          let parsed ← (PeerURI.parse bytes).mapError (fun _ =>
+            s!"x509: internal error: URI SAN {PeerNames.quote name} failed to parse")
+          count ← checkOne count "URI" name p.uris e.uris id
+            (fun constraint => PeerNames.matchParsedURI parsed constraint strictURI)
+        else if kind == 7 then
+          unless bytes.size == 4 || bytes.size == 16 do throw "x509: invalid IP address length"
+          count ← checkOne count "IP address" (ipString bytes) p.ips e.ips rangeString
+            (fun range => .ok (PeerNames.matchIP bytes range))
   return ()
 
 end TLS13.X509.NameConstraints

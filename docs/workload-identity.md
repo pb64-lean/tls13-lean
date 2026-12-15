@@ -22,7 +22,11 @@ and leaves SAN-only hostname verification in place.
 32-byte Ed25519 seed. For any supported signing family, use
 `Tls.Identity.createWithKey chain signingKey purpose now requireExplicitPurpose`.
 The key type is `Tls.Signing.Key`. The chain is a leaf-first array of DER
-certificates, limited to ten certificates and 1 MiB in total. The wire limit
+certificates, limited to ten certificates and 1 MiB in total. Every certificate
+in a TLS certificate list must be X.509v3
+([RFC 9846 §4.5.1.2](https://www.rfc-editor.org/rfc/rfc9846#section-4.5.1.2)).
+This applies to both roles and to request-only authentication. The standalone
+X.509 decoder continues to accept v1 and v2 certificates. The wire limit
 counts the entire Certificate body, including length fields and extensions.
 The client accepts up to 16 entries and 1 MiB. A server using `clientAuth`
 applies `maximumCertificates` and `maximumCertificateBytes`, with a hard
@@ -53,11 +57,19 @@ Both constructors check strict DER, dates, digital-signature KeyUsage, endpoint
 purpose and key correspondence. Ed25519 signs a local challenge. For ECDSA the
 derived public point must equal the leaf point. For RSA the modulus and public
 exponent must both match, and the modulus must be 2048–8192 bits. The private
-exponent must satisfy `1 < d < n`. For supplied CRT components, the identity
-constructor checks encoding, ranges and `p * q == n`. The PKCS#1 loader
-additionally checks the exponent congruences, reduced exponents and CRT
-inverse. It does not test primality. The native RSA operation verifies the
-public image of each signature. Peer trust requires separate path validation.
+exponent must be odd and satisfy `1 < d < n`. The identity constructor and
+PKCS#1 loader check the same two-prime CRT relationships, including `p * q == n`,
+the exponent congruences, both reduced exponents and `q * qInv ≡ 1 (mod p)`
+([RFC 8017 §3.2](https://www.rfc-editor.org/rfc/rfc8017#section-3.2)).
+These local checks use variable-time arithmetic and do not test primality.
+For raw exponents, the constructor recovers candidate factors using
+[NIST SP 800-56B Rev. 2, Appendix C.2](https://doi.org/10.6028/NIST.SP.800-56Br2)
+and checks the product and both exponent congruences. If recovery fails,
+the constructor rejects the key. Supply the CRT form for keys outside the
+deterministic recovery bounds.
+For example, the test key with `d = 2` or `qInv = 1` fails admission before
+rotation. The native RSA operation verifies the public image of each
+signature. Peer trust requires separate path validation.
 
 Use `Tls.IdentityStore.create` with a validated identity and capture one
 `store.snapshot` per handshake. Pass `snapshot.identity` to the client.
@@ -146,9 +158,36 @@ names and from the path-length count. Their constraints still apply below them.
 
 The authenticated client and server use `Certificate.decode` for the chain.
 The request-only server uses `Certificate.decodePeer`, which accepts a broader
-syntax, including longer serial numbers. Both decoders retain the same path
-extensions and their original bytes. DNS constraints permit the named domain and its
-descendants. A wildcard SAN must fit within a permitted subtree when present
+syntax, including a zero serial number. Both decoders retain the same path
+extensions and their original bytes. They bound each certificate to 256
+extensions and each serial number to 160 bits plus any required sign byte.
+RSA modulus encodings are limited to 1025 octets. The receiving decoder
+checks DSA integer widths without converting them to large numbers.
+
+Issuer matching, self-issued detection and `directoryName` subtrees compare
+ordered sequences of relative distinguished names (RDNs). Attribute order
+within an RDN is irrelevant. Attribute types and duplicate counts must
+match. Subtree checks compare a prefix of whole RDNs against the nonempty
+subject and every `directoryName` SAN.
+
+For [RFC 5280 §7.1](https://www.rfc-editor.org/rfc/rfc5280#section-7.1)
+comparison, decoded PrintableString, UTF8String, BMPString and UniversalString
+values use the [RFC 4518 §2](https://www.rfc-editor.org/rfc/rfc4518#section-2)
+stored-value procedure. It removes characters such as soft hyphens, maps
+separators and selected controls to spaces, folds case and normalizes to
+Unicode 3.2 NFKC. Prohibited characters, including code points unassigned
+in Unicode 3.2, cause preparation to fail. Section 2.5 imposes no bidi check.
+For whole-value equality the key trims outer spaces and collapses internal
+space runs. A space followed by a combining mark remains significant.
+
+Failed preparation prevents issuer and self-issued matches and fails
+applicable directory constraint checks, including exclusions.
+`domainComponent` uses case-insensitive IA5String comparison. TeletexString
+and other uninterpreted values retain exact typed DER comparison. Preparing
+keys leaves the signed DER and application identity bytes unchanged.
+
+DNS constraints permit the named domain and its descendants. A wildcard
+SAN must fit within a permitted subtree when present
 and cannot cover an excluded DNS subtree. A constrained URI SAN must include
 a scheme and a DNS host. URI subtrees contain only a domain, without a
 scheme or port. A bare URI host or email domain specifies one host. A
@@ -198,10 +237,16 @@ and scope them to the original service and policy. Use a separate
 issues new tickets and older keys allow decryption during rotation.
 The authenticated client validates the cached chain at the current time.
 A server configured with `clientAuth` requires a new handshake with
-certificate authentication. Request-only
-servers issue identity-bearing tickets only after client Finished verifies.
-Restoration rechecks the leaf's validity interval, the active compatibility
-profile and the current RSA size policy.
+certificate authentication. Request-only servers issue identity-bearing
+tickets only after client Finished verifies. Restoration rechecks the
+certificate versions, leaf key algorithm and validity interval, active
+compatibility profile and current RSA size policy.
+
+Request-only servers offer only `rsa_pss_rsae_*` for RSA possession proofs,
+so an RSA leaf must use the `rsaEncryption` public-key algorithm. Use
+`clientAuth` for clients with RSASSA-PSS keys. All Ed25519 verification
+rejects noncanonical encodings and public keys of order dividing eight.
+Request-only servers apply the same key restrictions to restored identities.
 
 Servers default to `clientAuth := none`. When configured, `ClientAuthPolicy`
 defaults to requiring a certificate and explicit clientAuth EKU.

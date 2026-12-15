@@ -3,6 +3,7 @@ module
 public import Tls.Client
 import all Tls.Client
 import all Tls.Handshake
+import all Tls.Identity
 import Std.Tactic
 
 set_option backward.do.legacy true
@@ -64,13 +65,15 @@ private theorem decodeCertificate_source {der : ByteArray}
     {certificate : TLS13.X509.Certificate}
     (success : decodeCertificate der = .ok certificate) :
     TLS13.X509.Certificate.decode der = .ok certificate := by
-  unfold decodeCertificate at success
+  unfold decodeCertificate Identity.decodeCertificate at success
   cases decoded : TLS13.X509.Certificate.decode der with
   | error error => simp [decoded] at success
   | ok parsed =>
-    simp only [decoded] at success
-    cases success
-    rfl
+    by_cases version : (parsed.tbsCertificate.version == .v3) = true
+    · simp only [decoded, version, ite_true] at success
+      cases success
+      rfl
+    · simp [decoded, version] at success
 
 theorem CertificateDecoding.entries {entries : Array Handshake.CertificateEntry}
     {parsed : Array TLS13.X509.Certificate} (decoded : CertificateDecoding entries parsed) :

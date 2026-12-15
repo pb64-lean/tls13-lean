@@ -149,6 +149,7 @@ inductive Error where
   | badCertificate (message : String)
   | peerChainVerification (failure : TLS13.X509.Chain.Failure)
   | peerHostnameVerification (failure : TLS13.X509.Hostname.Failure)
+  | protocolVersion (message : String)
   | illegalParameter (message : String)
   | noApplicationProtocol
   | unsupportedExtension (extType : UInt16)
@@ -199,6 +200,7 @@ def render : Error → String
       s!"TLS bad_certificate: server trust verification failed: {failure}"
   | .peerHostnameVerification failure =>
       s!"TLS bad_certificate: server hostname verification failed: {failure}"
+  | .protocolVersion message => s!"TLS protocol_version: {message}"
   | .illegalParameter message => s!"TLS illegal_parameter: {message}"
   | .noApplicationProtocol =>
       "TLS no_application_protocol: server did not negotiate a required ALPN protocol"
@@ -224,6 +226,7 @@ def fatalAlertDescription? : Error → Option UInt8
   | .invalidCompatibilityChangeCipherSpec => some 10
   | .invalidAlertLevel _ => some 47
   | .badCertificate _ | .peerChainVerification _ | .peerHostnameVerification _ => some 42
+  | .protocolVersion _ => some 70
   | .illegalParameter _ => some 47
   | .noApplicationProtocol => some 120
   | .unsupportedExtension _ => some 110
@@ -250,7 +253,7 @@ update are still honored on the read side but no response is emitted. -/
 def maxSendingKeyUpdates : Nat := (2 ^ 48) - 1
 
 def maxConsecutiveKeyUpdates : Nat := 16
-def maxCompatibilityCCS : Nat := 2
+def maxCompatibilityCCS : Nat := Record.maxHandshakeControlRecords
 def maxUserCanceledAlerts : Nat := 4
 def maxConsecutiveEmptyRecords : Nat := 32
 
@@ -398,6 +401,7 @@ private def liftServerHandshake {α : Type} (phase : Phase)
     (result : Except Handshake.ServerHandshakeError α) : Except Error α :=
   result.mapError fun
     | .malformed reason => .handshakeCodec reason
+    | .protocolVersion reason => .protocolVersion reason
     | .illegalParameter reason => .illegalParameter reason
     | .unsupportedExtension extType => .unsupportedExtension extType
     | .unexpectedHandshake actual => .unexpectedHandshake phase actual
@@ -440,7 +444,7 @@ private def requireLeafPublicKey (state : State) :
 
 private def decodeCertificate (der : ByteArray) :
     Except Error TLS13.X509.Certificate :=
-  match TLS13.X509.Certificate.decode der with
+  match Identity.decodeCertificate der with
   | .ok certificate => pure certificate
   | .error message => throw (.badCertificate message)
 
@@ -562,16 +566,18 @@ private def bindTicket (offer : Handshake.ClientHelloConfig) (ticket : Resumptio
   guard (value.size == hash.length)
   (Handshake.encodePskIdentity ticket.ticket age value).toOption
 
-/-- Avoid disclosing a ticket to a different server. For authenticated
-connections the cached leaf must cover both the reference identity and
-the actual SNI sent on the wire (RFC 9846 §4.7.1). -/
+/-- Recheck cached credentials because a resumed handshake omits
+CertificateVerify. For authenticated connections the cached leaf must cover
+both the reference identity and the actual SNI sent on the wire (RFC 9846 §4.7.1). -/
 private def Config.ticketMatchesPeer (config : Config) (ticket : ResumptionTicket) : Bool :=
-  match config.peerAuth with
-  | none => true
-  | some policy =>
-    match ticket.peerCertificates[0]? with
-    | none => false
-    | some leaf =>
+  ticket.peerCertificates.all (·.tbsCertificate.version == .v3) &&
+  match ticket.peerCertificates[0]? with
+  | none => config.peerAuth.isNone
+  | some leaf =>
+    (match leaf.tbsCertificate.subjectPublicKeyInfo.key with
+    | .ed25519 key => HaclStar.Signature.admissibleEd25519Key key
+    | _ => true) &&
+    config.peerAuth.all fun policy =>
       (TLS13.X509.Hostname.verifyHostname policy.hostname leaf).isOk &&
         config.serverName.all fun sni =>
           sni == policy.hostname || (TLS13.X509.Hostname.verifyHostname sni leaf).isOk
@@ -897,7 +903,7 @@ def requestedAlgorithms (state : State) (request : Handshake.CertificateRequest)
     Array UInt16 := Id.run do
   let some identity := state.identity | return #[]
   let some leaf := identity.certificateChain[0]? | return #[]
-  let .ok parsed := TLS13.X509.Certificate.decode leaf | return #[]
+  let .ok parsed := Identity.decodeCertificate leaf | return #[]
   if request.matchesExtensions parsed.tbsCertificate.extensions then
     return request.signatureAlgorithms
   return #[]
@@ -1343,9 +1349,6 @@ def processHandshakeBuffer (state : State) :
       | (simp only [appendTranscript_buffered]
          exact hrest)
 
-private def validCompatibilityChangeCipherSpec (fragment : ByteArray) : Bool :=
-  fragment.size == 1 && fragment.get! 0 == 1
-
 private def emitCloseNotify (state : State) : Except Error (State × ByteArray) := do
   if state.localClosed then
     pure (state, ByteArray.empty)
@@ -1383,7 +1386,8 @@ private def processAlert (state : State) (fragment : ByteArray) (duringHandshake
       }, ByteArray.empty)
   else if level != 2 && description == 90 then
     -- user_canceled is informational and must be followed by close_notify.
-    if state.userCanceledAlerts ≥ maxUserCanceledAlerts then
+    if state.userCanceledAlerts ≥ maxUserCanceledAlerts ||
+        (duringHandshake && Record.handshakeControlLimitReached state.compatibilityCCS state.userCanceledAlerts) then
       throw (.unexpectedRecord state.phase .alert)
     pure ({ state with userCanceledAlerts := state.userCanceledAlerts + 1 }, ByteArray.empty)
   else
@@ -1451,8 +1455,10 @@ private def processRecord (state : State) (record : Record.RawRecord) :
           let (state, wireBytes) ← feedPlaintextHandshake state record.fragment
           pure (state, ByteArray.empty, wireBytes)
       | .changeCipherSpec =>
-          unless validCompatibilityChangeCipherSpec record.fragment && state.compatibilityCCS < maxCompatibilityCCS do
-            throw .invalidCompatibilityChangeCipherSpec
+          let valid := Record.validCompatibilityChangeCipherSpec record.fragment
+          unless valid && !Record.handshakeControlLimitReached state.compatibilityCCS state.userCanceledAlerts do
+            throw (if valid then .unexpectedRecord state.phase .changeCipherSpec
+              else .invalidCompatibilityChangeCipherSpec)
           pure ({ state with compatibilityCCS := state.compatibilityCCS + 1 }, ByteArray.empty, ByteArray.empty)
       | .alert =>
           unless state.handshakeBuffer.isEmpty || Record.isFatalAlert record.fragment do
@@ -1467,8 +1473,10 @@ private def processRecord (state : State) (record : Record.RawRecord) :
   | .waitingServerFinished =>
       match record.contentType with
       | .changeCipherSpec =>
-          unless validCompatibilityChangeCipherSpec record.fragment && state.compatibilityCCS < maxCompatibilityCCS do
-            throw .invalidCompatibilityChangeCipherSpec
+          let valid := Record.validCompatibilityChangeCipherSpec record.fragment
+          unless valid && !Record.handshakeControlLimitReached state.compatibilityCCS state.userCanceledAlerts do
+            throw (if valid then .unexpectedRecord state.phase .changeCipherSpec
+              else .invalidCompatibilityChangeCipherSpec)
           pure ({ state with compatibilityCCS := state.compatibilityCCS + 1 }, ByteArray.empty, ByteArray.empty)
       | .applicationData => processProtectedRecord state record
       | contentType => throw (.unexpectedRecord state.phase contentType)

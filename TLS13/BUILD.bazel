@@ -122,6 +122,7 @@ lean_assurance_test(
         "TLS13.KeySchedule.exporterFor_spec",
         "TLS13.X509.Chain.validate_authenticated_path",
         "TLS13.X509.Chain.ValidationEvidence.path_endpoints",
+        "TLS13.X509.Chain.ValidationEvidence.normalized_links",
         "TLS13.X509.Chain.ValidationEvidence.all_valid",
         "TLS13.X509.Chain.ValidationEvidence.constraints",
         "TLS13.X509.Hostname.verifyHostname_identity",

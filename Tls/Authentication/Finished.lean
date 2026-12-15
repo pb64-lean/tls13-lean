@@ -94,10 +94,10 @@ theorem Signing.ServerCall.finished_emission (call : Signing.ServerCall) :
     Nonempty (ServerFinishedEmission call) := by
   have success := call.completed
   unfold Server.completeClientHello at success
-  simp only [pure_bind] at success
   obtain ⟨⟨publicShare, sharedSecret⟩, exchange, success⟩ := Signing.bind_ok success
   unfold Server.completeCertificateFlight at success
   simp only [pure_bind] at success
+  obtain ⟨alpn, success⟩ := Signing.guard_ok success
   obtain ⟨spki, credential, success⟩ := Signing.bind_ok success
   obtain ⟨_, success⟩ := Signing.guard_ok success
   obtain ⟨scheme, schemeSelected, success⟩ := Signing.bind_ok success
@@ -160,6 +160,9 @@ theorem Signing.ServerCall.finished_emission (call : Signing.ServerCall) :
       signature
       exchange
       helloEncoded := Signing.server_liftHandshake_ok helloEncoded
+      alpnSatisfied := by
+        intro required
+        simpa [required, Signing.serverAlpn] using alpn
       extensionsEncoded := Signing.server_liftHandshake_ok extensionsEncoded
       requestEncoded
       certificateEncoded := Signing.server_liftHandshake_ok certificateEncoded

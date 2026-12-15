@@ -82,7 +82,7 @@ private def checkCandidate (candidate : Certificate) (isRoot : Bool)
     (path : Array Certificate) (nowNanos : Int) : Except String Unit := do
   checkValidity candidate nowNanos
   let some child := path.back? | throw "x509: internal error: empty chain when appending CA cert"
-  unless child.tbsCertificate.issuer.encoded == candidate.tbsCertificate.subject.encoded do
+  unless child.tbsCertificate.issuer.matchesKey candidate.tbsCertificate.subject.comparisonKey do
     throw "x509: issuer name does not match subject from issuing certificate"
   Names.check candidate path
   if !isRoot && !candidate.tbsCertificate.extensions.basicConstraints.any (·.value.ca) then
@@ -110,11 +110,11 @@ private def sanValue (certificate : Certificate) : Option ByteArray :=
   | none => none
   | some san => if san.value.rawValue.isEmpty then some san.encoded else some san.value.rawValue
 
-/-- Cross-signature loop identity is subject DER, public-key DER and SAN value,
+/-- Cross-signature loop identity is subject DN, public-key DER and SAN value,
 not full certificate identity. -/
 def alreadyInChain (candidate : Certificate) (path : Array Certificate) : Bool := Id.run do
   for certificate in path do
-    if candidate.tbsCertificate.subject.encoded == certificate.tbsCertificate.subject.encoded &&
+    if candidate.tbsCertificate.subject.matchesKey certificate.tbsCertificate.subject.comparisonKey &&
         candidate.tbsCertificate.subjectPublicKeyInfo.encoded == certificate.tbsCertificate.subjectPublicKeyInfo.encoded &&
         sanValue candidate == sanValue certificate then
       return true

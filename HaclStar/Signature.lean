@@ -25,10 +25,33 @@ namespace Signature
 opaque ecdsaP256Sha256
     (publicKey message r s : @& ByteArray) : Bool
 
-/-- Verify an RFC 8032 Ed25519 signature. -/
 @[extern "tls13_hacl_ed25519_verify"]
-opaque ed25519
+private opaque ed25519Native
     (publicKey message signature : @& ByteArray) : Bool
+
+/-- Check the canonical y coordinate and reject all points of order dividing
+eight. HACL* checks curve membership during verification. The sign bit can
+be ignored here since both encodings of x = 0 (y = ±1) are rejected.
+
+The order-four points have y = 0. An order-eight point doubles to one of
+these, so x² + y² = 0 by Edwards doubling. Substituting into
+y² - x² = 1 + d x² y² with d = -121665/121666 gives the final test. -/
+def admissibleEd25519Key (publicKey : ByteArray) : Bool :=
+  publicKey.size == 32 &&
+    let p := 2^255 - 19
+    let y := publicKey.data.foldr (fun byte acc => acc * 256 + byte.toNat) 0 % 2^255
+    let y2 := y * y % p
+    y < p && y != 0 && y2 != 1 &&
+      (2 * 121666 * y2) % p != (121666 + 121665 * y2 * y2) % p
+
+/-- Verify an RFC 8032 Ed25519 signature with a non-small-order public key. -/
+def ed25519 (publicKey message signature : ByteArray) : Bool :=
+  admissibleEd25519Key publicKey && ed25519Native publicKey message signature
+
+theorem ed25519_key {publicKey message signature : ByteArray}
+    (verified : ed25519 publicKey message signature = true) :
+    admissibleEd25519Key publicKey = true := by
+  exact (Bool.and_eq_true_iff.mp verified).1
 
 /-- Sign `message` with a 32-byte Ed25519 `privateKey` (RFC 8032). Returns the
 64-byte signature, or an empty `ByteArray` if `privateKey` is not 32 bytes. -/

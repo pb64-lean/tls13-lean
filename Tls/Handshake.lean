@@ -877,13 +877,14 @@ below takes it as a hypothesis. -/
 The string-returning codecs below retain their existing interface. -/
 inductive ServerHandshakeError where
   | malformed (reason : String)
+  | protocolVersion (reason : String)
   | illegalParameter (reason : String)
   | unsupportedExtension (extType : UInt16)
   | unexpectedHandshake (actual : UInt8)
   deriving Repr, BEq
 
 def ServerHandshakeError.render : ServerHandshakeError → String
-  | .malformed reason | .illegalParameter reason => reason
+  | .malformed reason | .protocolVersion reason | .illegalParameter reason => reason
   | .unsupportedExtension extType => s!"unsupported TLS extension {extType}"
   | .unexpectedHandshake actual => s!"unexpected handshake message {actual}"
 
@@ -1005,10 +1006,10 @@ def parseServerHelloDetailed (msg : Message) : Except ServerHandshakeError Serve
                                       cipherSuite, selectedGroup, keyExchange,
                                       extensions, encoded := msg.encoded }
                     else
-                      .error (.malformed
+                      .error (.illegalParameter
                         s!"ServerHello selected non-null legacy compression {compression}")
       else
-        .error (.malformed s!"ServerHello legacy_version must be 0x0303, got {legacyVersion}")
+        .error (.protocolVersion s!"ServerHello legacy_version must be 0x0303, got {legacyVersion}")
   else
     .error (.unexpectedHandshake msg.msgType)
 
@@ -1037,7 +1038,7 @@ structure HelloRetryRequest where
 abbrev HelloRetryRequestError := ServerHandshakeError
 
 namespace HelloRetryRequestError
-export ServerHandshakeError (malformed illegalParameter unsupportedExtension unexpectedHandshake)
+export ServerHandshakeError (malformed protocolVersion illegalParameter unsupportedExtension unexpectedHandshake)
 end HelloRetryRequestError
 
 /-- The HelloRetryRequest key_share extension body: a bare selected group.
@@ -1122,7 +1123,7 @@ def parseHelloRetryRequestDetailed (msg : Message) : Except HelloRetryRequestErr
           else
             .error (.illegalParameter "ServerHello random is not the HelloRetryRequest sentinel")
       else
-        .error (.illegalParameter s!"HelloRetryRequest legacy_version must be 0x0303, got {legacyVersion}")
+        .error (.protocolVersion s!"HelloRetryRequest legacy_version must be 0x0303, got {legacyVersion}")
   else
     .error (.unexpectedHandshake msg.msgType)
 

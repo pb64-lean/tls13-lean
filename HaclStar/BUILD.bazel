@@ -97,6 +97,7 @@ lean_assurance_test(
     module_prefixes = ["HaclStar"],
     policy_mode = "exact",
     principal_theorems = [
+        "HaclStar.Signature.ed25519_key",
         "HaclStar.ECDSA.validPoint_shape",
         "HaclStar.ECDSA.verifyHandshakeDigest_source",
         "HaclStar.ECDSA.signHandshakeDigest_width",
@@ -132,6 +133,7 @@ lean_assurance_test(
         "HaclStar.ConstantTime.stringEqual_iff",
     ],
     principal_theorem_types = {
+        "HaclStar.Signature.ed25519_key": "∀ {publicKey message signature : ByteArray}, HaclStar.Signature.ed25519 publicKey message signature = Bool.true → HaclStar.Signature.admissibleEd25519Key publicKey = Bool.true",
         "HaclStar.ECDSA.validPoint_shape": "∀ {curve : HaclStar.ECDSA.Curve} {point : ByteArray}, HaclStar.ECDSA.validPoint curve point = Bool.true → HaclStar.ECDSA.validPointShape curve point = Bool.true",
         "HaclStar.ECDSA.verifyHandshakeDigest_source": "∀ {curve : HaclStar.ECDSA.Curve} {point digest r s : ByteArray}, HaclStar.ECDSA.verifyHandshakeDigest curve point digest r s = Bool.true → HaclStar.ECDSA.validPointShape curve point = Bool.true ∧ HaclStar.ECDSA.validHandshakeDigest digest = Bool.true ∧ HaclStar.ECDSA.validScalar curve r = Bool.true ∧ HaclStar.ECDSA.validScalar curve s = Bool.true ∧ HaclStar.ECDSA.Native.verifyDigest curve.tag point digest r s = Bool.true",
         "HaclStar.ECDSA.signHandshakeDigest_width": "∀ {curve : HaclStar.ECDSA.Curve} {scalar digest nonce raw : ByteArray}, HaclStar.ECDSA.signHandshakeDigest curve scalar digest nonce = Option.some raw → raw.size = 2 * curve.scalarBytes",
@@ -202,7 +204,7 @@ lean_assurance_test(
         "HaclStar.Signature.ecdsaP256Sha256",
         "HaclStar.Signature.ed25519Sign",
         "HaclStar.Signature.ecdsaP256Sha256Sign",
-        "HaclStar.Signature.ed25519",
+        "HaclStar.Signature.ed25519Native",
     ],
     expected_implemented_by = {},
     expected_extern_declarations = {
@@ -240,7 +242,7 @@ lean_assurance_test(
         "HaclStar.Signature.ecdsaP256Sha256": "all:standard:tls13_hacl_p256_ecdsa_sha256_verify",
         "HaclStar.Signature.ed25519Sign": "all:standard:tls13_hacl_ed25519_sign",
         "HaclStar.Signature.ecdsaP256Sha256Sign": "all:standard:tls13_hacl_p256_ecdsa_sha256_sign",
-        "HaclStar.Signature.ed25519": "all:standard:tls13_hacl_ed25519_verify",
+        "HaclStar.Signature.ed25519Native": "all:standard:tls13_hacl_ed25519_verify",
     },
     expected_native_targets = TLS13_LEAN_NATIVE_TARGETS,
     deps = [":haclstar", ":model"],

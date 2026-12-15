@@ -230,6 +230,7 @@ theorem completeClientHello_application_key_source {state next : State}
   unfold completeClientHello completeCertificateFlight at completed
   simp only [pure_bind] at completed
   obtain ⟨⟨publicShare, shared⟩, exchanged, completed⟩ := bind_ok completed
+  obtain ⟨_, completed⟩ := guard_ok completed
   obtain ⟨_, _, completed⟩ := bind_ok completed
   obtain ⟨_, completed⟩ := guard_ok completed
   obtain ⟨_, _, completed⟩ := bind_ok completed
@@ -272,6 +273,7 @@ theorem completeClientHello_clears_ephemerals {state next : State}
   unfold completeClientHello completeCertificateFlight at completed
   simp only [pure_bind] at completed
   obtain ⟨⟨publicShare, shared⟩, exchanged, completed⟩ := bind_ok completed
+  obtain ⟨_, completed⟩ := guard_ok completed
   obtain ⟨_, _, completed⟩ := bind_ok completed
   obtain ⟨_, completed⟩ := guard_ok completed
   obtain ⟨_, _, completed⟩ := bind_ok completed
@@ -336,6 +338,7 @@ theorem completeResumedClientHello_receiving_key_source {state next : State}
         state.suite = .ok keys := by
   unfold completeResumedClientHello at completed
   simp only [pure_bind] at completed
+  obtain ⟨_, completed⟩ := guard_ok completed
   obtain ⟨_, completed⟩ := guard_ok completed
   obtain ⟨_, completed⟩ := guard_ok completed
   obtain ⟨serverHello, _, completed⟩ := bind_ok completed

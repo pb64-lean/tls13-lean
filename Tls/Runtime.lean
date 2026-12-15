@@ -70,6 +70,8 @@ structure ServerAcceptConfig where
   identity : Identity
   compatProfile : CompatProfile := .strict
   alpnProtocols : List String := []
+  /-- Require a matching offer. An empty server list causes alert 120. -/
+  requireAlpn : Bool := false
   cipherSuites : List CipherSuite := CipherSuite.all
   hasAesGcmHardware : Bool := false
   enableP256 : Bool := true
@@ -530,6 +532,7 @@ def accept (transport : Transport)
       mlkemEntropy := ← if selected.enableMLKEM then
         some <$> HaclStar.Random.sampleMLKEMCoins else pure none
       alpnProtocols := selected.alpnProtocols
+      requireAlpn := selected.requireAlpn
       clientAuth := selected.clientAuth
       cipherSuites := selected.cipherSuites
       hasAesGcmHardware := selected.hasAesGcmHardware

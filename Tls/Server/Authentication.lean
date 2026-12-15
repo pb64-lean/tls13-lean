@@ -285,7 +285,7 @@ private theorem processAlert_view {state next : State} {fragment wire : ByteArra
     · cases h
     · cases h; rfl
   · split at h
-    · have h := Server.guard_lt_ok h
+    · obtain ⟨_, h⟩ := Server.if_throw_ok h
       cases h; rfl
     · cases h
 
@@ -301,7 +301,7 @@ private theorem processAlert_read {state next : State} {fragment wire : ByteArra
     · cases h
     · cases h; rfl
   · split at h
-    · have h := Server.guard_lt_ok h
+    · obtain ⟨_, h⟩ := Server.if_throw_ok h
       cases h; rfl
     · cases h
 
@@ -432,7 +432,7 @@ private theorem processRecord_history {state next : State}
           exact History.single (.unchanged (processAlert_view hp).symm
             (processAlert_read hp).symm))
        | (obtain ⟨_, h⟩ := Server.unless_ok h
-          have h := Server.guard_lt_ok h
+          obtain ⟨_, h⟩ := Server.if_throw_ok h
           cases h
           exact History.single (.unchanged rfl rfl)))
 
@@ -1260,7 +1260,7 @@ private theorem processRecord_deliveries {config : Config}
        first
        | (obtain ⟨⟨_, _⟩, _, h⟩ := bind_ok h; cases h; exact ⟨[], by simp [recordDeliverySources, *], rfl⟩)
        | (obtain ⟨_, h⟩ := Server.unless_ok h
-          have h := Server.guard_lt_ok h
+          obtain ⟨_, h⟩ := Server.if_throw_ok h
           cases h; exact ⟨[], by simp [recordDeliverySources, *], rfl⟩))
 
 private theorem processRecords_deliveries {config : Config} {records : List Record.RawRecord} :

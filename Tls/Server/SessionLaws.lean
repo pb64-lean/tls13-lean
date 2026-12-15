@@ -91,8 +91,7 @@ theorem acceptedHello_source {state next : State} {message : Handshake.Message} 
       · simp only [pure_bind] at accepted
         split at accepted
         · cases accepted
-        · obtain ⟨_, _, accepted⟩ := bind_ok accepted
-          split at accepted
+        · split at accepted
           · rename_i suite chosen
             obtain ⟨group, _, accepted⟩ := bind_ok accepted
             split at accepted
@@ -102,8 +101,7 @@ theorem acceptedHello_source {state next : State} {message : Handshake.Message} 
     · simp only [pure_bind] at accepted
       split at accepted
       · cases accepted
-      · obtain ⟨_, _, accepted⟩ := bind_ok accepted
-        split at accepted
+      · split at accepted
         · rename_i suite chosen
           obtain ⟨group, _, accepted⟩ := bind_ok accepted
           split at accepted
@@ -426,7 +424,7 @@ theorem requestedTicketConfig_source {config : SessionTicket.Config} {requested 
     · cases opened
 
 /-- This statement retains the actual CertificateVerify parser, transcript
-content, receiving scheme, pending leaf and native-verifier result. Parsing
+content, receiving scheme, pending leaf, SPKI restrictions and verifier result. Parsing
 alone never suffices for the executable possession transition. -/
 theorem acceptRequestedCertificate_possession {state next : State} {message : Handshake.Message}
     (accepted : acceptRequestedCertificate state message = .ok next)
@@ -438,6 +436,7 @@ theorem acceptRequestedCertificate_possession {state next : State} {message : Ha
         (state.suite.hash.digest state.transcript) state.suite.hash = .ok content ∧
       PeerCertificate.tls13Prepared scheme content = some prepared ∧
       state.pendingPeerLeaf = some leaf ∧
+      PeerCertificate.requestSPKICompatible leaf.tbsCertificate.subjectPublicKeyInfo = true ∧
       PeerCertificate.verifyPrepared scheme leaf.tbsCertificate.subjectPublicKeyInfo.key
         prepared verify.signature state.allowWeakRSA state.compatProfile = true ∧
       next.requestedCertificateVerified = true ∧ next.peerIdentity = state.peerIdentity := by
@@ -455,9 +454,10 @@ theorem acceptRequestedCertificate_possession {state next : State} {message : Ha
           split at accepted
           · rename_i leaf pending
             obtain ⟨verified, accepted⟩ := guard_ok accepted
+            obtain ⟨compatible, verified⟩ := Bool.and_eq_true_iff.mp verified
             cases accepted
             exact ⟨verify, scheme, content, prepared, leaf, requested_handshake_ok parsed, selected,
-              preparedContent, preparedHash, pending, verified, rfl, rfl⟩
+              preparedContent, preparedHash, pending, compatible, verified, rfl, rfl⟩
           · cases accepted
         · cases accepted
       · cases accepted
@@ -503,15 +503,35 @@ theorem completeCertificateFlight_frame {state next : State} {hello : Handshake.
   repeat' first | (split at completed) | (cases completed)
   all_goals exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
+private theorem completeResumedClientHello_fields {state next : State} {hello : Handshake.ClientHello}
+    {group : Handshake.NamedGroup} {transcriptPrefix serverPublic shared wire : ByteArray}
+    {selection : SessionTicket.Selection}
+    (completed : completeResumedClientHello state hello group transcriptPrefix serverPublic shared selection =
+      .ok (next, wire)) :
+    CompletedHelloFrame state next ∧ next.writeKeys?.isSome = true ∧
+      next.resumed = true ∧ next.selectedIdentity = some selection.index ∧
+      next.signatureSchemeSelected = none ∧ next.signingEntropy = {} := by
+  unfold completeResumedClientHello at completed
+  simp only [pure_bind] at completed
+  iterate 3 obtain ⟨_, completed⟩ := guard_ok completed
+  iterate 7 obtain ⟨_, _, completed⟩ := bind_ok completed
+  obtain ⟨⟨_, _⟩, _, completed⟩ := bind_ok completed
+  obtain ⟨_, _, completed⟩ := bind_ok completed
+  split at completed
+  · obtain ⟨_, _, completed⟩ := bind_ok completed
+    obtain ⟨⟨_, _⟩, _, completed⟩ := bind_ok completed
+    cases completed
+    exact ⟨by simp only [CompletedHelloFrame, and_self], rfl, rfl, rfl, rfl, rfl⟩
+  · obtain ⟨⟨_, _⟩, _, completed⟩ := bind_ok completed
+    cases completed
+    exact ⟨by simp only [CompletedHelloFrame, and_self], rfl, rfl, rfl, rfl, rfl⟩
+
 theorem completeResumedClientHello_frame {state next : State} {hello : Handshake.ClientHello}
     {group : Handshake.NamedGroup} {transcriptPrefix serverPublic shared wire : ByteArray}
     {selection : SessionTicket.Selection}
     (completed : completeResumedClientHello state hello group transcriptPrefix serverPublic shared selection =
       .ok (next, wire)) : CompletedHelloFrame state next := by
-  unfold completeResumedClientHello at completed
-  simp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at completed
-  repeat' first | (split at completed) | (cases completed)
-  all_goals exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  exact (completeResumedClientHello_fields completed).1
 
 theorem completeClientHello_frame_shared {state next : State} {hello : Handshake.ClientHello}
     {group : Handshake.NamedGroup} {transcriptPrefix wire : ByteArray}
@@ -563,10 +583,7 @@ theorem completeResumedClientHello_identity {state next : State} {hello : Handsh
       .ok (next, wire)) :
     next.resumed = true ∧ next.selectedIdentity = some selection.index ∧
       next.signatureSchemeSelected = none ∧ next.signingEntropy = {} := by
-  unfold completeResumedClientHello at completed
-  simp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at completed
-  repeat' first | (split at completed) | (cases completed)
-  all_goals exact ⟨rfl, rfl, rfl, rfl⟩
+  exact (completeResumedClientHello_fields completed).2.2
 
 /-- Concrete derivation and publication evidence for a resumed server flight.
 The application write epoch is the result of the actual ticket seal; its initial
@@ -638,6 +655,7 @@ theorem completeResumedClientHello_keySchedule {state next : State} {hello : Han
     Nonempty (ResumedKeySchedule state next hello group transcriptPrefix selection serverPublic shared) := by
   unfold completeResumedClientHello at completed
   simp only [pure_bind] at completed
+  obtain ⟨_, completed⟩ := guard_ok completed
   obtain ⟨_, completed⟩ := guard_ok completed
   obtain ⟨_, completed⟩ := guard_ok completed
   obtain ⟨serverHello, encodedHello, completed⟩ := bind_ok completed

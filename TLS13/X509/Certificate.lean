@@ -7,6 +7,7 @@ public import TLS13.X509.PeerNames
 public import TLS13.X509.PeerPolicies
 public import HaclStar.ECDSA
 import all TLS13.X509.OID
+import Std.Data.HashSet.Basic
 
 set_option backward.do.legacy true
 
@@ -25,7 +26,6 @@ namespace X509
 
 namespace OID
 
-def commonName : OID := { arcs := #[2, 5, 4, 3] }
 def subjectKeyIdentifier : OID := { arcs := #[2, 5, 29, 14] }
 def keyUsage : OID := { arcs := #[2, 5, 29, 15] }
 def subjectAltName : OID := { arcs := #[2, 5, 29, 17] }
@@ -83,33 +83,6 @@ structure BitString where
   unusedBits : Nat
   deriving BEq, Inhabited
 
-/-- One AttributeTypeAndValue from an X.500 Name. `value` retains the exact
-typed DER value; `text` is populated for supported string encodings. -/
-structure NameAttribute where
-  oid : OID
-  value : DER.TLV
-  text : Option String
-  deriving BEq, Inhabited
-
-
-/-- Raw Go Name string bytes for application identity. T61String is deliberately
-not UTF-8 normalized before policy lookup or parent-user construction. -/
-def NameAttribute.peerTextBytes (attr : NameAttribute) : ByteArray :=
-  if attr.value.tag == {tagClass := .universal, constructed := false, number := 20} then
-    attr.value.contents
-  else attr.text.map String.toUTF8 |>.getD .empty
-
-structure RelativeDistinguishedName where
-  attributes : Array NameAttribute
-  deriving BEq, Inhabited
-
-/-- Parsed Name plus the load-bearing byte-exact Name SEQUENCE. -/
-structure Name where
-  encoded : ByteArray
-  rdns : Array RelativeDistinguishedName
-  commonNames : Array String
-  deriving BEq, Inhabited
-
 structure Validity where
   notBefore : Timestamp
   notAfter : Timestamp
@@ -144,6 +117,7 @@ structure SubjectAltName where
   emailAddresses : Array String := #[]
   uris : Array String := #[]
   rawValue : ByteArray := .empty
+  directoryNames : Array Name := #[]
   deriving BEq, Inhabited
 
 structure BasicConstraints where
@@ -220,7 +194,7 @@ namespace Certificate
 
 /-- Self-issued is a name comparison, independent of who signed the certificate. -/
 def isSelfIssued (certificate : Certificate) : Bool :=
-  certificate.tbsCertificate.subject.encoded == certificate.tbsCertificate.issuer.encoded
+  certificate.tbsCertificate.subject.matchesKey certificate.tbsCertificate.issuer.comparisonKey
 
 /-- Generous RSA input bound: up to an 8192-bit modulus plus a sign octet. -/
 def maxRsaModulusOctets : Nat := 1025
@@ -255,17 +229,26 @@ private def checkIntegerEncoding (value : DER.TLV) (context : String) :
     if first == 0xff && second ≥ 0x80 then
       throw s!"{context} INTEGER has redundant negative sign padding"
 
-private def parseNonnegativeInteger (value : DER.TLV) (context : String)
-    (maxOctets : Nat) : Except String Nat := do
+private def checkNonnegativeInteger (value : DER.TLV) (context : String)
+    (maxOctets : Nat) : Except String Unit := do
   checkIntegerEncoding value context
   if value.contents.size > maxOctets then
     throw s!"{context} INTEGER exceeds {maxOctets} octets"
   if value.contents.get! 0 ≥ 0x80 then
     throw s!"{context} INTEGER is negative"
+
+private def parseNonnegativeInteger (value : DER.TLV) (context : String)
+    (maxOctets : Nat) : Except String Nat := do
+  checkNonnegativeInteger value context maxOctets
   let mut result := 0
   for octet in value.contents do
     result := (result <<< 8) ||| octet.toNat
   pure result
+
+/-- A 160-bit serial may need an extra sign byte. DER minimality rules
+exclude redundant sign padding. Both profiles check width before conversion. -/
+private def parseSerial (value : DER.TLV) (context : String) : Except String Nat :=
+  parseNonnegativeInteger value context (if value.contents[0]? == some 0 then 21 else 20)
 
 private def parseBitStringContents (contents : ByteArray) (context : String) :
     Except String BitString := do
@@ -300,80 +283,6 @@ private def parseNull (value : DER.TLV) (context : String) : Except String Unit 
   unless value.contents.isEmpty do
     throw s!"{context} NULL must have empty contents"
 
-private def decodeAscii (bytes : ByteArray) (context : String) : Except String String := do
-  for octet in bytes do
-    if octet > 0x7f then
-      throw s!"{context} is not IA5/ASCII"
-  pure (String.fromUTF8! bytes)
-
-private def isPrintableStringOctet (octet : UInt8) : Bool :=
-  (octet ≥ 0x41 && octet ≤ 0x5a) ||
-  (octet ≥ 0x61 && octet ≤ 0x7a) ||
-  (octet ≥ 0x30 && octet ≤ 0x39) ||
-  octet == 0x20 || octet == 0x27 || octet == 0x28 || octet == 0x29 ||
-  octet == 0x2b || octet == 0x2c || octet == 0x2d || octet == 0x2e ||
-  octet == 0x2f || octet == 0x3a || octet == 0x3d || octet == 0x3f
-
-private def decodePrintableString (bytes : ByteArray) : Except String String := do
-  for octet in bytes do
-    unless isPrintableStringOctet octet do
-      throw "Name PrintableString contains a forbidden character"
-  pure (String.fromUTF8! bytes)
-
-private def validUnicodeScalar (codepoint : Nat) : Bool :=
-  codepoint ≤ 0x10ffff && !(codepoint ≥ 0xd800 && codepoint ≤ 0xdfff)
-
-private def decodeBmpString (bytes : ByteArray) : Except String String := do
-  if bytes.size % 2 != 0 then
-    throw "Name BMPString has odd length"
-  let mut result := ""
-  for index in [0:bytes.size / 2] do
-    let offset := index * 2
-    let codepoint := (bytes.get! offset).toNat <<< 8 ||| (bytes.get! (offset + 1)).toNat
-    unless validUnicodeScalar codepoint do
-      throw "Name BMPString contains an invalid Unicode scalar"
-    result := result.push (Char.ofNat codepoint)
-  pure result
-
-private def decodeUniversalString (bytes : ByteArray) : Except String String := do
-  if bytes.size % 4 != 0 then
-    throw "Name UniversalString length is not a multiple of four"
-  let mut result := ""
-  for index in [0:bytes.size / 4] do
-    let offset := index * 4
-    let codepoint :=
-      (bytes.get! offset).toNat <<< 24 |||
-      (bytes.get! (offset + 1)).toNat <<< 16 |||
-      (bytes.get! (offset + 2)).toNat <<< 8 |||
-      (bytes.get! (offset + 3)).toNat
-    unless validUnicodeScalar codepoint do
-      throw "Name UniversalString contains an invalid Unicode scalar"
-    result := result.push (Char.ofNat codepoint)
-  pure result
-
-private def decodeNameText (value : DER.TLV) : Except String (Option String) := do
-  if value.tag.tagClass != .universal || value.tag.constructed then
-    return none
-  match value.tag.number with
-  | 12 =>
-    let some text := String.fromUTF8? value.contents
-      | throw "Name UTF8String contains malformed UTF-8"
-    pure (some text)
-  | 19 => pure (some (← decodePrintableString value.contents))
-  | 22 => pure (some (← decodeAscii value.contents "Name IA5String"))
-  | 28 => pure (some (← decodeUniversalString value.contents))
-  | 30 => pure (some (← decodeBmpString value.contents))
-  | _ => pure none
-
-private def byteArrayLess (left right : ByteArray) : Bool := Id.run do
-  let common := min left.size right.size
-  for index in [0:common] do
-    let a := left.get! index
-    let b := right.get! index
-    if a < b then return true
-    if a > b then return false
-  return left.size < right.size
-
 private def parseAlgorithmIdentifier (value : DER.TLV) :
     Except String AlgorithmIdentifier := do
   value.requireTag DER.Tag.sequence "AlgorithmIdentifier"
@@ -405,55 +314,6 @@ private def validateSignatureAlgorithm (algorithm : AlgorithmIdentifier) :
     | some parameters =>
       parseNull parameters "RSA PKCS#1 v1.5 signature parameters"
     | none => pure ()
-
-private def parseNameAttribute (value : DER.TLV) : Except String NameAttribute := do
-  value.requireTag DER.Tag.sequence "AttributeTypeAndValue"
-  let (oidValue, reader) ← value.reader.readTLV
-  let oid ← oidValue.asOID
-  let (attributeValue, reader) ← reader.readTLV
-  reader.requireEnd "AttributeTypeAndValue"
-  let text ← decodeNameText attributeValue
-  pure { oid, value := attributeValue, text }
-
-private def parseName (value : DER.TLV) : Except String Name := do
-  value.requireTag DER.Tag.sequence "Name"
-  let mut reader := value.reader
-  let mut rdns := #[]
-  let mut commonNames := #[]
-  while !reader.atEnd do
-    let (rdnValue, next) ← reader.readTLV
-    rdnValue.requireTag DER.Tag.set "RelativeDistinguishedName"
-    let mut attributeReader := rdnValue.reader
-    if attributeReader.atEnd then
-      throw "RelativeDistinguishedName SET must not be empty"
-    let mut attributes := #[]
-    let mut previousEncoding : Option ByteArray := none
-    while !attributeReader.atEnd do
-      let (attributeValue, nextAttribute) ← attributeReader.readTLV
-      match previousEncoding with
-      | some previous =>
-        if byteArrayLess attributeValue.encoded previous then
-          throw "RelativeDistinguishedName SET is not in DER lexicographic order"
-      | none => pure ()
-      let parsedAttribute ← parseNameAttribute attributeValue
-      if parsedAttribute.oid == OID.commonName then
-        let tag := parsedAttribute.value.tag
-        unless tag.tagClass == .universal && !tag.constructed &&
-            (tag.number == 12 || tag.number == 19 || tag.number == 20 ||
-              tag.number == 28 || tag.number == 30) do
-          throw "commonName must use a DirectoryString encoding"
-        let some text := parsedAttribute.text
-          | throw "commonName uses an unsupported DirectoryString encoding"
-        -- Existing CA names can exceed the DirectoryString issuance limit.
-        -- Preserve their full value and exact DER for issuer matching.
-        if text.isEmpty then throw "commonName must not be empty"
-        commonNames := commonNames.push text
-      attributes := attributes.push parsedAttribute
-      previousEncoding := some attributeValue.encoded
-      attributeReader := nextAttribute
-    rdns := rdns.push { attributes }
-    reader := next
-  pure { encoded := value.encoded, rdns, commonNames }
 
 private def parseValidity (value : DER.TLV) : Except String Validity := do
   value.requireTag DER.Tag.sequence "Validity"
@@ -561,6 +421,7 @@ private def parseSubjectAltName (extension : RawExtension) :
   let mut ipAddresses := #[]
   let mut emailAddresses := #[]
   let mut uris := #[]
+  let mut directoryNames := #[]
   while !reader.atEnd do
     let (generalName, next) ← reader.readTLV
     unless generalName.tag.tagClass == .contextSpecific && generalName.tag.number ≤ 8 do
@@ -570,14 +431,18 @@ private def parseSubjectAltName (extension : RawExtension) :
         generalName.tag.number == 4 || generalName.tag.number == 5
     unless generalName.tag.constructed == shouldBeConstructed do
       throw "subjectAltName GeneralName has the wrong primitive/constructed form"
-    if generalName.tag.constructed then
+    if generalName.tag.number == 4 then
+      let directory ← Name.decode generalName.contents
+      if directory.rdns.isEmpty then throw "subjectAltName directoryName must not be empty"
+      directoryNames := directoryNames.push directory
+    else if generalName.tag.constructed then
       -- Even choices that are not interpreted still have to contain DER, not
       -- an opaque BER island hidden inside the surrounding certificate.
       let _ ← DER.decodeAll generalName.contents
     if generalName.tag.number == 2 then
       if generalName.contents.isEmpty then
         throw "subjectAltName dNSName must not be empty"
-      let dnsName ← decodeAscii generalName.contents "subjectAltName dNSName"
+      let dnsName ← Name.decodeAscii generalName.contents "subjectAltName dNSName"
       if generalName.contents.foldl (fun found octet => found || octet == 0) false then
         throw "subjectAltName dNSName contains NUL"
       unless PeerNames.domainValid dnsName do throw "x509: SAN dNSName is malformed"
@@ -589,7 +454,7 @@ private def parseSubjectAltName (extension : RawExtension) :
     else if generalName.tag.number == 1 || generalName.tag.number == 6 then
       if generalName.contents.isEmpty then
         throw "subjectAltName IA5String GeneralName must not be empty"
-      let text ← decodeAscii generalName.contents "subjectAltName IA5String GeneralName"
+      let text ← Name.decodeAscii generalName.contents "subjectAltName IA5String GeneralName"
       if generalName.tag.number == 1 then
         let some mailbox := PeerNames.mailbox? text | throw "x509: SAN rfc822Name is malformed"
         unless PeerNames.domainValid mailbox.domain do throw "x509: SAN rfc822Name is malformed"
@@ -605,7 +470,7 @@ private def parseSubjectAltName (extension : RawExtension) :
     reader := next
   pure {
     critical := extension.critical
-    value := { dnsNames, ipAddresses, emailAddresses, uris, rawValue := extension.valueDER }
+    value := { dnsNames, ipAddresses, emailAddresses, uris, directoryNames, rawValue := extension.valueDER }
     encoded := extension.encoded
   }
 
@@ -750,7 +615,7 @@ private def parsePathExtension (result : Extensions) (extension : RawExtension) 
     let san ← parseSubjectAltName extension
     let names := san.value
     let unsupported := names.dnsNames.isEmpty && names.ipAddresses.isEmpty &&
-      names.emailAddresses.isEmpty && names.uris.isEmpty
+      names.emailAddresses.isEmpty && names.uris.isEmpty && names.directoryNames.isEmpty
     return {result with
       subjectAltName := some san
       unhandled := if unsupported then unhandled else result.unhandled}
@@ -782,13 +647,16 @@ private def parseExtensions (value : DER.TLV) : Except String Extensions := do
   if reader.atEnd then
     throw "Extensions SEQUENCE must not be empty"
   let mut result : Extensions := {}
+  let mut seen : Std.HashSet (Array Nat) := {}
   while !reader.atEnd do
     if result.peerRaw.size ≥ maxExtensions then
       throw s!"certificate contains more than {maxExtensions} extensions"
     let (extensionValue, next) ← reader.readTLV
     let extension ← parseRawExtension extensionValue
-    if result.peerRaw.any (fun prior => prior.oid == extension.oid) then
+    let (duplicate, updated) := seen.containsThenInsert extension.oid.arcs
+    if duplicate then
       throw s!"duplicate X.509 extension {extension.oid}"
+    seen := updated
     result := {result with peerRaw := result.peerRaw.push extension}
     if extension.oid == OID.basicConstraints then
       result := { result with basicConstraints := some (← parseBasicConstraints extension) }
@@ -835,23 +703,20 @@ private def parseTBSCertificate (value : DER.TLV) : Except String TBSCertificate
   value.requireTag DER.Tag.sequence "TBSCertificate"
   let (first, afterFirst) ← value.reader.readTLV
   let (version, current, afterSerial) ← readVersionAndSerial first afterFirst
-  -- A positive 160-bit magnitude needs one extra sign byte when its top
-  -- bit is set. checkIntegerEncoding rejects redundant zero padding.
-  let serialNumber ← parseNonnegativeInteger current "CertificateSerialNumber"
-    (if current.contents[0]? == some 0 then 21 else 20)
+  let serialNumber ← parseSerial current "CertificateSerialNumber"
   if serialNumber == 0 then
     throw "CertificateSerialNumber must be positive"
 
   let (signatureValue, afterSignature) ← afterSerial.readTLV
   let signatureAlgorithm ← parseAlgorithmIdentifier signatureValue
   let (issuerValue, afterIssuer) ← afterSignature.readTLV
-  let issuer ← parseName issuerValue
+  let issuer ← Name.ofTLV issuerValue
   if issuer.rdns.isEmpty then
     throw "certificate issuer Name must not be empty"
   let (validityValue, afterValidity) ← afterIssuer.readTLV
   let validity ← parseValidity validityValue
   let (subjectValue, afterSubject) ← afterValidity.readTLV
-  let subject ← parseName subjectValue
+  let subject ← Name.ofTLV subjectValue
   let (spkiValue, afterSPKI) ← afterSubject.readTLV
   let subjectPublicKeyInfo ← parseSubjectPublicKeyInfo spkiValue
 
@@ -932,69 +797,6 @@ def decode (bytes : ByteArray) : Except String Certificate := do
     signature
   }
 
-/-- Parse names as the receiving X.509 parser does: empty/long common names,
-empty RDNs, and source-order sets are permitted. Every attribute is a supported
-ASN.1 string, irrespective of its OID. The original TLV remains retained. -/
-private def parsePeerName (value : DER.TLV) : Except String Name := do
-  value.requireTag DER.Tag.sequence "Name"
-  let mut reader := value.reader
-  let mut rdns := #[]
-  let mut commonNames := #[]
-  while !reader.atEnd do
-    let (rdn, next) ← reader.readTLV
-    rdn.requireTag DER.Tag.set "RelativeDistinguishedName"
-    let mut cursor := rdn.reader
-    let mut attributes := #[]
-    while !cursor.atEnd do
-      let (attributeValue, rest) ← cursor.readTLV
-      attributeValue.requireTag DER.Tag.sequence "AttributeTypeAndValue"
-      let (oidValue, fields) ← attributeValue.reader.readTLV
-      let oid ← oidValue.asOID
-      let (textValue, _) ← fields.readTLV
-      unless textValue.tag.tagClass == .universal && !textValue.tag.constructed do
-        throw "unsupported Name string type"
-      let text ← match textValue.tag.number with
-        | 20 => pure (PeerNames.decodeUTF8Replacing textValue.contents)
-        | 19 => do
-          for octet in textValue.contents do
-            unless isPrintableStringOctet octet || octet == 42 || octet == 38 do
-              throw "invalid PrintableString"
-          pure (String.fromUTF8! textValue.contents)
-        | 18 => do
-          for octet in textValue.contents do
-            unless (octet ≥ 48 && octet ≤ 57) || octet == 32 do
-              throw "invalid NumericString"
-          pure (String.fromUTF8! textValue.contents)
-        | 30 => do
-          let bytes := textValue.contents
-          unless bytes.size % 2 == 0 do throw "invalid BMPString"
-          let length := if bytes.size ≥ 2 && bytes.get! (bytes.size-1) == 0 &&
-              bytes.get! (bytes.size-2) == 0 then bytes.size-2 else bytes.size
-          let mut output := ""
-          let mut index := 0
-          while index < length do
-            let unit := (bytes.get! index).toNat * 256 + (bytes.get! (index+1)).toNat
-            index := index + 2
-            if unit ≥ 0xd800 && unit ≤ 0xdbff && index < length then
-              let nextUnit := (bytes.get! index).toNat * 256 + (bytes.get! (index+1)).toNat
-              if nextUnit ≥ 0xdc00 && nextUnit ≤ 0xdfff then
-                output := output.push (Char.ofNat (0x10000 + (unit-0xd800)*1024 + nextUnit-0xdc00))
-                index := index + 2
-              else output := output.push '�'
-            else if unit ≥ 0xd800 && unit ≤ 0xdfff then output := output.push '�'
-            else output := output.push (Char.ofNat unit)
-          pure output
-        | 12 | 22 => do
-          let some text ← decodeNameText textValue | throw "invalid Name string"
-          pure text
-        | _ => throw "unsupported Name string type"
-      if oid == OID.commonName then commonNames := commonNames.push text
-      attributes := attributes.push {oid, value := textValue, text := some text}
-      cursor := rest
-    rdns := rdns.push {attributes}
-    reader := next
-  pure {encoded := value.encoded, rdns, commonNames}
-
 /-- ASN.1 BIT STRING.RightAlign, retaining non-octet-aligned encodings accepted
 by the receiving certificate parser. -/
 private def rightAlign (bits : BitString) : ByteArray := Id.run do
@@ -1012,7 +814,7 @@ private def parsePeerRSA (bytes : ByteArray) : Except String RSAPublicKey := do
   value.requireTag DER.Tag.sequence "RSAPublicKey"
   let (n, reader) ← value.reader.readTLV
   let (e, _) ← reader.readTLV
-  let modulus ← parseNonnegativeInteger n "RSA modulus" bytes.size
+  let modulus ← parseNonnegativeInteger n "RSA modulus" maxRsaModulusOctets
   let exponent ← parseNonnegativeInteger e "RSA public exponent" 8
   unless modulus > 0 && exponent > 0 && exponent ≤ 0x7fffffffffffffff do
     throw "RSA modulus/exponent must be positive; exponent must fit a signed machine word"
@@ -1048,6 +850,15 @@ private def validatePeerCRL (extension : RawExtension) : Except String Unit := d
           cursor := next
     reader := next
 
+/-- DSA is retained only as an unsupported non-leaf key. Check positive
+integers directly in DER, without building arbitrary-precision numbers.
+Allow a sign byte on 3072-bit parameters and a 256-bit subgroup order. -/
+private def checkDSAInteger (value : DER.TLV) (context : String) (width : Nat) :
+    Except String Unit := do
+  let padded := value.contents[0]? == some 0
+  checkNonnegativeInteger value context (if padded then width + 1 else width)
+  if padded && value.contents.size == 1 then throw "nonpositive DSA parameter"
+
 private def parsePeerSPKI (value : DER.TLV) : Except String SubjectPublicKeyInfo := do
   value.requireTag DER.Tag.sequence "SubjectPublicKeyInfo"
   let (algorithmValue, reader) ← value.reader.readTLV
@@ -1075,16 +886,15 @@ private def parsePeerSPKI (value : DER.TLV) : Except String SubjectPublicKeyInfo
       pure (.ed25519 keyBytes)
     else if algorithm.oid == {arcs := #[1,2,840,10040,4,1]} then do
       let (yValue, _) ← ({bytes := keyBytes} : DER.Reader).readTLV
-      let y ← parseNonnegativeInteger yValue "DSA public key" keyBytes.size
+      checkDSAInteger yValue "DSA public key" 384
       let some params := algorithm.parameters | throw "missing DSA parameters"
       params.requireTag DER.Tag.sequence "DSA parameters"
       let (pValue, r) ← params.reader.readTLV
       let (qValue, r) ← r.readTLV
       let (gValue, _) ← r.readTLV
-      let p ← parseNonnegativeInteger pValue "DSA p" params.contents.size
-      let q ← parseNonnegativeInteger qValue "DSA q" params.contents.size
-      let g ← parseNonnegativeInteger gValue "DSA g" params.contents.size
-      unless y > 0 && p > 0 && q > 0 && g > 0 do throw "nonpositive DSA parameter"
+      checkDSAInteger pValue "DSA p" 384
+      checkDSAInteger qValue "DSA q" 32
+      checkDSAInteger gValue "DSA g" 384
       pure .unsupported
     else pure .unsupported
   pure {encoded := value.encoded, algorithm, key}
@@ -1122,11 +932,16 @@ private def parsePeerExtensions (value : DER.TLV) : Except String Extensions := 
   value.requireTag DER.Tag.sequence "Extensions"
   let mut reader := value.reader
   let mut result : Extensions := {}
+  let mut seen : Std.HashSet (Array Nat) := {}
   while !reader.atEnd do
+    if result.peerRaw.size ≥ maxExtensions then
+      throw s!"certificate contains more than {maxExtensions} extensions"
     let (raw, next) ← reader.readTLV
     let extension ← parsePeerRawExtension raw
-    if result.peerRaw.any (fun prior => prior.oid == extension.oid) then
+    let (duplicate, updated) := seen.containsThenInsert extension.oid.arcs
+    if duplicate then
       throw s!"x509: certificate contains duplicate extension with OID {extension.oid}"
+    seen := updated
     result := {result with peerRaw := result.peerRaw.push extension}
     if extension.oid == OID.basicConstraints then
       let value ← peerHead extension.valueDER
@@ -1194,15 +1009,15 @@ private def parsePeerTBSCertificate (value : DER.TLV) : Except String TBSCertifi
       let (serial, reader) ← reader.readTLV
       pure (version, serial, reader)
     else pure (.v1, first, reader)
-  let serialNumber ← parseNonnegativeInteger serial "serial number" value.contents.size
+  let serialNumber ← parseSerial serial "serial number"
   let (signature, reader) ← reader.readTLV
   let signatureAlgorithm ← parseAlgorithmIdentifier signature
   let (issuer, reader) ← reader.readTLV
-  let issuer ← parsePeerName issuer
+  let issuer ← Name.ofPeerTLV issuer
   let (validity, reader) ← reader.readTLV
   let validity ← parsePeerValidity validity
   let (subject, reader) ← reader.readTLV
-  let subject ← parsePeerName subject
+  let subject ← Name.ofPeerTLV subject
   let (spki, reader) ← reader.readTLV
   let subjectPublicKeyInfo ← parsePeerSPKI spki
   let mut cursor := reader

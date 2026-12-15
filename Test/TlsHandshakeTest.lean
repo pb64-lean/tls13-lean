@@ -388,6 +388,15 @@ private def testProfiles (config : Server.Config) : IO Unit := do
   let x := keyShare Handshake.x25519Group (repeated 32 0x44)
   let shares := fun bytes => ext 51 (v16 bytes)
   let regular := base ++ supported ++ shares x
+  for extensions in [none, some .empty, some supported,
+      some (ext Handshake.supportedVersionsExtension (v8 (u16 0x0303)))] do
+    let old ← IO.ofExcept (makeClientHello extensions (cipherSuites := u16 0xc02f))
+    let legacy ← unwrapRecord "legacy ClientHello" (Record.encodePlaintext .handshake old.encoded)
+    for server in [strict, compat] do
+      expectServerAlert "ClientHello without TLS 1.3" 70 (Server.feed server legacy)
+  let misplaced ← wire (regular ++ ext Handshake.oidFiltersExtension (v16 .empty)) 0x0303
+  expectServerAlert "oid_filters in ClientHello" 47 (Server.feed strict misplaced)
+  discard <| unwrapServer "Go ignores ClientHello oid_filters" (Server.feed compat misplaced)
   for version in [0x0301, 0x0302, 0x0304] do
     let hello ← wire regular version
     expectServerAlert "invalid legacy_version" 70 (Server.feed strict hello)
@@ -444,6 +453,16 @@ private def testProfiles (config : Server.Config) : IO Unit := do
   let mixed ← unwrapServer "mixed binary ALPN negotiation"
     (Server.feed strict (← wire (regular ++ alpn (binary ++ v8 "h2".toUTF8)) 0x0303))
   check "ALPN byte match was lost" (mixed.state.alpnSelected == some "h2")
+  -- Both offers have the same UTF-8 projection, and both negotiate h2.
+  let opaqueOffer := fun b => alpn (v8 "h2".toUTF8 ++ v8 (ByteArray.mk #[b]))
+  let first ← wire (base ++ supported ++ shares .empty ++ opaqueOffer 0xff) 0x0303
+  let retry ← unwrapServer "Go opaque ALPN retry" (Server.feed compat first)
+  check "expected HRR for empty key_share" (retry.state.phase == .waitingSecondClientHello)
+  let unchanged ← unwrapServer "unchanged opaque ALPN"
+    (Server.feed retry.state (← wire (regular ++ opaqueOffer 0xff) 0x0303))
+  check "retry lost h2" (unchanged.state.alpnSelected == some "h2")
+  expectServerAlert "Go changed opaque ALPN after HRR" 47
+    (Server.feed retry.state (← wire (regular ++ opaqueOffer 0xfe) 0x0303))
 
 private def testLargeExtensionBlock : IO Unit := do
   -- Fill the 16-bit vector to within three bytes of its maximum length.

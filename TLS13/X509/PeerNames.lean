@@ -258,6 +258,271 @@ theorem matchParsedURI_source {parsed : PeerURI.Parsed} {constraint : String}
 
 def ascii (bytes : ByteArray) : Bool := bytes.data.all (· ≤ 127)
 
+end TLS13.X509.PeerNames
+
+namespace TLS13.X509
+
+def OID.commonName : OID := { arcs := #[2, 5, 4, 3] }
+
+/-- One AttributeTypeAndValue from an X.500 Name. `value` retains the exact
+typed DER value; `text` is populated for supported string encodings. -/
+structure NameAttribute where
+  oid : OID
+  value : DER.TLV
+  text : Option String
+  deriving BEq, Inhabited
+
+
+/-- Raw Go Name string bytes for application identity. T61String is deliberately
+not UTF-8 normalized before policy lookup or parent-user construction. -/
+def NameAttribute.peerTextBytes (attr : NameAttribute) : ByteArray :=
+  if attr.value.tag == {tagClass := .universal, constructed := false, number := 20} then
+    attr.value.contents
+  else attr.text.map String.toUTF8 |>.getD .empty
+
+structure RelativeDistinguishedName where
+  attributes : Array NameAttribute
+  deriving BEq, Inhabited
+
+/-- Parsed Name plus the load-bearing byte-exact Name SEQUENCE. -/
+structure Name where
+  encoded : ByteArray
+  rdns : Array RelativeDistinguishedName
+  commonNames : Array String
+  deriving BEq, Inhabited
+
+namespace Name
+
+def decodeAscii (bytes : ByteArray) (context : String) : Except String String := do
+  for octet in bytes do
+    if octet > 0x7f then
+      throw s!"{context} is not IA5/ASCII"
+  pure (String.fromUTF8! bytes)
+
+private def isPrintableStringOctet (octet : UInt8) : Bool :=
+  (octet ≥ 0x41 && octet ≤ 0x5a) ||
+  (octet ≥ 0x61 && octet ≤ 0x7a) ||
+  (octet ≥ 0x30 && octet ≤ 0x39) ||
+  octet == 0x20 || octet == 0x27 || octet == 0x28 || octet == 0x29 ||
+  octet == 0x2b || octet == 0x2c || octet == 0x2d || octet == 0x2e ||
+  octet == 0x2f || octet == 0x3a || octet == 0x3d || octet == 0x3f
+
+private def decodePrintableString (bytes : ByteArray) : Except String String := do
+  for octet in bytes do
+    unless isPrintableStringOctet octet do
+      throw "Name PrintableString contains a forbidden character"
+  pure (String.fromUTF8! bytes)
+
+private def validUnicodeScalar (codepoint : Nat) : Bool :=
+  codepoint ≤ 0x10ffff && !(codepoint ≥ 0xd800 && codepoint ≤ 0xdfff)
+
+private def decodeBmpString (bytes : ByteArray) : Except String String := do
+  if bytes.size % 2 != 0 then
+    throw "Name BMPString has odd length"
+  let mut result := ""
+  for index in [0:bytes.size / 2] do
+    let offset := index * 2
+    let codepoint := (bytes.get! offset).toNat <<< 8 ||| (bytes.get! (offset + 1)).toNat
+    unless validUnicodeScalar codepoint do
+      throw "Name BMPString contains an invalid Unicode scalar"
+    result := result.push (Char.ofNat codepoint)
+  pure result
+
+private def decodeUniversalString (bytes : ByteArray) : Except String String := do
+  if bytes.size % 4 != 0 then
+    throw "Name UniversalString length is not a multiple of four"
+  let mut result := ""
+  for index in [0:bytes.size / 4] do
+    let offset := index * 4
+    let codepoint :=
+      (bytes.get! offset).toNat <<< 24 |||
+      (bytes.get! (offset + 1)).toNat <<< 16 |||
+      (bytes.get! (offset + 2)).toNat <<< 8 |||
+      (bytes.get! (offset + 3)).toNat
+    unless validUnicodeScalar codepoint do
+      throw "Name UniversalString contains an invalid Unicode scalar"
+    result := result.push (Char.ofNat codepoint)
+  pure result
+
+private def decodeNameText (value : DER.TLV) : Except String (Option String) := do
+  if value.tag.tagClass != .universal || value.tag.constructed then
+    return none
+  match value.tag.number with
+  | 12 =>
+    let some text := String.fromUTF8? value.contents
+      | throw "Name UTF8String contains malformed UTF-8"
+    pure (some text)
+  | 19 => pure (some (← decodePrintableString value.contents))
+  | 22 => pure (some (← decodeAscii value.contents "Name IA5String"))
+  | 28 => pure (some (← decodeUniversalString value.contents))
+  | 30 => pure (some (← decodeBmpString value.contents))
+  | _ => pure none
+
+private def byteArrayLess (left right : ByteArray) : Bool := Id.run do
+  let common := min left.size right.size
+  for index in [0:common] do
+    let a := left.get! index
+    let b := right.get! index
+    if a < b then return true
+    if a > b then return false
+  return left.size < right.size
+
+/-- RFC 5280 Appendix A.1 assigns DirectoryString syntax to these X.520
+attributes. Unknown attribute types can still carry opaque DER values. -/
+private def requiresDirectoryString (oid : OID) : Bool :=
+  oid.arcs.size == 4 && #[2,5,4].isPrefixOf oid.arcs &&
+    #[3,4,7,8,10,11,12,41,42,43,44,65].contains oid.arcs[3]!
+
+private def parseNameAttribute (value : DER.TLV) : Except String NameAttribute := do
+  value.requireTag DER.Tag.sequence "AttributeTypeAndValue"
+  let (oidValue, reader) ← value.reader.readTLV
+  let oid ← oidValue.asOID
+  let (attributeValue, reader) ← reader.readTLV
+  reader.requireEnd "AttributeTypeAndValue"
+  if requiresDirectoryString oid then
+    let tag := attributeValue.tag
+    unless tag.tagClass == .universal && !tag.constructed && #[12,19,20,28,30].contains tag.number do
+      throw s!"Name attribute {oid} must use a DirectoryString encoding"
+    -- Existing CA names can exceed the DirectoryString issuance limit.
+    if attributeValue.contents.isEmpty then throw s!"Name attribute {oid} must not be empty"
+  let text ← decodeNameText attributeValue
+  pure { oid, value := attributeValue, text }
+
+def ofTLV (value : DER.TLV) : Except String Name := do
+  value.requireTag DER.Tag.sequence "Name"
+  let mut reader := value.reader
+  let mut rdns := #[]
+  let mut commonNames := #[]
+  while !reader.atEnd do
+    let (rdnValue, next) ← reader.readTLV
+    rdnValue.requireTag DER.Tag.set "RelativeDistinguishedName"
+    let mut attributeReader := rdnValue.reader
+    if attributeReader.atEnd then
+      throw "RelativeDistinguishedName SET must not be empty"
+    let mut attributes := #[]
+    let mut previousEncoding : Option ByteArray := none
+    while !attributeReader.atEnd do
+      let (attributeValue, nextAttribute) ← attributeReader.readTLV
+      match previousEncoding with
+      | some previous =>
+        if byteArrayLess attributeValue.encoded previous then
+          throw "RelativeDistinguishedName SET is not in DER lexicographic order"
+      | none => pure ()
+      let parsedAttribute ← parseNameAttribute attributeValue
+      if parsedAttribute.oid == OID.commonName then
+        let some text := parsedAttribute.text
+          | throw "commonName uses an unsupported DirectoryString encoding"
+        commonNames := commonNames.push text
+      attributes := attributes.push parsedAttribute
+      previousEncoding := some attributeValue.encoded
+      attributeReader := nextAttribute
+    rdns := rdns.push { attributes }
+    reader := next
+  pure { encoded := value.encoded, rdns, commonNames }
+
+/-- Parse names as the receiving X.509 parser does: empty/long common names,
+empty RDNs, and source-order sets are permitted. Every attribute is a supported
+ASN.1 string, irrespective of its OID. The original TLV remains retained. -/
+def ofPeerTLV (value : DER.TLV) : Except String Name := do
+  value.requireTag DER.Tag.sequence "Name"
+  let mut reader := value.reader
+  let mut rdns := #[]
+  let mut commonNames := #[]
+  while !reader.atEnd do
+    let (rdn, next) ← reader.readTLV
+    rdn.requireTag DER.Tag.set "RelativeDistinguishedName"
+    let mut cursor := rdn.reader
+    let mut attributes := #[]
+    while !cursor.atEnd do
+      let (attributeValue, rest) ← cursor.readTLV
+      attributeValue.requireTag DER.Tag.sequence "AttributeTypeAndValue"
+      let (oidValue, fields) ← attributeValue.reader.readTLV
+      let oid ← oidValue.asOID
+      let (textValue, _) ← fields.readTLV
+      unless textValue.tag.tagClass == .universal && !textValue.tag.constructed do
+        throw "unsupported Name string type"
+      let text ← match textValue.tag.number with
+        | 20 => pure (PeerNames.decodeUTF8Replacing textValue.contents)
+        | 19 => do
+          for octet in textValue.contents do
+            unless isPrintableStringOctet octet || octet == 42 || octet == 38 do
+              throw "invalid PrintableString"
+          pure (String.fromUTF8! textValue.contents)
+        | 18 => do
+          for octet in textValue.contents do
+            unless (octet ≥ 48 && octet ≤ 57) || octet == 32 do
+              throw "invalid NumericString"
+          pure (String.fromUTF8! textValue.contents)
+        | 30 => do
+          let bytes := textValue.contents
+          unless bytes.size % 2 == 0 do throw "invalid BMPString"
+          let length := if bytes.size ≥ 2 && bytes.get! (bytes.size-1) == 0 &&
+              bytes.get! (bytes.size-2) == 0 then bytes.size-2 else bytes.size
+          let mut output := ""
+          let mut index := 0
+          while index < length do
+            let unit := (bytes.get! index).toNat * 256 + (bytes.get! (index+1)).toNat
+            index := index + 2
+            if unit ≥ 0xd800 && unit ≤ 0xdbff && index < length then
+              let nextUnit := (bytes.get! index).toNat * 256 + (bytes.get! (index+1)).toNat
+              if nextUnit ≥ 0xdc00 && nextUnit ≤ 0xdfff then
+                output := output.push (Char.ofNat (0x10000 + (unit-0xd800)*1024 + nextUnit-0xdc00))
+                index := index + 2
+              else output := output.push '�'
+            else if unit ≥ 0xd800 && unit ≤ 0xdfff then output := output.push '�'
+            else output := output.push (Char.ofNat unit)
+          pure output
+        | 12 | 22 => do
+          let some text ← decodeNameText textValue | throw "invalid Name string"
+          pure text
+        | _ => throw "unsupported Name string type"
+      if oid == OID.commonName then commonNames := commonNames.push text
+      attributes := attributes.push {oid, value := textValue, text := some text}
+      cursor := rest
+    rdns := rdns.push {attributes}
+    reader := next
+  pure {encoded := value.encoded, rdns, commonNames}
+
+/-- An explicitly tagged directoryName contains exactly one Name. -/
+def decode (bytes : ByteArray) : Except String Name := do
+  ofTLV (← DER.decode bytes)
+
+/-- Only the comparison key is normalized. OIDs and RDN boundaries remain
+significant. Uninterpreted attribute types retain the entire typed value. -/
+inductive AttributeKey where
+  | text (oid : Array Nat) (value : String)
+  | exact (oid : Array Nat) (encoded : Array UInt8)
+  deriving BEq, ReflBEq, LawfulBEq, Ord, Inhabited
+
+private def attributeKey (attr : NameAttribute) : Option AttributeKey := do
+  let tag := attr.value.tag
+  if tag.tagClass == .universal && !tag.constructed then
+    if #[12, 19, 28, 30].contains tag.number then
+      -- The decoders transcode PrintableString, UTF8String, UniversalString
+      -- and BMPString to Unicode. TeletexString retains its typed DER.
+      return .text attr.oid.arcs (← PeerUnicode.prepareDirectoryString (← attr.text))
+    if tag.number == 22 && attr.oid.arcs == #[0,9,2342,19200300,100,1,25] then
+      -- RFC 5280 §7.3 compares domainComponent IA5Strings ignoring ASCII case.
+      return .text attr.oid.arcs (← attr.text).toLower
+  return .exact attr.oid.arcs attr.value.encoded.data
+
+/-- RFC 5280 §7.1. Sort *after* preparing the values because DER SET order
+depends on string tags and lengths. Retain multiplicity and RDN sequence.
+A prohibited value makes the entire name unavailable for matching. -/
+def comparisonKey (name : Name) : Option (Array (Array AttributeKey)) :=
+  name.rdns.mapM fun rdn => do
+    let attributes ← rdn.attributes.mapM attributeKey
+    return attributes.mergeSort fun a b => (compare a b).isLE
+
+/-- Two failed preparations must never identify a common issuer. -/
+def matchesKey (name : Name) (key : Option (Array (Array AttributeKey))) : Bool :=
+  key.isSome && name.comparisonKey == key
+
+end Name
+end TLS13.X509
+
+namespace TLS13.X509.PeerNames
+
 structure IPRange where
   address : ByteArray
   mask : ByteArray
@@ -268,6 +533,7 @@ structure ConstraintSet where
   emails : Array String := #[]
   uris : Array String := #[]
   ips : Array IPRange := #[]
+  directoryNames : Array Name := #[]
   deriving BEq, Inhabited
 
 structure Constraints where
@@ -303,7 +569,11 @@ private def subtrees (bytes : ByteArray) : Except String (ConstraintSet × Bool)
       unless minimum.contents == ByteArray.mk #[0] do
         throw "x509: GeneralSubtree minimum must be zero"
       rest.requireEnd "x509: GeneralSubtree maximum must be absent"
-    if name.tag == {tagClass := .contextSpecific, constructed := false, number := 7} then
+    if name.tag.tagClass == .contextSpecific && name.tag.number == 4 then
+      unless name.tag.constructed do throw "x509: invalid directoryName constraint"
+      let directory ← Name.decode name.contents
+      result := {result with directoryNames := result.directoryNames.push directory}
+    else if name.tag == {tagClass := .contextSpecific, constructed := false, number := 7} then
       unless name.contents.size == 8 || name.contents.size == 32 do
         throw s!"x509: IP constraint contained value of length {name.contents.size}"
       let n := name.contents.size / 2

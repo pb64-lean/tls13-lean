@@ -427,7 +427,191 @@ private def testMalformedCertificates (rsaDER p256DER edDER : ByteArray) : IO Un
   expectError "non-minimal KeyUsage NamedBitList"
     (Certificate.decode nonminimalKeyUsage)
 
+private def tlv (tag : UInt8) (body : ByteArray) : ByteArray :=
+  let n := body.size
+  let header := if n < 128 then #[tag, n.toUInt8]
+    else if n < 256 then #[tag, 0x81, n.toUInt8]
+    else #[tag, 0x82, (n / 256).toUInt8, n.toUInt8]
+  ByteArray.mk header ++ body
+
+private def seq := tlv 0x30
+
+private def attrDER (oid tag : UInt8) (text : String) : ByteArray :=
+  seq ((h "06035504").push oid ++ tlv tag text.toUTF8)
+
+private def rdn (oid tag : UInt8) (text : String) := tlv 0x31 (attrDER oid tag text)
+
+private def critical (oid : UInt8) (value : ByteArray) : ByteArray :=
+  seq ((h "0603551d").push oid ++ h "0101ff" ++ tlv 4 value)
+
+-- RFC 8032 §7.1 vectors 1 and 2 supply distinct, deterministic issuer keys.
+private def rootSeed := h "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+private def nextSeed := h "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"
+private def edAlgorithm := h "300506032b6570"
+private def spkiDER (algorithm key : ByteArray) := seq (algorithm ++ tlv 3 (h "00" ++ key))
+private def rootSPKI := spkiDER edAlgorithm (h "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+private def nextSPKI := spkiDER edAlgorithm (h "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
+
+private def signedDER (seed serial issuer subject spki extensions : ByteArray) : ByteArray :=
+  let validity := seq (tlv 23 "240101000000Z".toUTF8 ++ tlv 23 "300101000000Z".toUTF8)
+  let exts := if extensions.isEmpty then ByteArray.empty else tlv 0xa3 (seq extensions)
+  let tbs := seq (h "a003020102" ++ tlv 2 serial ++ edAlgorithm ++ issuer ++ validity ++
+    subject ++ spki ++ exts)
+  seq (tbs ++ edAlgorithm ++ tlv 3 (h "00" ++ HaclStar.Signature.ed25519Sign seed tbs))
+
+private def testPeerBounds : IO Unit := do
+  let name := seq (rdn 3 12 "test")
+  let cert := fun serial spki extensions => signedDER rootSeed serial name name spki extensions
+  let reject := fun der reason => do
+    let .error actual := Certificate.decodePeer der
+      | throw (IO.userError s!"missing peer rejection: {reason}")
+    check s!"expected {reason}, got {actual}" (actual == reason)
+  let extension := fun (index : Nat) =>
+    seq (h "06042a03" ++ ByteArray.mk #[(index/128).toUInt8,(index%128).toUInt8] ++ h "04020500")
+  let mut extensions := ByteArray.empty
+  for i in [:256] do extensions := extensions ++ extension i
+  let atLimit := cert (h "01") rootSPKI extensions
+  for decode in [Certificate.decode, Certificate.decodePeer] do
+    let parsed ← expectOk "256 unique extensions" (decode atLimit)
+    check "all 256 extensions retained" (parsed.tbsCertificate.extensions.peerRaw.size == 256)
+  reject (cert (h "01") rootSPKI (extensions ++ extension 256))
+    "certificate contains more than 256 extensions"
+  reject (cert (h "01") rootSPKI (extension 1 ++ extension 2 ++ extension 1))
+    "x509: certificate contains duplicate extension with OID 1.2.3.0.1"
+
+  let huge := ByteArray.mk (Array.replicate 60000 1)
+  let padded := fun n => h "00" ++ ByteArray.mk (Array.replicate n 0xff)
+  let rsa := fun n e => spkiDER (h "300d06092a864886f70d0101010500") (seq (tlv 2 n ++ tlv 2 e))
+  let serial := h "01"
+  let maxRSA := rsa (padded 1024) (h "010001")
+  let _ ← expectOk "sign-padded 160-bit serial and 8192-bit modulus"
+    (Certificate.decodePeer (cert (padded 20) maxRSA .empty))
+  reject (cert huge rootSPKI .empty) "serial number INTEGER exceeds 20 octets"
+  reject (cert (huge.extract 0 21) rootSPKI .empty) "serial number INTEGER exceeds 20 octets"
+  reject (cert serial (rsa huge (h "03")) .empty) "RSA modulus INTEGER exceeds 1025 octets"
+  reject (cert serial (rsa (h "03") huge) .empty) "RSA public exponent INTEGER exceeds 8 octets"
+  let dsa := fun (values : Array ByteArray) =>
+    let params := seq (tlv 2 values[0]! ++ tlv 2 values[1]! ++ tlv 2 values[2]!)
+    spkiDER (seq (h "06072a8648ce380401" ++ params)) (tlv 2 values[3]!)
+  let values := #[padded 384, padded 32, padded 384, padded 384]
+  let _ ← expectOk "DSA at the sign-padded limits"
+    (Certificate.decodePeer (cert serial (dsa values) .empty))
+  for (i, label, width) in [(0,"p",384), (1,"q",32), (2,"g",384), (3,"public key",384)] do
+    reject (cert serial (dsa (values.set! i huge)) .empty)
+      s!"DSA {label} INTEGER exceeds {width} octets"
+
+private def testDirectoryStrings : IO Unit := do
+  let name := fun text => expectOk "UTF8String DN" (Name.decode (seq (rdn 3 12 text)))
+  for (source, expected) in [
+      ("É", "E\u0301"), ("co\u00adop", "coop"), ("Straße", "STRASSE"),
+      ("co\u034f\u1806\u200b\u200d\ufe0f\ufffcop", "coop"),
+      ("\u2002A\t\u0085\u2028\u3000B  ", "a b"), ("  ", "\u00ad"),
+      ("① Ａ", "1 a"), ("각", "\u1100\u1161\u11a8"),
+      ("a\u0315\u0300", "à\u0315"), ("a\u0327\u0301", "á\u0327"),
+      ("A\u0340", "à"), ("Aא", "aא")] do
+    let left ← name source
+    let right ← name expected
+    check s!"DN equivalence {source} and {expected}" (left.matchesKey right.comparisonKey)
+  -- Check the composed output too. Comparing decompositions alone would
+  -- miss a broken composition pass, including the equal-class blocking rule.
+  for (source, expected) in [("E\u0301", "é"), ("가\u11a8", "각"),
+      ("a\u0305\u0301", "a\u0305\u0301"), ("  \u0301", " \u0301")] do
+    check s!"stored DN value {source}" (PeerUnicode.prepareDirectoryString source == some expected)
+  let accented ← name "É"
+  for value in [tlv 30 (h "00e9"), tlv 28 (h "0000004500000301")] do
+    let der := seq (tlv 0x31 (seq (h "0603550403" ++ value)))
+    let decoded ← expectOk "Unicode DirectoryString" (Name.decode der)
+    check "Unicode DirectoryString transcoding" (decoded.matchesKey accented.comparisonKey)
+  for text in ["x\ue000", "x\ufffd", "x\ufdd0", "x\uffff", "x\u0378", "x😀"] do
+    let invalid ← name text
+    check "prohibited DN cannot match itself"
+      (invalid.comparisonKey.isNone && !invalid.matchesKey invalid.comparisonKey)
+
+private def testDirectoryNames : IO Unit := do
+  -- DER length sorting reverses the attributes in the second encoding.
+  let org := attrDER 10 19 "A"
+  let host := attrDER 3 19 "Host"
+  let first := seq (tlv 0x31 (org ++ host))
+  let second := seq (tlv 0x31 (attrDER 3 12 "host" ++ attrDER 10 12 "   a  "))
+  let key := fun der => do
+    let some prepared := (← Name.decode der).comparisonKey | throw "invalid DN"
+    return prepared
+  let firstKey ← expectOk "multi-valued RDN" (key first)
+  check "RDN order within SET" ((← expectOk "re-sorted RDN" (key second)) == firstKey)
+  for other in [seq (rdn 10 19 "A" ++ rdn 3 19 "Host"),
+      seq (tlv 0x31 (attrDER 11 19 "A" ++ host))] do
+    check "RDN boundaries and OIDs matter"
+      ((← expectOk "different DN" (key other)) != firstKey)
+  -- Same distinct attributes and same RDN size, with different duplicate counts.
+  let twoOrgs ← expectOk "duplicate organization" (key (seq (tlv 0x31 (org ++ org ++ host))))
+  let twoHosts ← expectOk "duplicate common name" (key (seq (tlv 0x31 (org ++ host ++ host))))
+  check "RDN multiplicity matters" (twoOrgs != twoHosts)
+  let rootName := seq (rdn 10 19 "Root CA" ++ rdn 3 12 "Émetteur")
+  let issuerName := seq (rdn 10 12 " root  ca" ++ rdn 3 12 "E\u0301METTEUR ")
+  let permitted := rdn 10 19 "Example Strasse"
+  let blocked := rdn 11 19 "Blocked"
+  let organization := rdn 10 12 "  EXAMPLE\u00a0 Straße "
+  let leafName := seq (organization ++ rdn 3 12 "Service")
+  let excluded := seq (organization ++ rdn 11 12 " blocked " ++ rdn 3 12 "Service")
+  let outside := seq (rdn 3 12 "Service" ++ organization)
+  let directory := tlv 0xa4
+  let constraints := fun base => seq (tlv 0xa0 (seq (directory base)) ++
+    tlv 0xa1 (seq (directory (seq (permitted ++ blocked)))))
+  let ca := critical 19 (h "30060101ff020100")
+  let root := signedDER rootSeed (h "01") rootName rootName rootSPKI
+    (ca ++ critical 30 (constraints (seq permitted)))
+  let rollover := signedDER rootSeed (h "02") issuerName rootName nextSPKI ca
+  let leaf := fun subject extensions =>
+    signedDER nextSeed (h "03") issuerName subject rootSPKI extensions
+  let san := fun entry => critical 17 (seq (tlv 0x82 "test.example".toUTF8 ++ directory entry))
+  let prohibited := seq (rdn 3 12 "invalid\ufffd")
+  for decode in [Certificate.decode, Certificate.decodePeer] do
+    let anchor ← expectOk "directoryName constraints" (decode root)
+    let intermediate ← expectOk "rollover" (decode rollover)
+    check "self-issued with distinct retained name encodings"
+      (intermediate.isSelfIssued && intermediate.tbsCertificate.subject.encoded == rootName &&
+       intermediate.tbsCertificate.issuer.encoded == issuerName && issuerName != rootName)
+    let validate := fun target => Chain.validate 1750000000 target #[intermediate] {anchors := #[anchor]}
+    let invalid ← expectOk "prohibited name in signed DER"
+      (decode (signedDER rootSeed (h "04") prohibited prohibited rootSPKI ca))
+    check "failed DN preparation cannot establish an issuer link"
+      (!invalid.isSelfIssued && (Chain.rankedIssuers invalid #[invalid]).isEmpty)
+    let badBase ← expectOk "prohibited excluded subtree"
+      (decode (signedDER rootSeed (h "05") rootName rootName rootSPKI
+        (ca ++ critical 30 (seq (tlv 0xa1 (seq (directory prohibited)))))))
+    let validLeaf ← expectOk "valid subject" (decode (leaf leafName .empty))
+    expectError "invalid excluded subtree fails closed" (NameConstraints.check badBase #[validLeaf])
+    for der in [leaf leafName (san (seq permitted)),
+        leaf (seq permitted) .empty, leaf (seq .empty) (critical 17 (seq (directory leafName)))] do
+      let target ← expectOk "permitted directory names" (decode der)
+      let .ok path := validate target
+        | throw (IO.userError "signed rollover or permitted directoryName rejected")
+      check "rollover required under pathLen zero" (path.path == #[target, intermediate, anchor])
+    let multiple := critical 17 (seq (directory leafName ++ directory excluded))
+    let noncritical := seq (h "0603551d11" ++ tlv 4 (seq (directory excluded)))
+    for (subject, extension, reason) in [(outside, .empty, "not permitted"),
+        (prohibited, .empty, "invalid"), (leafName, san prohibited, "invalid"),
+        (rootName, .empty, "not permitted"), (excluded, .empty, "excluded"),
+        (leafName, san outside, "not permitted"), (leafName, san excluded, "excluded"),
+        (leafName, multiple, "excluded"), (leafName, noncritical, "excluded")] do
+      let target ← expectOk "valid but constrained directoryName" (decode (leaf subject extension))
+      let .error (.nameConstraints 1 detail) := validate target
+        | throw (IO.userError "directoryName constraint bypassed")
+      check "directoryName rejection reason" (detail.contains "directoryName" && detail.contains reason)
+    -- A NULL value is opaque for the private OID 1.2.3.4. It is invalid
+    -- for organizationName, even inside a structurally correct Name.
+    let unknown := seq (organization ++ tlv 0x31 (seq (h "06032a03040500")))
+    let opaqueName ← expectOk "opaque directoryName attribute" (decode (leaf leafName (san unknown)))
+    check "opaque attribute kept within permitted subtree" (validate opaqueName).isOk
+    for invalid in [h "0500", h "30023100", leafName ++ h "0500",
+        seq (rdn 10 5 ""), seq (rdn 11 12 ""), seq (rdn 4 22 "surname")] do
+      expectError "malformed directoryName in mixed critical SAN" (decode (leaf leafName (san invalid)))
+      expectError "malformed directoryName subtree" (PeerNames.parseConstraints (constraints invalid))
+
 def main : IO Unit := do
+  testPeerBounds
+  testDirectoryStrings
+  testDirectoryNames
   testTimes
   testPEMBundle
   testPSSPublicKeys

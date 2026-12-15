@@ -193,6 +193,19 @@ private def checkAuthentication (h : Hosts) : IO Unit := do
   fails "alert" (Tls.IO.connect c.transport (h.policy "b.example"))
   fails "wrong certificate purpose" (join task)
 
+  -- The routed listener must reject a missing client offer or an empty server list.
+  for (protocols, offers) in [(["h2"], #[]), ([], #["h2"])] do
+    let (c, s) ← endpoints
+    let task ← IO.asTask (prio := .dedicated) do
+      Tls.IO.accept s.transport fun _ => pure {
+        identity := h.a, alpnProtocols := protocols, requireAlpn := true
+        clientAuth := some {trustStore := h.trustStore, now := h.now} }
+    fails "description 120" (Tls.IO.connect c.transport (h.policy "a.example") {
+      identity := some clientOnly, alpnProtocols := offers })
+    fails "no supported application protocol" (join task)
+    check ((← c.count.get) == 1 && (← s.count.get) == 1)
+      "expected only ClientHello and the ALPN rejection alert"
+
   -- Strict mTLS checks the client certificate on every connection, even
   -- when the listener has ticket keys for other authentication policies.
   let (c, s) ← endpoints

@@ -423,6 +423,7 @@ lean_assurance_test(
         "Tls.Client.completeServerHandshake_verified",
         "Tls.Handshake.parseHelloRetryRequest_changes",
         "Tls.Handshake.encodeClientHello_parse_cookie",
+        "Tls.Server.checkRetryClientHello_alpn",
         "Tls.Server.checkRetryClientHello_cookie",
         "Tls.Client.acceptHelloRetryRequest_messageHash",
         "Tls.Client.secondHelloRetryRequest_rejected",

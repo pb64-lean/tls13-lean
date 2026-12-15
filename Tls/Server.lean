@@ -81,8 +81,11 @@ structure Config where
   X.509 key pair without imposing local certificate purpose restrictions. -/
   enforceLeafPurpose : Bool := true
   /-- ALPN protocols the server supports, in server preference order. The first
-  one the client also offers is selected. Empty disables ALPN. -/
+  one the client also offers is selected. -/
   alpnProtocols : List String := []
+  /-- Require a match before any server flight. An empty list always fails
+  negotiation with no_application_protocol when this flag is set. -/
+  requireAlpn : Bool := false
   clientAuth : Option ClientAuthPolicy := none
   requestClientCertificate : Bool := false
   maximumPeerRSABits : Nat := TLS13.X509.RSA.maxRSABits
@@ -299,6 +302,7 @@ structure State where
   signatureSchemeSelected : Option Signing.Scheme := none
   enforceLeafPurpose : Bool := true
   alpnProtocols : List String := []
+  requireAlpn : Bool := false
   clientAuth : Option ClientAuthPolicy := none
   requestClientCertificate : Bool := false
   maximumPeerRSABits : Nat := TLS13.X509.RSA.maxRSABits
@@ -404,7 +408,7 @@ def receiveEOF (state : State) : Except Error Unit :=
   if state.peerClosed && !state.fatalClosed then .ok () else .error .unexpectedEOF
 
 def maxConsecutiveKeyUpdates : Nat := 16
-def maxCompatibilityCCS : Nat := 2
+def maxCompatibilityCCS : Nat := Record.maxHandshakeControlRecords
 def maxUserCanceledAlerts : Nat := 4
 def maxConsecutiveEmptyRecords : Nat := 32
 
@@ -560,8 +564,10 @@ def finishedVerifyData (trafficSecret transcriptHash : ByteArray)
     ByteArray.empty hash.length
   hash.hmac finishedKey transcriptHash
 
-private def validCompatibilityChangeCipherSpec (fragment : ByteArray) : Bool :=
-  fragment.size == 1 && fragment.get! 0 == 1
+private def compatibilityLimitReached (state : State) : Bool :=
+  match state.compatProfile with
+  | .strict => Record.handshakeControlLimitReached state.compatibilityCCS state.userCanceledAlerts
+  | .go124 => state.compatibilityCCS ≥ 2
 
 /-! ## Handshake construction. -/
 
@@ -610,6 +616,7 @@ def start (config : Config) : State :=
     allowWeakRSA := config.allowWeakRSA
     enforceLeafPurpose := config.enforceLeafPurpose
     alpnProtocols := config.alpnProtocols
+    requireAlpn := config.requireAlpn
     clientAuth := config.clientAuth
     requestClientCertificate := config.requestClientCertificate
     maximumPeerRSABits := config.maximumPeerRSABits
@@ -719,15 +726,6 @@ private def keyExchange (state : State) (hello : Handshake.ClientHello)
         | throw .keyExchangeFailed
       pure exchanged
 
-
-private def checkCommonOffers (hello : Handshake.ClientHello)
-    (supported : List CipherSuite) : Except Error Unit := do
-  unless hello.offersTls13 do
-    throw .clientDidNotOfferTls13
-  unless hello.cipherSuites.any (fun code =>
-      (CipherSuite.ofCode? code).any supported.contains) do
-    throw .noSupportedCipherSuite
-
 /-- Go selects the first compatible peer signature after key exchange/HRR. -/
 def checkSignatureOffer (state : State) (hello : Handshake.ClientHello)
     (spki : TLS13.X509.SubjectPublicKeyInfo) : Except Error Signing.Scheme := do
@@ -797,7 +795,7 @@ def checkRetryClientHello (first second : Handshake.ClientHello)
     throw (.invalidRetryClientHello "signature_algorithms changed")
   unless second.serverName == first.serverName do
     throw (.invalidRetryClientHello "server_name changed")
-  unless second.alpnProtocols == first.alpnProtocols do
+  unless second.alpnProtocolBytes == first.alpnProtocolBytes do
     throw (.invalidRetryClientHello "ALPN offer changed")
   unless (if profile == .strict then retryInvariantExtensions second == retryInvariantExtensions first
           else retryStableExtensions second == retryStableExtensions first) do
@@ -852,10 +850,10 @@ private def checkCertificateConfig (state : State) : Except Error TLS13.X509.Sub
     throw (.invalidConfig "certificate chain must not be empty")
   if state.certificateChain.any ByteArray.isEmpty then
     throw (.invalidConfig "certificate chain contains an empty DER entry")
-  let leaf ← match TLS13.X509.Certificate.decode state.certificateChain[0]! with
-    | .ok certificate => pure certificate
+  let leaf ← match state.certificateChain.mapM Identity.decodeCertificate with
+    | .ok certificates => pure certificates[0]!
     | .error message =>
-        throw (.invalidConfig s!"leaf certificate is not strict DER: {message}")
+        throw (.invalidConfig s!"invalid server certificate: {message}")
   if state.enforceLeafPurpose && !TLS13.X509.Chain.leafKeyUsagePermitsDigitalSignature leaf then
     throw (.invalidConfig
       "leaf certificate KeyUsage does not permit TLS digital signatures")
@@ -878,6 +876,9 @@ private def checkCertificateConfig (state : State) : Except Error TLS13.X509.Sub
 private def selectAlpn (serverProtocols : List String) (clientProtocols : Array ByteArray) :
     Option String :=
   serverProtocols.find? (fun protocol => clientProtocols.contains protocol.toUTF8)
+
+private def missingRequiredAlpn (state : State) (hello : Handshake.ClientHello) : Bool :=
+  state.requireAlpn && (selectAlpn state.alpnProtocols hello.alpnProtocolBytes).isNone
 
 private def certificateRequestFlight (state : State) : Except Error ByteArray := do
   if state.clientAuth.isSome then
@@ -962,6 +963,8 @@ def completeCertificateFlight (state : State) (hello : Handshake.ClientHello)
     (group : Handshake.NamedGroup)
     (transcriptPrefix serverPublic sharedSecret : ByteArray) :
     Except Error (State × ByteArray) := do
+  let alpnSelected := selectAlpn state.alpnProtocols hello.alpnProtocolBytes
+  unless !state.requireAlpn || alpnSelected.isSome do throw .noApplicationProtocol
   let suite := state.suite
   let hash := suite.hash
   let spki ← checkCertificateConfig state
@@ -986,7 +989,6 @@ def completeCertificateFlight (state : State) (hello : Handshake.ClientHello)
   let clientReadKeys ← liftRecord (Record.deriveTrafficKeys clientHandshakeSecret suite)
 
   -- EncryptedExtensions (ALPN) and Certificate.
-  let alpnSelected := selectAlpn state.alpnProtocols hello.alpnProtocolBytes
   let encryptedExtensions ← liftHandshake (Handshake.encodeEncryptedExtensions alpnSelected)
   let transcript := transcript ++ encryptedExtensions.encoded
   let requestBytes ← certificateRequestFlight state
@@ -1097,6 +1099,8 @@ The selected PSK contributes to the actual handshake/application key schedule. -
 def completeResumedClientHello (state : State) (hello : Handshake.ClientHello)
     (group : Handshake.NamedGroup) (transcriptPrefix serverPublic sharedSecret : ByteArray)
     (selection : SessionTicket.Selection) : Except Error (State × ByteArray) := do
+  let alpnSelected := selectAlpn state.alpnProtocols hello.alpnProtocolBytes
+  unless !state.requireAlpn || alpnSelected.isSome do throw .noApplicationProtocol
   unless state.clientAuth.isNone do throw (.internalState "client-authenticated ticket not supported")
   unless sharedSecret.size == group.sharedBytes do
     throw (.internalState "key exchange returned invalid shared width")
@@ -1113,7 +1117,6 @@ def completeResumedClientHello (state : State) (hello : Handshake.ClientHello)
     "s hs traffic" (hash.digest transcript)
   let serverWriteKeys ← liftRecord (Record.deriveTrafficKeys serverHandshakeSecret suite)
   let clientReadKeys ← liftRecord (Record.deriveTrafficKeys clientHandshakeSecret suite)
-  let alpnSelected := selectAlpn state.alpnProtocols hello.alpnProtocolBytes
   let encryptedExtensions ← liftHandshake (Handshake.encodeEncryptedExtensions alpnSelected)
   let transcript := transcript ++ encryptedExtensions.encoded
   let serverFinished ← liftHandshake (Handshake.encodeFinished
@@ -1198,7 +1201,7 @@ def completeSelectedClientHello (state : State) (hello : Handshake.ClientHello)
     (group : Handshake.NamedGroup) (transcriptPrefix : ByteArray) :
     Except Error (State × ByteArray) := do
   let (serverPublic, sharedSecret) ← keyExchange state hello group
-  if !state.alpnProtocols.isEmpty && !hello.alpnProtocolBytes.isEmpty &&
+  if !state.requireAlpn && !state.alpnProtocols.isEmpty && !hello.alpnProtocolBytes.isEmpty &&
       (selectAlpn state.alpnProtocols hello.alpnProtocolBytes).isNone &&
       !(state.compatProfile == .go124 && state.alpnProtocols.contains "h2" &&
         hello.alpnProtocolBytes.contains "http/1.1".toUTF8) then
@@ -1222,6 +1225,7 @@ private def checkRetryRequest (state : State) (message : Handshake.Message)
     (hello : Handshake.ClientHello) (requested : Option Handshake.NamedGroup) :
     Except Error Unit := do
   if state.fatalClosed then throw .connectionClosed
+  if missingRequiredAlpn state hello then throw .noApplicationProtocol
   if let some cookie := state.retryCookie then
     if cookie.isEmpty then
       throw (.invalidConfig "HelloRetryRequest cookie must not be empty")
@@ -1343,11 +1347,14 @@ def peekClientHello (chunk : ByteArray) : Except Error (Option Handshake.ClientH
 
 /-- These admission checks precede group selection, HRR, ticket lookup and
 all cryptographic work. They apply equally to the initial and retry offers. -/
-private def checkClientHelloPolicy (profile : CompatProfile) (hello : Handshake.ClientHello) :
+private def checkClientHelloPolicy (state : State) (hello : Handshake.ClientHello) :
     Except Error Unit := do
-  if profile == .strict then
+  unless hello.offersTls13 do throw .clientDidNotOfferTls13
+  if state.compatProfile == .strict then
     unless hello.legacyVersion == Handshake.legacyTls12Version do throw .clientDidNotOfferTls13
     let hasExtension := fun code => hello.extensions.any (·.extensionType == code)
+    if hasExtension Handshake.oidFiltersExtension then
+      throw (.illegalParameter "oid_filters is only allowed in CertificateRequest")
     let hasPsk := hasExtension Handshake.preSharedKeyExtension
     let hasGroups := hasExtension Handshake.supportedGroupsExtension
     if !hasGroups && (!hasPsk || hello.hasKeyShareExtension) then
@@ -1370,6 +1377,8 @@ private def checkClientHelloPolicy (profile : CompatProfile) (hello : Handshake.
         throw (.illegalParameter "PSK identity and binder counts differ")
       if offer.binders.any (·.size < 32) then
         throw (.handshakeCodec "PSK binder shorter than 32 bytes")
+  -- Enforce the opt-in even before HRR and before consulting any ticket provider.
+  if missingRequiredAlpn state hello then throw .noApplicationProtocol
 
 /-- Process an initial or retry ClientHello. The first may produce HRR; a
 second HRR is forbidden and a malformed CH2 fails with illegal_parameter. -/
@@ -1377,14 +1386,13 @@ private def acceptClientHello (state : State) (message : Handshake.Message) :
     Except Error (State × ByteArray) := do
   let hello ← decodeClientHello message state.compatProfile
   checkConfig state
-  checkClientHelloPolicy state.compatProfile hello
+  checkClientHelloPolicy state hello
   match state.phase with
   | .waitingClientHello =>
       if let some renegotiation := hello.extensions.toList.find? (·.extensionType == 65281) then
         if renegotiation.data.size > 1 then throw .initialRenegotiation
       if state.compatProfile == .go124 && hello.extensions.any (·.extensionType == Handshake.earlyDataExtension) then
         throw .unexpectedEarlyData
-      checkCommonOffers hello state.cipherSuites
       let some suite := CipherSuite.select state.hasAesGcmHardware state.cipherSuites hello.cipherSuites
         | throw .noSupportedCipherSuite
       let state := { state with suite }
@@ -1488,7 +1496,8 @@ def acceptRequestedCertificate (state : State) (message : Handshake.Message) : E
     let some prepared := PeerCertificate.tls13Prepared scheme content
       | throw (.illegalParameter "signature scheme is forbidden for TLS 1.3 CertificateVerify")
     let some leaf := state.pendingPeerLeaf | throw .badClientCertificate
-    unless PeerCertificate.verifyPrepared scheme leaf.tbsCertificate.subjectPublicKeyInfo.key prepared verify.signature state.allowWeakRSA state.compatProfile do
+    unless PeerCertificate.verifyRequested scheme leaf.tbsCertificate.subjectPublicKeyInfo
+        prepared verify.signature state.allowWeakRSA state.compatProfile do
       throw .clientCertificateVerifyFailed
     return { state with
       transcript, expectedClientFinished? := some expected
@@ -1677,7 +1686,9 @@ private def processAlert (state : State) (fragment : ByteArray) (duringHandshake
         exporterMasterSecret? := if state.localClosed then none else state.exporterMasterSecret?
       }, ByteArray.empty)
   else if level != 2 && description == 90 then
-    if state.userCanceledAlerts ≥ maxUserCanceledAlerts then throw .controlRecordLimit
+    if state.userCanceledAlerts ≥ maxUserCanceledAlerts ||
+        (duringHandshake && Record.handshakeControlLimitReached state.compatibilityCCS state.userCanceledAlerts) then
+      throw .controlRecordLimit
     pure ({state with userCanceledAlerts := state.userCanceledAlerts + 1}, ByteArray.empty)
   else
     throw (.peerAlert level description)
@@ -1917,9 +1928,9 @@ private def processRegularRecord (state : State) (record : Record.RawRecord) :
       | .changeCipherSpec =>
           unless state.handshakeBuffer.isEmpty do
             throw .interleavedHandshake
-          unless validCompatibilityChangeCipherSpec record.fragment do
+          unless Record.validCompatibilityChangeCipherSpec record.fragment do
             throw .invalidCompatibilityChangeCipherSpec
-          if state.compatibilityCCS ≥ maxCompatibilityCCS then throw .controlRecordLimit
+          if compatibilityLimitReached state then throw .controlRecordLimit
           pure ({state with compatibilityCCS := state.compatibilityCCS + 1}, ByteArray.empty, ByteArray.empty)
       | .alert =>
           unless state.handshakeBuffer.isEmpty || Record.isFatalAlert record.fragment do
@@ -1932,9 +1943,9 @@ private def processRegularRecord (state : State) (record : Record.RawRecord) :
       | .changeCipherSpec =>
           unless state.handshakeBuffer.isEmpty do
             throw .interleavedHandshake
-          unless validCompatibilityChangeCipherSpec record.fragment do
+          unless Record.validCompatibilityChangeCipherSpec record.fragment do
             throw .invalidCompatibilityChangeCipherSpec
-          if state.compatibilityCCS ≥ maxCompatibilityCCS then throw .controlRecordLimit
+          if compatibilityLimitReached state then throw .controlRecordLimit
           pure ({state with compatibilityCCS := state.compatibilityCCS + 1}, ByteArray.empty, ByteArray.empty)
       | .applicationData => processProtectedRecord state record
       | contentType => throw (.unexpectedRecord state.phase contentType)

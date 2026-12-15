@@ -25,12 +25,33 @@ private def rejected (client : Client.State) (server : Server.State)
   check (c.error.fatalAlertDescription? == some 10 && s.error.fatalAlertDescription? == some 10 &&
     c.wireBytes.isEmpty && s.wireBytes.isEmpty) s!"wrong rejection for {label}: {c.error}, {s.error}"
 
-private def handshakeLimits (hello : Client.Output) (initial flight : Server.State) : IO Unit := do
+private def handshakeLimits (hello : Client.Output) (initial : Server.State) (flight : Server.Output) :
+    IO Unit := do
   let ccs ← get (Record.encodePlaintext .changeCipherSpec ⟨#[1]⟩)
-  let c ← get (Client.feed hello.state (ccs ++ ccs))
-  let s ← get (Server.feed flight (ccs ++ ccs))
-  rejected c.state s.state ccs ccs "compatibility CCS"
+  let three := ccs ++ ccs ++ ccs
+  let c ← get (Client.feed hello.state three)
+  let s ← get (Server.feed flight.state three)
+  check (c.wireBytes.isEmpty && s.wireBytes.isEmpty && c.plaintext.isEmpty && s.plaintext.isEmpty &&
+    c.state.transcript == hello.state.transcript && s.state.transcript == flight.state.transcript &&
+    c.state.compatibilityCCS == 3 && s.state.compatibilityCCS == 3)
+    "in-window CCS had a handshake effect"
+  let bad ← get (Record.encodePlaintext .changeCipherSpec ⟨#[1, 1]⟩)
+  rejected c.state s.state bad bad "malformed CCS"
+  let .error .controlRecordLimit := Server.feed {flight.state with compatProfile := .go124} three
+    | throw (IO.userError "Go compatibility CCS limit changed")
+  let .error (.unexpectedRecord .waitingClientHello .changeCipherSpec) := Server.feed initial ccs
+    | throw (IO.userError "CCS before CH1 accepted")
   let warning ← get (Record.encodePlaintext .alert ⟨#[1, 90]⟩)
+  -- A warning and 63 compatibility records exhaust the same budget, even
+  -- across separate reads and a transition to handshake keys.
+  let many := (List.replicate 63 ccs).foldl (· ++ ·) ByteArray.empty
+  let c ← get (Client.feed hello.state (warning ++ many))
+  let s ← get (Server.feed initial (warning ++ hello.wireBytes ++ many))
+  rejected c.state s.state ccs ccs "handshake control records"
+  let response ← get (Client.feed c.state flight.wireBytes)
+  let done ← get (Server.feed s.state response.wireBytes)
+  check (response.state.connected && done.state.clientCertificateVerified)
+    "discarded controls disturbed mTLS"
   let four := warning ++ warning ++ warning ++ warning
   let c ← get (Client.feed hello.state four)
   let s ← get (Server.feed initial four)
@@ -322,7 +343,7 @@ def main (args : List String) : IO Unit := do
     clientRandom := bytes 32 1, x25519Private := bytes 32 2, identity := some identity
     peerAuth := some {trustStore := trust, now, hostname := "localhost"} })
   let flight ← get (Server.feed initial hello.wireBytes)
-  handshakeLimits hello initial flight.state
+  handshakeLimits hello initial flight
   tinyFragments hello.state flight.state (← largeLeaf clientLeaf (← key rootKey) 70000)
   certificateCount flight.state policy
   interruptedAlerts hello.state initial
@@ -343,6 +364,12 @@ def main (args : List String) : IO Unit := do
   let finished ← get (Server.feed flight.state response.wireBytes)
   check (response.state.connected && finished.state.connected && finished.state.clientCertificateVerified &&
     finished.state.peerCertificates[0]!.encoded == leaf) "1 MiB authenticated client certificate failed"
+  -- Exclude budget exhaustion as a reason to reject this out-of-window CCS.
+  check (!Record.handshakeControlLimitReached response.state.compatibilityCCS response.state.userCanceledAlerts &&
+    !Record.handshakeControlLimitReached finished.state.compatibilityCCS finished.state.userCanceledAlerts)
+    "post-Finished CCS test requires unspent control budgets"
+  let ccs ← get (Record.encodePlaintext .changeCipherSpec ⟨#[1]⟩)
+  rejected response.state finished.state ccs ccs "CCS after Finished"
   protectedLimits response.state finished.state
   interruptedAlerts response.state finished.state
   fatalAlerts response.state finished.state
