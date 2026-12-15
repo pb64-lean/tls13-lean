@@ -488,6 +488,16 @@ structure ClientHelloConfig where
   alpnProtocols : Array String := #[]
   /-- Exact TLS 1.3 offer in caller preference order. -/
   cipherSuites : Array CipherSuite := CipherSuite.all.toArray
+  /-- Send the X25519 share in key_share. X25519 is always in supported_groups;
+  without its share a server that wants it answers with a HelloRetryRequest. -/
+  x25519KeyShare : Bool := true
+  /-- Groups advertised in supported_groups without a share in key_share
+  (RFC 8446 §4.2.7, §4.2.8), so that a server that wants one of them answers
+  with a HelloRetryRequest. A group with a share is advertised anyway. -/
+  deferredGroups : Array NamedGroup := #[]
+  /-- The cookie extension data (`opaque cookie<1..2^16-1>` with its length) of
+  a HelloRetryRequest, echoed in the second ClientHello (RFC 8446 §4.2.2). -/
+  cookie : Option ByteArray := none
   deriving Inhabited
 
 /-- Encode a client ALPN offer: a ProtocolNameList of length-prefixed names. -/
@@ -537,7 +547,7 @@ def keyShareEntriesBytes : List (UInt16 × ByteArray) → ByteArray
 
 def ClientHelloConfig.keyShares (cfg : ClientHelloConfig) : List (UInt16 × ByteArray) :=
   cfg.hybridPublicKey.toList.map (x25519mlkem768Group, ·) ++
-    [(x25519Group, cfg.x25519PublicKey)] ++
+    (if cfg.x25519KeyShare then [(x25519Group, cfg.x25519PublicKey)] else []) ++
     cfg.p256PublicKey.toList.map (secp256r1Group, ·) ++
     cfg.p384PublicKey.toList.map (secp384r1Group, ·) ++
     cfg.p521PublicKey.toList.map (secp521r1Group, ·)
@@ -587,6 +597,41 @@ private def alpnExtensionBytes (protocols : Array String) :
   else
     alpnClientExtension protocols
 
+/-- The cookie extension echoed from a HelloRetryRequest, or empty. -/
+private def cookieExtensionBytes : Option ByteArray → Except String ByteArray
+  | none => pure ByteArray.empty
+  | some data => encodeExtension cookieExtension data
+
+/-- The share `cfg` sends for `group`, if any. -/
+def ClientHelloConfig.share? (cfg : ClientHelloConfig) : NamedGroup → Option ByteArray
+  | .x25519 => if cfg.x25519KeyShare then some cfg.x25519PublicKey else none
+  | .secp256r1 => cfg.p256PublicKey
+  | .secp384r1 => cfg.p384PublicKey
+  | .secp521r1 => cfg.p521PublicKey
+  | .x25519mlkem768 => cfg.hybridPublicKey
+
+/-- `cfg` with the key shares of `withheld` left out of key_share but kept in
+supported_groups, and with `cookie` echoed. The client's first ClientHello
+withholds its deferred groups; after a HelloRetryRequest the second one
+withholds every group but the requested one (RFC 8446 §4.1.2), so both
+advertise the same supported_groups. -/
+def ClientHelloConfig.withhold (cfg : ClientHelloConfig) (withheld : List NamedGroup)
+    (cookie : Option ByteArray) : ClientHelloConfig :=
+  { cfg with
+    x25519KeyShare := cfg.x25519KeyShare && !withheld.contains .x25519
+    p256PublicKey := if withheld.contains .secp256r1 then none else cfg.p256PublicKey
+    p384PublicKey := if withheld.contains .secp384r1 then none else cfg.p384PublicKey
+    p521PublicKey := if withheld.contains .secp521r1 then none else cfg.p521PublicKey
+    hybridPublicKey := if withheld.contains .x25519mlkem768 then none else cfg.hybridPublicKey
+    deferredGroups := cfg.deferredGroups ++
+      (withheld.filter fun group => (cfg.share? group).isSome).toArray
+    cookie }
+
+/-- Whether `group` goes in supported_groups: it has a share or is deferred. -/
+def ClientHelloConfig.advertises (cfg : ClientHelloConfig) (group : NamedGroup)
+    (share : Option ByteArray) : Bool :=
+  share.isSome || cfg.deferredGroups.contains group
+
 /-
 Encode the TLS 1.3 ClientHello with the configured cipher suite offer,
 first-flight X25519 and optional P-256/P-384/P-521/X25519MLKEM768 shares,
@@ -612,13 +657,16 @@ def encodeClientHello (cfg : ClientHelloConfig) : Except String Message := do
     throw "ClientHello cipher suites must not be empty"
 
   let mut extensions := ← supportedVersionsClientExtension
-  extensions := extensions ++ (← supportedGroupsClientExtension cfg.p256PublicKey.isSome
-    cfg.p384PublicKey.isSome cfg.p521PublicKey.isSome cfg.hybridPublicKey.isSome)
+  extensions := extensions ++ (← supportedGroupsClientExtension
+    (cfg.advertises .secp256r1 cfg.p256PublicKey) (cfg.advertises .secp384r1 cfg.p384PublicKey)
+    (cfg.advertises .secp521r1 cfg.p521PublicKey)
+    (cfg.advertises .x25519mlkem768 cfg.hybridPublicKey))
   extensions := extensions ++ (← signatureAlgorithmsClientExtension)
   extensions := extensions ++
     (← keyShareClientExtension cfg)
   extensions := extensions ++ (← serverNameExtensionBytes cfg.serverName)
   extensions := extensions ++ (← alpnExtensionBytes cfg.alpnProtocols)
+  extensions := extensions ++ (← cookieExtensionBytes cfg.cookie)
 
   let mut body := appendUInt16 ByteArray.empty legacyTls12Version
   body := body ++ cfg.random
@@ -849,6 +897,66 @@ def parseHelloRetryRequest (msg : Message) : Except String HelloRetryRequest :=
         .error s!"HelloRetryRequest legacy_version must be 0x0303, got {legacyVersion}"
   else
     .error s!"expected HelloRetryRequest ({serverHelloType}), got handshake type {msg.msgType}"
+
+/-- A HelloRetryRequest as the client checks it (RFC 8446 §4.1.4). Unlike
+`HelloRetryRequest` it allows a retry without key_share, which a server sends
+when it only wants the client to echo a cookie. -/
+structure ClientRetryRequest where
+  legacySessionIdEcho : ByteArray
+  cipherSuite : UInt16
+  selectedGroup : Option NamedGroup
+  /-- The cookie extension data (`opaque cookie<1..2^16-1>` with its length). -/
+  cookie : Option ByteArray
+  deriving Inhabited
+
+/-- A cookie extension body must be one non-empty `cookie<1..2^16-1>` vector. -/
+private def checkCookie (data : ByteArray) : Except String Unit := do
+  let (cookie, r) ← ({ bytes := data } : Reader).readVector16
+  r.requireEnd "HelloRetryRequest cookie"
+  if cookie.isEmpty then
+    throw "HelloRetryRequest cookie is empty"
+
+/-- Parse a HelloRetryRequest for the client. It accepts only the extensions
+RFC 8446 §4.1.4 allows there (supported_versions, key_share and cookie), and
+requires TLS 1.3 in supported_versions. -/
+def parseClientRetryRequest (msg : Message) : Except String ClientRetryRequest := do
+  unless msg.msgType == serverHelloType do
+    throw s!"expected HelloRetryRequest ({serverHelloType}), got handshake type {msg.msgType}"
+  let r : Reader := { bytes := msg.body }
+  let (legacyVersion, r) ← r.readUInt16
+  unless legacyVersion == legacyTls12Version do
+    throw s!"HelloRetryRequest legacy_version must be 0x0303, got {legacyVersion}"
+  let (random, r) ← r.take 32
+  unless random == helloRetryRequestRandom do
+    throw "ServerHello random is not the HelloRetryRequest sentinel"
+  let (sessionId, r) ← r.readVector8
+  if sessionId.size > 32 then
+    throw s!"HelloRetryRequest legacy session id exceeds 32 bytes ({sessionId.size})"
+  let (cipherSuite, r) ← r.readUInt16
+  let (compression, r) ← r.readUInt8
+  unless compression == 0 do
+    throw s!"HelloRetryRequest selected non-null legacy compression {compression}"
+  let (extensionBytes, r) ← r.readVector16
+  r.requireEnd "HelloRetryRequest"
+  let extensions ← parseExtensions extensionBytes
+  for extension in extensions do
+    unless extension.extensionType == supportedVersionsExtension ||
+        extension.extensionType == keyShareExtension ||
+        extension.extensionType == cookieExtension do
+      throw s!"HelloRetryRequest carries extension {extension.extensionType}, \
+        which RFC 8446 §4.1.4 does not allow there"
+  let versionExt ← requireExtension extensions supportedVersionsExtension "supported_versions"
+  unless versionExt.data == appendUInt16 ByteArray.empty tls13Version do
+    throw "HelloRetryRequest did not select TLS 1.3"
+  let selectedGroup ← match findExtension? extensions keyShareExtension with
+    | none => pure none
+    | some keyExt => some <$> parseHrrKeyShare keyExt.data
+  let cookie ← match findExtension? extensions cookieExtension with
+    | none => pure none
+    | some cookieExt => do
+      checkCookie cookieExt.data
+      pure (some cookieExt.data)
+  pure { legacySessionIdEcho := sessionId, cipherSuite, selectedGroup, cookie }
 
 structure EncryptedExtensions where
   extensions : Array Extension
@@ -2207,6 +2315,7 @@ private theorem encodeClientHello_frame {cfg : ClientHelloConfig}
         · obtain ⟨_, hu, _⟩ := bind_ok_ex h
           cases hu
         · obtain ⟨_, _, h⟩ := bind_ok_ex h
+          obtain ⟨_, _, h⟩ := bind_ok_ex h
           obtain ⟨_, _, h⟩ := bind_ok_ex h
           obtain ⟨_, _, h⟩ := bind_ok_ex h
           obtain ⟨_, _, h⟩ := bind_ok_ex h

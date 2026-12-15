@@ -1366,11 +1366,13 @@ theorem History.negotiated_application_keys {config : Config} {state : State}
     | requested _ _ called => exact ih ((requested_frame called).2.2.2.2.2.2.2.symm.trans selected)
     | finished _ called _ => cases acceptClientFinished_checks called; cases selected
 
-/-- A retry transcript starts with the framed synthetic message_hash. -/
+/-- A retry transcript is the framed synthetic message_hash followed by the
+framed HelloRetryRequest. -/
 def RetryPrefix (state : State) : Prop :=
   ∃ hash retry : Handshake.Message,
     Handshake.frame hash.msgType hash.body = .ok hash ∧
     hash.msgType = Handshake.messageHashType ∧
+    Handshake.frame retry.msgType retry.body = .ok retry ∧
     state.transcript = hash.encoded ++ retry.encoded
 
 private theorem retry_prefix {state next : State} {message : Handshake.Message}
@@ -1379,7 +1381,9 @@ private theorem retry_prefix {state next : State} {message : Handshake.Message}
     RetryPrefix next := by
   unfold sendHelloRetryRequest at called
   simp only [pure_bind] at called
-  obtain ⟨retry, _, called⟩ := bind_ok called
+  obtain ⟨retry, encoded, called⟩ := bind_ok called
+  have retryCanonical := Handshake.decode_canonical
+    (Handshake.encodeHelloRetryRequest_decode (liftHandshake_ok encoded))
   obtain ⟨hash, framed, called⟩ := bind_ok called
   obtain ⟨_, _, called⟩ := bind_ok called
   have frame := liftHandshake_ok framed
@@ -1389,9 +1393,9 @@ private theorem retry_prefix {state next : State} {message : Handshake.Message}
   split at called
   · obtain ⟨_, _, called⟩ := bind_ok called
     cases called
-    exact ⟨hash, retry, canonical, kind, rfl⟩
+    exact ⟨hash, retry, canonical, kind, retryCanonical, rfl⟩
   · cases called
-    exact ⟨hash, retry, canonical, kind, rfl⟩
+    exact ⟨hash, retry, canonical, kind, retryCanonical, rfl⟩
 
 private theorem hello_retry_prefix {state next : State} {message : Handshake.Message}
     {wire : ByteArray} (called : HelloAccepted state next message wire)
@@ -1420,9 +1424,10 @@ theorem History.retry_prefix {config : Config} {state : State}
     cases event with
     | unchanged same _ =>
       have previousPhase := congrArg State.phase same
-      obtain ⟨hash, retry, canonical, kind, transcript⟩ := ih (previousPhase.trans phase)
+      obtain ⟨hash, retry, canonical, kind, retryCanonical, transcript⟩ :=
+        ih (previousPhase.trans phase)
       have retained := congrArg State.transcript same
-      exact ⟨hash, retry, canonical, kind, retained.symm.trans transcript⟩
+      exact ⟨hash, retry, canonical, kind, retryCanonical, retained.symm.trans transcript⟩
     | opened _ _ => exact ih phase
     | keyUpdate connected called =>
       have current := congrArg State.phase (acceptKeyUpdate_view called)

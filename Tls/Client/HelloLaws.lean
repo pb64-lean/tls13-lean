@@ -197,6 +197,18 @@ private theorem alpnExtensionBytes_spec {protocols : Array String} {bytes : Byte
     obtain ⟨_, _, encoded⟩ := bind_ok_ex encoded
     exact Or.inr ⟨_, encodeExtension_eq encoded⟩
 
+private theorem cookieExtensionBytes_spec {cookie : Option ByteArray} {bytes : ByteArray}
+    (encoded : cookieExtensionBytes cookie = .ok bytes) :
+    ∃ data : Option ByteArray,
+      (∀ d ∈ data, d.size < 2 ^ 16) ∧
+      bytes = extensionsBytes (optionalExtensions cookieExtension data) := by
+  apply optionalExtensions_spec
+  cases cookie with
+  | none => exact Or.inl (Except.ok.inj encoded).symm
+  | some data =>
+    unfold cookieExtensionBytes at encoded
+    exact Or.inr ⟨_, encodeExtension_eq encoded⟩
+
 private def offeredKeyShares (cfg : ClientHelloConfig) : List (UInt16 × ByteArray) :=
   cfg.keyShares
 
@@ -211,6 +223,7 @@ private theorem keyShareClientExtension_spec {cfg : ClientHelloConfig} {bytes : 
   rw [hbytes] at result
   exact result
 
+set_option maxHeartbeats 1600000 in
 private theorem offeredKeyShares_parse (cfg : ClientHelloConfig)
     (hx : cfg.x25519PublicKey.size = 32)
     (hp : ∀ key, cfg.p256PublicKey = some key → key.size = 65)
@@ -222,6 +235,7 @@ private theorem offeredKeyShares_parse (cfg : ClientHelloConfig)
         knownKeyShares (offeredKeyShares cfg)) := by
   apply parseClientKeyShare_body
   all_goals
+    cases hxs : cfg.x25519KeyShare <;>
     cases h256 : cfg.p256PublicKey <;> cases h384 : cfg.p384PublicKey <;>
       cases h521 : cfg.p521PublicKey <;> cases hhybrid : cfg.hybridPublicKey <;>
       simp_all [offeredKeyShares, ClientHelloConfig.keyShares, keyShareEntriesBytes,
@@ -289,6 +303,7 @@ private theorem encodeClientHello_body {cfg : ClientHelloConfig} {msg : Message}
   obtain ⟨keys, hkeys, encoded⟩ := bind_ok_ex encoded
   obtain ⟨names, hnames, encoded⟩ := bind_ok_ex encoded
   obtain ⟨alpn, halpn, encoded⟩ := bind_ok_ex encoded
+  obtain ⟨cookie, hcookie, encoded⟩ := bind_ok_ex encoded
   obtain ⟨sid, hsidbytes, encoded⟩ := bind_ok_ex encoded
   obtain ⟨ciphers, hciphers, encoded⟩ := bind_ok_ex encoded
   obtain ⟨compression, hcompression, encoded⟩ := bind_ok_ex encoded
@@ -319,17 +334,19 @@ private theorem encodeClientHello_body {cfg : ClientHelloConfig} {msg : Message}
   obtain ⟨hkeySize, hkeys⟩ := keyShareClientExtension_spec hkeys
   obtain ⟨nameData, hnameSize, hnames⟩ := serverNameExtensionBytes_spec hnames
   obtain ⟨alpnData, halpnSize, halpn⟩ := alpnExtensionBytes_spec halpn
+  obtain ⟨cookieData, hcookieSize, hcookie⟩ := cookieExtensionBytes_spec hcookie
   let extensions : List Extension :=
     [⟨supportedVersionsExtension, versionData⟩,
       ⟨supportedGroupsExtension, groupData⟩,
       ⟨signatureAlgorithmsExtension, algorithmData⟩,
       clientKeyShareExtension (offeredKeyShares cfg)] ++
     optionalExtensions serverNameExtension nameData ++
-    optionalExtensions alpnExtension alpnData
-  have wire : versions ++ groups ++ algorithms ++ keys ++ names ++ alpn =
+    optionalExtensions alpnExtension alpnData ++
+    optionalExtensions cookieExtension cookieData
+  have wire : versions ++ groups ++ algorithms ++ keys ++ names ++ alpn ++ cookie =
       extensionsBytes extensions := by
-    rw [hver, hgroups, halgorithms, hkeys, hnames, halpn]
-    cases nameData <;> cases alpnData <;>
+    rw [hver, hgroups, halgorithms, hkeys, hnames, halpn, hcookie]
+    cases nameData <;> cases alpnData <;> cases cookieData <;>
       simp [extensions, optionalExtensions, extensionsBytes, ByteArray.append_assoc]
   have cipherNonempty : cfg.cipherSuites.toList.map CipherSuite.code ≠ [] := by
     simpa [Array.isEmpty] using hciphersNonempty
@@ -349,7 +366,7 @@ private theorem encodeClientHello_body {cfg : ClientHelloConfig} {msg : Message}
     exact hextSize
   · intro e member
     simp only [extensions, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at member
-    obtain ((rfl | rfl | rfl | rfl) | member) | member := member
+    obtain (((rfl | rfl | rfl | rfl) | member) | member) | member := member
     · exact hverSize
     · exact hgroupSize
     · exact halgorithmSize
@@ -358,10 +375,12 @@ private theorem encodeClientHello_body {cfg : ClientHelloConfig} {msg : Message}
       exact hnameSize data (by simpa using hdata)
     · obtain ⟨data, hdata, rfl⟩ := List.mem_map.mp member
       exact halpnSize data (by simpa using hdata)
-  · cases nameData <;> cases alpnData <;>
+    · obtain ⟨data, hdata, rfl⟩ := List.mem_map.mp member
+      exact hcookieSize data (by simpa using hdata)
+  · cases nameData <;> cases alpnData <;> cases cookieData <;>
       simp [extensions, optionalExtensions, clientKeyShareExtension,
         supportedVersionsExtension, supportedGroupsExtension, signatureAlgorithmsExtension,
-        keyShareExtension, serverNameExtension, alpnExtension]
+        keyShareExtension, serverNameExtension, alpnExtension, cookieExtension]
   · simp [extensions]
 
 /-- Parsing a generated ClientHello preserves every supplied public share,
@@ -385,7 +404,7 @@ theorem encodeClientHello_parse_share {cfg : ClientHelloConfig}
     (parsed : parseClientHello msg = .ok hello) (group : NamedGroup) :
     ((hello.keyShares.find? (fun share => share.group == group)).map (·.keyExchange)) =
       match group with
-      | .x25519 => some cfg.x25519PublicKey
+      | .x25519 => if cfg.x25519KeyShare then some cfg.x25519PublicKey else none
       | .secp256r1 => cfg.p256PublicKey
       | .secp384r1 => cfg.p384PublicKey
       | .secp521r1 => cfg.p521PublicKey
@@ -393,9 +412,9 @@ theorem encodeClientHello_parse_share {cfg : ClientHelloConfig}
   have groupEq (a b : NamedGroup) : (a == b) = decide (a = b) := by
     cases a <;> cases b <;> rfl
   rw [encodeClientHello_parse_keyShares encoded parsed]
-  cases group <;> cases h256 : cfg.p256PublicKey <;>
+  cases group <;> cases hxs : cfg.x25519KeyShare <;> cases h256 : cfg.p256PublicKey <;>
     cases h384 : cfg.p384PublicKey <;> cases h521 : cfg.p521PublicKey <;> cases hhybrid : cfg.hybridPublicKey <;>
-    simp [ClientHelloConfig.keyShares, h256, h384, h521, hhybrid, knownKeyShares,
+    simp [ClientHelloConfig.keyShares, hxs, h256, h384, h521, hhybrid, knownKeyShares,
       knownKeySharesLoop, pushKnownKeyShare, NamedGroup.ofUInt16?,
       x25519Group, secp256r1Group, secp384r1Group, secp521r1Group, x25519mlkem768Group, groupEq]
 
