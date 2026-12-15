@@ -13,7 +13,11 @@ handles expose `conn.verifiedPeerChain?`.
 32-byte Ed25519 seed. For any supported signing family, use
 `Tls.Identity.createWithKey chain signingKey purpose now requireExplicitPurpose`.
 The key type is `Tls.Signing.Key`. The chain is a leaf-first array of DER
-certificates, limited to ten certificates and 1 MiB in total.
+certificates, limited to ten certificates and 1 MiB in total. The wire limit
+counts the entire Certificate body, including length fields and extensions.
+The client accepts up to 16 entries and 1 MiB. A server using `clientAuth`
+applies `maximumCertificates` and `maximumCertificateBytes`, with a hard
+ceiling of 1 MiB. Request-only mode retains a 256 KiB body limit.
 
 Load unencrypted keys with `TLS13.X509.PrivateKey.decodePEM` or `decodeDER`.
 Both return `Except String TLS13.X509.PrivateKey`. Import `Tls.Identity` to
@@ -60,6 +64,9 @@ storage. The Lean heap has no private-key zeroization guarantee.
 The client selects the first compatible algorithm from the server's initial
 CertificateRequest. Selection checks both the key family and the leaf's
 SubjectPublicKeyInfo (SPKI), including restrictions on RSA-PSS keys.
+A recognized `oid_filters` request requires the corresponding KeyUsage or
+ExtendedKeyUsage extension and all requested bits or purposes on the leaf.
+The client withholds its credential when those filters fail.
 For CertificateVerify, a restricted PSS key must specify the selected hash,
 matching MGF1 hash and exact digest-width salt length
 ([RFC 9846 §4.3.3](https://www.rfc-editor.org/rfc/rfc9846#section-4.3.3)).
@@ -148,7 +155,10 @@ PSK resumption authenticates the new Finished using a cached credential.
 Keep resumption tickets secret, protect their integrity and scope them to
 the original service and policy. The authenticated client validates the
 cached chain at the current time. A server configured with `clientAuth`
-requires a new handshake with certificate authentication.
+requires a new handshake with certificate authentication. Request-only
+servers issue identity-bearing tickets only after client Finished verifies.
+Restoration rechecks the leaf's validity interval, the active compatibility
+profile and the current RSA size policy.
 
 The default server `ClientAuthPolicy` requires a certificate and explicit
 clientAuth EKU. Set `required := false` to allow an empty list. An invalid

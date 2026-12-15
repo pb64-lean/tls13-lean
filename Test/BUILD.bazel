@@ -129,7 +129,11 @@ lean_test(
 lean_test(
     name = "tls_handshake_test",
     srcs = ["TlsHandshakeTest.lean"],
-    data = ["Fixtures/Tls/server_cert.pem"],
+    data = [
+        "Fixtures/Tls/server_cert.pem",
+        "Fixtures/Identity/client.pem",
+        "Fixtures/Identity/client-key.der",
+    ],
     deps = ["//Tls:tls"],
 )
 
@@ -140,6 +144,21 @@ lean_test(
     srcs = ["TlsCipherSuiteTest.lean"],
     data = ["Fixtures/Tls/server_cert.pem"],
     deps = ["//Tls:engine"],
+)
+
+_CONTROL_FIXTURES = [
+    "Fixtures/Identity/" + name + suffix
+    for name in ["root", "client", "server"]
+    for suffix in [".pem", "-key.pem"]
+]
+
+lean_test(
+    name = "tls_control_test",
+    srcs = ["TlsControlTest.lean"],
+    deps = ["//Tls:engine"],
+    args = ["$(rootpath :" + path + ")" for path in _CONTROL_FIXTURES],
+    data = _CONTROL_FIXTURES,
+    size = "small",
 )
 
 lean_test(

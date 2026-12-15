@@ -25,7 +25,9 @@ The TLS implementation and its cryptographic primitives link no OpenSSL. The Lea
 
 RSA signing and signature verification default to **2048–8192 bits**. Where available, `allowWeakRSA := true` relaxes only the minimum for legacy compatibility. The strict X.509 verifier and the client's server CertificateVerify check retain the minimum.
 
-The library omits 0-RTT early data, post-handshake client authentication, CRL/OCSP revocation, and TLS 1.2 protocol state machines (though `HaclStar.ECDSA.signHandshakeDigest` / `verifyHandshakeDigest` expose bounded SHA-1/SHA-2 digest primitives for downstream TLS 1.2 callers).
+The server defaults to `CompatProfile.strict`. It requires an ordered, unique subset of supported groups in `key_share`, checks PSK modes and binders, and declines the `early_data` offer without negotiating 0-RTT. When both sides offer ALPN, a mismatch fails the handshake. Set `compatProfile := .go124` on `Tls.Server.Config` or `Tls.IO.ServerAcceptConfig` only for legacy compatibility. This relaxes ClientHello checks and request-only ECDSA curve binding, permits the Go HTTP/2 versus HTTP/1.1 ALPN exception, and rejects an early-data offer. The client always enforces strict server extension placement.
+
+The library omits 0-RTT application data, post-handshake client authentication, CRL/OCSP revocation, and TLS 1.2 protocol state machines (though `HaclStar.ECDSA.signHandshakeDigest` / `verifyHandshakeDigest` expose bounded SHA-1/SHA-2 digest primitives for downstream TLS 1.2 callers).
 
 *(RFC 9846 obsoletes RFC 8446; compatibility identifiers such as `rfc8446` and `masterSecret` remain where they name unchanged wire labels or RFC 8448 vectors.)*
 
@@ -197,10 +199,11 @@ Custom transports must send the entire buffer or throw. Implement
 wake any blocked receive and prevent later receives from blocking.
 
 For servers, `Tls.IO.accept transport resolveConfig` calls the resolver with
-the first parsed ClientHello. Use `hello.serverName` and `hello.alpnProtocols`
+the first parsed ClientHello. Use `hello.serverName` and `hello.alpnProtocolBytes`
 to select an identity and policy in `Tls.IO.ServerAcceptConfig`. These are
-unauthenticated routing hints. The pure equivalent, `Tls.Server.peekClientHello`,
-returns `none` for incomplete input. Retain the original bytes, append new
+unauthenticated routing hints. The text view `hello.alpnProtocols` omits
+non-UTF-8 offers. Negotiation compares the original protocol bytes.
+The pure equivalent, `Tls.Server.peekClientHello`, returns `none` for incomplete input. Retain the original bytes, append new
 input, and feed the full buffer once to the selected server.
 
 Both handles expose `verifiedPeerChain?`, `alpnSelected`, `resumed`,
@@ -211,6 +214,21 @@ keys before writes within 1,024 records of the suite limit. Use
 `rekeyThreshold` to rotate earlier. The record layer enforces a hard limit of
 2^24 records per AES-GCM key and 2^64 − 1 per ChaCha20-Poly1305 key
 ([RFC 9846 §5.5](https://www.rfc-editor.org/rfc/rfc9846#section-5.5)).
+
+Both endpoints check handshake lengths as soon as the four-byte header arrives.
+They retain fragments separately until a complete message is available.
+Use `state.handshakeBuffer.size` for a constant-time byte count.
+Reading `state.handshakeBuffered` materializes the retained bytes in wire order.
+The client allows a 1 MiB Certificate body, 64 bytes for Finished, one byte
+for KeyUpdate and 64 KiB for each other accepted message. The server limits
+ClientHello to 64 KiB and enforces `ClientAuthPolicy.maximumCertificates` while
+decoding the certificate list. When declining early data, the strict server
+discards at most 64 KiB of early ciphertext, including record headers.
+
+Both endpoints reject a third compatibility ChangeCipherSpec during a handshake
+and a fifth `user_canceled` alert on a connection. They also limit consecutive
+received KeyUpdates to 16 and empty application records to 32. Sending or
+receiving nonempty application data resets both of these last two counters.
 
 ### Resumption and key rotation
 
@@ -245,6 +263,8 @@ a full handshake.
 - Before feeding a potential HelloRetryRequest, update the client clock with `state.withTicketTime nowNanos`. While waiting for the second ClientHello, rebuild the server's `SessionTicket.authenticatedConfig` with the current time, the same key snapshot, and the connection's still-unused nonce and age mask. Both callbacks capture the time. The IO runtime handles both updates automatically.
 - Call `Client.exportResumptionTickets state nowNanos` when each batch of tickets arrives. Drain `state.receivedTickets` after caching to preserve receipt times. Supply `Client.Config.resumptionTicket` and `nowNanos` on reuse. Set `requestTickets := false` to omit PSK modes when connecting without a ticket.
 - Both engines process complete records in wire order before reporting a later framing error. They ignore bytes after `close_notify`, even in the same chunk.
+- On transport EOF call `Client.receiveEOF state` or `Server.receiveEOF state`. Only a peer's orderly close succeeds. A bare EOF, a local-only close or a fatal shutdown returns `unexpectedEOF`.
+- Sealing a fatal alert or processing one from the peer sets `fatalClosed`, closes both directions, and drops the traffic and exporter secrets in the returned state. Further feeds, writes, closes, key updates, fatal alerts and exports fail.
 
 Used in sibling repositories including `lean-object-store`, `pg-lean`, `grpc-lean`, `http2-lean`, and `ws-lean`.
 
@@ -283,6 +303,8 @@ requirements, rotation and the difference between presentation and trust.
 
 `Tls.Server.Config.retryCookie := some bytes` requests a cookie echo even when a usable share is present. In that case the client repeats its original shares byte for byte. If no mutual share is present, the server requests both the cookie and one new share. With the default `none`, the server requests a new share only when its group selection requires one. The cookie must be nonempty. Before sending a retry, the server checks that the echo and any replacement key share fit within the 65,536-byte ClientHello body limit. Oversized cookies return `invalidConfig`. The server keeps the expected bytes until it validates the second ClientHello.
 
+The first ClientHello record uses legacy record version `0x0301`. Continuations, the second ClientHello, and strict plaintext alerts (including routing failures) use `0x0303`. Before selecting a group or sending a retry, the strict server requires `supported_groups`, `key_share` and `signature_algorithms` when the client offers no PSK. With a PSK, `supported_groups` and `key_share` must still appear together. An empty `key_share` vector requests a retry. After a retry the server compares the ordered extension bytes, excluding only `key_share`, `cookie`, `pre_shared_key`, `early_data` and `padding`.
+
 Write the `wireBytes` returned by each `feed` in order. After a retry these include the second ClientHello, preceded by a single compatibility ChangeCipherSpec when the client uses a nonempty legacy session ID. Both peers fragment large retry messages across records. The client rejects a second retry, a request for a share it already sent, or a final ServerHello that changes the retry's suite or requested group.
 
 ---
@@ -294,7 +316,8 @@ Two distinct layers are machine-checked, and their boundary is enforced mechanic
 1. **Lean protocol & X.509 laws (checked by Lean's kernel in this repo):** Proofs are stated directly over the executable definitions — not a separate abstract model — covering:
    - **Key schedule:** `TLS13.KeySchedule.Spec` encodes RFC 8446 §7.1's derivation tree as data; `Refinement` proves the executable SHA-256 and SHA-384 schedules compute that exact tree for any abstract HKDF, plus byte-exact `HkdfLabel` encoding (`hkdfLabel_bytes`), linked directly into both engines.
    - **DER & X.509:** Strict DER single-TLV framing canonicity (`Reader.readTLV_canonical`, `decode_canonical`), exact-slice retention (`Certificate.decode_tbs_encoded`), issuer verification over retained TBS bytes (`Chain.checkIssuer_verifies`), leaf KeyUsage, path-wide EKU and name constraints, policy validation, SAN-only identities, RSA-PSS guards, and `PeerTrust` / `PeerPolicies` / `PeerURI` / `PeerIP` invariants.
-   - **Record & Handshake codecs:** Byte conservation, fragmentation independence, `open`/`seal` inversion parametric over the AEAD, non-wrapping sequence progression, ClientHello canonicity (`parseClientHello_canonical`), retry transcript construction (`acceptHelloRetryRequest_messageHash`), exact cookie and key-share checks (`checkRetryClientHello_cookie`), retry equality (`checkRetryClientHello_body_eq`), and finite write-trace `(key, nonce)` distinctness. `run_nonce_nodup` requires distinct AEAD keys in the deterministic `runWriteEpochs` list. `run_nonce_trace_spec` also ties each key and IV to its scheduled traffic secret. The server’s `feedWithFailure_write_error` accounts for the full output retained on failure, including a terminal signing or ticket flight.
+   - **Record & Handshake codecs:** Byte conservation, fragmentation independence, `open`/`seal` inversion parametric over the AEAD, non-wrapping sequence progression, ClientHello canonicity (`parseClientHello_canonical`), retry transcript construction (`acceptHelloRetryRequest_messageHash`), exact cookie and key-share checks (`checkRetryClientHello_cookie`), retry equality (`checkRetryClientHello_body_eq`), permitted extension changes (`checkRetryClientHello_permitted_deltas`), and finite write-trace `(key, nonce)` distinctness. `run_nonce_nodup` requires distinct AEAD keys in the deterministic `runWriteEpochs` list. `run_nonce_trace_spec` also ties each key and IV to its scheduled traffic secret. The server’s `feedWithFailure_write_error` accounts for the full output retained on failure, including any retained signing prefix. A fatal alert uses the final write epoch before the trace terminates.
+   - **Hybrid key exchange** checks two 32-byte contributions. `Tls.Hybrid.combiner_injective` and `Tls.Authentication.Agreement.hybrid_pq_robustness` tie shared-secret agreement to both underlying results. `Tls.Hybrid.combiner_robustness` reduces prediction of the concatenation to prediction of the remaining component when either component is known.
    - **State machines & Authentication:** Phase-indexed `State.WellFormed` invariants, `Finished`-gated transition to `connected`, plaintext delivery only while `connected`, orderly half-close / KeyUpdate laws, session-ticket & client-certificate laws, and conditional peer-authentication / application-origin theorems in `//Tls:authentication` (see [AUTHENTICATION.md](AUTHENTICATION.md)).
 2. **Native C/ASM primitives (external verification + empirical KATs):** The build relies on upstream F\*/Vale, Coq, and CBMC proofs within the scopes described above. NIST, RFC, OpenSSL, and Go test vectors exercise the primitives through the `HaclStar/shim/*.c` adapters. **If a theorem and a known-answer test ever disagree, the test wins and the specification is wrong.**
 
@@ -326,7 +349,7 @@ The trusted computing base includes the OS randomness source, `HaclStar/shim/*.{
 | Group | Targets |
 | --- | --- |
 | **Native crypto KATs & edge cases** | `hacl_kat_test`, `aes_gcm_test` (Vale + BearSSL), `rsa_test` (raw & CRT, blinding, faults), `nist_ec_test` (P-224/256/384/521 ECDSA & ECDH), `mlkem768_test` (FIPS 203 ACVP + implicit rejection), `pbkdf2_test`, `tls_ecdh_primitive_test`, `tls_mlkem_primitive_test` (100 Go vectors), `tls_p224_primitive_test` |
-| **TLS 1.3 protocol & engines** | `tls_record_test`, `tls_client_test`, `tls_handshake_test`, `tls_cipher_suite_test`, `tls_signing_test`, `tls_rsa_test`, `tls_ecdsa_test` (RFC 6979 and OS samplers), `tls_runtime_test`, `tls_p224_test`, `tls_key_exchange_test`, `tls_session_test`, `tls_peer_certificate_test`, `tls_server_interop_test`, `workload_identity_test`, `exporter_test` (RFC 8446 §7.5 against OpenSSL) |
+| **TLS 1.3 protocol & engines** | `tls_record_test`, `tls_control_test`, `tls_client_test`, `tls_handshake_test`, `tls_cipher_suite_test`, `tls_signing_test`, `tls_rsa_test`, `tls_ecdsa_test` (RFC 6979 and OS samplers), `tls_runtime_test`, `tls_p224_test`, `tls_key_exchange_test`, `tls_session_test`, `tls_peer_certificate_test`, `tls_server_interop_test`, `workload_identity_test`, `exporter_test` (RFC 8446 §7.5 against OpenSSL) |
 | **X.509 & PKIX** | `private_key_test`, `x509_der_test`, `x509_certificate_test`, `x509_chain_test`, `x509_signature_test`, `x509_hostname_test`, `x509_channel_binding_test`, `peer_ip_test`, `peer_uri_test` (2,946 Go vectors), `peer_trust_test`, `peer_policies_test` |
 | **Assurance audits** | `//HaclStar:haclstar_assurance`, `//TLS13:tls13_assurance`, `//Tls:tls_assurance` |
 

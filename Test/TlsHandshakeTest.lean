@@ -1,4 +1,5 @@
 import Tls.Server
+import Tls.Client
 
 /-!
 Wire-level tests for the shared TLS 1.3 handshake codecs. The rich ClientHello
@@ -283,6 +284,17 @@ private def testRetryCookies (config : Server.Config) : IO Unit := do
         let altered := baseExtensions ++ ext 51 (v16 changed) ++ ext 44 (v16 cookie)
         expectInvalidRetry "cookie-only retry changed key_share"
           (Server.feed flight.state (← wire altered))
+    let greaseExt := ext 0x7a7a (ByteArray.mk #[0x01, 0x00, 0xff])
+    let withOpaque ← unwrapServer "retry with GREASE and padding"
+      (Server.feed server (← wire (first ++ greaseExt ++ ext 21 (repeated 3 0) ++ ext 42 .empty)))
+    let echoed := second ++ ext 44 (v16 cookie) ++ ext 21 (repeated 8 0)
+    for extra in [ByteArray.empty, greaseExt.set! (greaseExt.size - 1) 0, greaseExt ++ ext 0x9a9a .empty] do
+      expectInvalidRetry "changed, missing or added opaque CH2 extension"
+        (Server.feed withOpaque.state (← wire (echoed ++ extra)))
+    expectInvalidRetry "CH2 non-delta extension moved"
+      (Server.feed withOpaque.state (← wire (greaseExt ++ echoed)))
+    let _ ← unwrapServer "allow CH2 padding change, early_data removal and cookie/share changes"
+      (Server.feed withOpaque.state (← wire (echoed ++ greaseExt)))
     let accepted ← unwrapServer "accept echoed cookie"
       (Server.feed flight.state (← wire (second ++ ext 44 (v16 cookie))))
     check "server retained retry cookie after CH2"
@@ -306,7 +318,9 @@ private def testRequiredExtensionAndEmptyRecordFailures
     (makeClientHello (some noSupportedGroups))
   let noSupportedGroupsWire ← unwrapRecord "record missing supported_groups"
     (Record.encodePlaintext .handshake noSupportedGroupsMessage.encoded)
-  match Server.feed (Server.start serverConfig) noSupportedGroupsWire with
+  expectMissingExtension "missing supported_groups" Handshake.supportedGroupsExtension
+    (Server.feed (Server.start serverConfig) noSupportedGroupsWire)
+  match Server.feed (Server.start {serverConfig with compatProfile := .go124}) noSupportedGroupsWire with
   | .error .noSupportedGroup => pure ()
   | .error error =>
       throw (IO.userError s!"missing supported_groups: wrong error: {error}")
@@ -322,8 +336,12 @@ private def testRequiredExtensionAndEmptyRecordFailures
     (makeClientHello (some noKeyShare))
   let noKeyShareWire ← unwrapRecord "record missing key_share"
     (Record.encodePlaintext .handshake noKeyShareMessage.encoded)
-  let noKeyShareRetry ← unwrapServer "server retries absent key_share"
+  check "missing key_share confused with empty key_share"
+    (!(← IO.ofExcept (Handshake.parseClientHello noKeyShareMessage)).hasKeyShareExtension)
+  expectMissingExtension "missing key_share" Handshake.keyShareExtension
     (Server.feed (Server.start serverConfig) noKeyShareWire)
+  let noKeyShareRetry ← unwrapServer "Go server retries absent key_share"
+    (Server.feed (Server.start {serverConfig with compatProfile := .go124}) noKeyShareWire)
   checkRetryFlight "absent key_share" noKeyShareMessage noKeyShareRetry
 
   let noSignatureAlgorithms :=
@@ -341,6 +359,258 @@ private def testRequiredExtensionAndEmptyRecordFailures
   check "missing extension does not map to missing_extension alert"
     (Server.Error.fatalAlertDescription?
       (.missingRequiredExtension Handshake.signatureAlgorithmsExtension) == some 109)
+
+private def expectServerAlert (label : String) (alert : UInt8)
+    (result : Except Server.Error Server.Output) : IO Unit := do
+  let .error e := result | throw (IO.userError s!"{label} unexpectedly accepted")
+  check s!"{label} expected {alert}, got {e}" (e.fatalAlertDescription? == some alert)
+
+/-- Exercise policy through the record decoder, including non-UTF-8 ALPN and
+PSK syntax when no ticket keys are installed. -/
+private def testProfiles (config : Server.Config) : IO Unit := do
+  let strict := Server.start {config with alpnProtocols := ["h2"]}
+  let compat := Server.start {config with alpnProtocols := ["h2"], compatProfile := .go124}
+  check "server did not default to strict" (strict.compatProfile == .strict)
+  let noSessionId ← IO.ofExcept (Client.start {
+    clientRandom := repeated 32 0x50, x25519Private := repeated 32 0x51})
+  let flight ← unwrapServer "empty legacy_session_id" (Server.feed strict noSessionId.wireBytes)
+  let (_, records) ← unwrapRecord "empty session ID flight"
+    (({} : Record.Decoder).feed flight.wireBytes)
+  check "server sent compatibility CCS without a session ID"
+    (!flight.state.compatibilityCcsSent && !records.any (·.contentType == .changeCipherSpec))
+  let wire := fun (extensions : ByteArray) (version : UInt16) => do
+    let msg ← IO.ofExcept (makeClientHello (some extensions))
+    let bytes := u16 version ++ msg.body.extract 2 msg.body.size
+    let frame ← IO.ofExcept (Handshake.frame Handshake.clientHelloType bytes)
+    unwrapRecord "profile ClientHello" (Record.encodePlaintext .handshake frame.encoded)
+  let base := ext 43 (v8 (u16 0x0304)) ++ ext 13 (v16 (u16 Handshake.ed25519))
+  let supported := ext 10 (v16 (u16 0x7a7a ++ u16 Handshake.x25519Group))
+  let x := keyShare Handshake.x25519Group (repeated 32 0x44)
+  let shares := fun bytes => ext 51 (v16 bytes)
+  let regular := base ++ supported ++ shares x
+  for version in [0x0301, 0x0302, 0x0304] do
+    let hello ← wire regular version
+    expectServerAlert "invalid legacy_version" 70 (Server.feed strict hello)
+    let selected ← unwrapServer "Go legacy_version" (Server.feed compat hello)
+    check "Go legacy_version did not complete the flight"
+      (selected.state.phase == .waitingClientFinished)
+  for entries in [x ++ x, x ++ keyShare 0x7a7a (repeated 1 1),
+      keyShare 0x1a1a (repeated 1 1) ++ x] do
+    let hello ← wire (base ++ supported ++ shares entries) 0x0303
+    expectServerAlert "duplicate, reordered or unadvertised key share" 47 (Server.feed strict hello)
+    let _ ← unwrapServer "Go loose key shares" (Server.feed compat hello)
+  let duplicateGroups := ext 10 (v16 (u16 Handshake.x25519Group ++ u16 Handshake.x25519Group))
+  expectServerAlert "duplicate shares even with repeated group IDs" 47
+    (Server.feed strict (← wire (base ++ duplicateGroups ++ shares (x ++ x)) 0x0303))
+  let psk := fun binders => ext 41 (v16 (v16 "identity".toUTF8 ++ u32 0) ++ v16 binders)
+  let modes := ext 45 (v8 (ByteArray.mk #[1]))
+  let full := v8 (repeated 32 0x11)
+  for (binders, alert) in [(v8 (repeated 31 0x11), 50), (full ++ full, 47)] do
+    let hello ← wire (regular ++ modes ++ psk binders) 0x0303
+    expectServerAlert "invalid PSK binder shape" alert (Server.feed strict hello)
+    let _ ← unwrapServer "Go PSK fallback" (Server.feed compat hello)
+  let nonfinal ← wire (regular ++ modes ++ psk full ++ ext 21 .empty) 0x0303
+  let compressed ← IO.ofExcept (makeClientHello (some regular) ⟨#[1]⟩)
+  for hello in [nonfinal, ← unwrapRecord "compression" (Record.encodePlaintext .handshake compressed.encoded)] do
+    for (state, version, description) in [(strict, 3, 47), (compat, 1, 10)] do
+      let .error failed := Server.feedWithFailure state hello
+        | throw (IO.userError "invalid ClientHello parameter accepted")
+      let alert ← unwrapServer "ClientHello parameter alert" (Server.sealFailureAlert failed.state failed.error)
+      check "ClientHello parameter alert description or legacy_record_version"
+        (failed.error.fatalAlertDescription? == some description &&
+          alert.wireBytes == ByteArray.mk #[21,3,version,0,2,2,description])
+  for offer in [ByteArray.empty, psk full] do
+    let emptyModes ← wire (regular ++ ext 45 (v8 .empty) ++ offer) 0x0303
+    expectServerAlert "empty PSK modes" 50 (Server.feed strict emptyModes)
+    let _ ← unwrapServer "Go empty PSK modes" (Server.feed compat emptyModes)
+  let early ← wire (regular ++ ext 42 .empty ++ modes ++ psk full) 0x0303
+  expectServerAlert "Go early_data" 110 (Server.feed compat early)
+  let declined ← unwrapServer "decline early_data"
+    (Server.feed {strict with requestClientCertificate := true} early)
+  check "early_data interrupted the full handshake" (declined.state.phase == .waitingClientFinished)
+  let (_, tail) ← IO.ofExcept (Handshake.decodeOne declined.state.transcript)
+  let (_, tail) ← IO.ofExcept (Handshake.decodeOne tail)
+  let (msg, _) ← IO.ofExcept (Handshake.decodeOne tail)
+  let ee ← IO.ofExcept (Handshake.parseEncryptedExtensions msg)
+  check "early_data advertised by server" (!ee.extensions.any (·.extensionType == 42))
+  let alpn := fun names => ext 16 (v16 names)
+  let http ← wire (regular ++ alpn (v8 "http/1.1".toUTF8)) 0x0303
+  expectServerAlert "h2-only mismatch" 120 (Server.feed strict http)
+  let bypass ← unwrapServer "Go h2 mismatch fallback" (Server.feed compat http)
+  check "Go fallback incorrectly selected ALPN" bypass.state.alpnSelected.isNone
+  let binary := v8 (ByteArray.mk #[0xff, 0x00, 0xfe])
+  expectServerAlert "opaque ALPN request treated as absent" 120
+    (Server.feed strict (← wire (regular ++ alpn binary) 0x0303))
+  let mixed ← unwrapServer "mixed binary ALPN negotiation"
+    (Server.feed strict (← wire (regular ++ alpn (binary ++ v8 "h2".toUTF8)) 0x0303))
+  check "ALPN byte match was lost" (mixed.state.alpnSelected == some "h2")
+
+private def testLargeExtensionBlock : IO Unit := do
+  -- Fill the 16-bit vector to within three bytes of its maximum length.
+  let mut bytes := ByteArray.empty
+  for i in [:16383] do
+    bytes := Handshake.appendUInt16 (Handshake.appendUInt16 bytes i.toUInt16) 0
+  let parsed ← IO.ofExcept (Handshake.parseExtensions bytes)
+  check "large extension block lost wire order" (parsed.size == 16383 &&
+    parsed[0]!.extensionType == 0 && parsed[16382]!.extensionType == 16382)
+  expectError "duplicate at end of large extension block"
+    (Handshake.parseExtensions (bytes ++ ext 0 .empty))
+
+private def expectClientAlert (label : String) (alert : UInt8)
+    (result : Except Client.Error Client.Output) : IO Unit := do
+  let .error e := result | throw (IO.userError s!"{label} unexpectedly accepted")
+  check s!"{label} expected {alert}, got {e}" (e.fatalAlertDescription? == some alert)
+
+private def protectedHandshake (state : Client.State) (bytes : ByteArray) : IO ByteArray := do
+  let some keys := state.readKeys? | throw (IO.userError "missing handshake read keys")
+  pure (← unwrapRecord "seal server flight" (Record.«seal» keys .handshake bytes)).2
+
+private def testClientExtensions (certDer : ByteArray) : IO Unit := do
+  let config : Client.Config := {clientRandom := repeated 32 0x10, x25519Private := repeated 32 0x20}
+  let client ← IO.ofExcept (Client.start config)
+  check "initial record is not 0x0301" (client.wireBytes.extract 1 3 == u16 0x0301)
+  let strict := client.state
+  let hello := fun extra => do
+    let share := keyShare Handshake.x25519Group (HaclStar.X25519.base (repeated 32 0x30))
+    let exts := ext 43 (u16 0x0304) ++ ext 51 share ++ extra
+    let msg ← IO.ofExcept (Handshake.frame Handshake.serverHelloType
+      (u16 0x0303 ++ repeated 32 0x40 ++ v8 .empty ++ u16 0x1303 ++
+        ByteArray.mk #[0] ++ v16 exts))
+    unwrapRecord "ServerHello" (Record.encodePlaintext .handshake msg.encoded)
+  for t in [0, 5, 10, 13, 16, 21, 42, 44, 45, 48, 50] do
+    expectClientAlert s!"misplaced ServerHello extension {t}" 47
+      (Client.feed strict (← hello (ext t .empty)))
+  for extra in [ext 0x7a7a .empty, ext 41 (u16 0)] do
+    expectClientAlert "unknown or unsolicited ServerHello extension" 110
+      (Client.feed strict (← hello extra))
+  let accepted ← IO.ofExcept (Client.feed strict (← hello .empty))
+  let ee := fun exts => IO.ofExcept (Handshake.frame Handshake.encryptedExtensionsType (v16 exts))
+  let sendEE := fun state exts => do
+    let wire ← protectedHandshake state (← ee exts).encoded
+    pure (Client.feed state wire)
+  for t in [5, 13, 21, 41, 43, 44, 45, 48, 50, 51] do
+    expectClientAlert s!"misplaced EncryptedExtensions extension {t}" 47
+      (← sendEE accepted.state (ext t .empty))
+  let alpn := ext 16 (v16 (v8 "h2".toUTF8))
+  for extra in [ext 0x7a7a .empty, ext 0 .empty, ext 42 .empty, alpn] do
+    expectClientAlert "unknown or unsolicited EncryptedExtensions" 110
+      (← sendEE accepted.state extra)
+  let withOffers ← IO.ofExcept (Client.start {config with
+    serverName := some "localhost", alpnProtocols := #["h2"]})
+  let offered ← IO.ofExcept (Client.feed withOffers.state (← hello .empty))
+  expectClientAlert "nonempty server_name acknowledgment" 50
+    (← sendEE offered.state (ext 0 (ByteArray.mk #[1])))
+  let selected ← IO.ofExcept (← sendEE offered.state
+    (ext 0 .empty ++ alpn ++ ext 10 (v16 (u16 Handshake.x25519Group))))
+  check "valid solicited extensions rejected" (selected.state.alpnSelected == some "h2")
+  let waiting ← IO.ofExcept (← sendEE accepted.state .empty)
+  let entry ← IO.ofExcept (Handshake.encodeVector24 certDer)
+  let sendCert := fun list => do
+    let body := v8 .empty ++ (← IO.ofExcept (Handshake.encodeVector24 list))
+    let msg ← IO.ofExcept (Handshake.frame Handshake.certificateType body)
+    pure (Client.feed waiting.state (← protectedHandshake waiting.state msg.encoded))
+  let sendRequest := fun extra => do
+    let extensions := ext 13 (v16 (u16 Handshake.ed25519)) ++ extra
+    let msg ← IO.ofExcept (Handshake.frame Handshake.certificateRequestType
+      (v8 .empty ++ v16 extensions))
+    pure (Client.feed waiting.state (← protectedHandshake waiting.state msg.encoded))
+  let connected := {waiting.state with phase := .connected}
+  let sendTicket := fun extra => do
+    let msg ← IO.ofExcept (Handshake.frame Handshake.newSessionTicketType
+      (u32 60 ++ u32 0 ++ v8 .empty ++ v16 "ticket".toUTF8 ++ v16 extra))
+    pure (Client.feed connected (← protectedHandshake connected msg.encoded))
+  for t in [0, 10, 16, 21, 41, 43, 44, 45, 49, 51] do
+    let misplaced := ext t .empty
+    expectClientAlert s!"misplaced CertificateEntry extension {t}" 47
+      (← sendCert (entry ++ v16 misplaced))
+    expectClientAlert s!"misplaced CertificateRequest extension {t}" 47 (← sendRequest misplaced)
+    expectClientAlert s!"misplaced NewSessionTicket extension {t}" 47 (← sendTicket misplaced)
+  for t in [13, 47, 48, 50] do
+    expectClientAlert s!"misplaced intermediate extension {t}" 47
+      (← sendCert (entry ++ v16 .empty ++ entry ++ v16 (ext t .empty)))
+    expectClientAlert s!"misplaced NewSessionTicket extension {t}" 47 (← sendTicket (ext t .empty))
+  expectClientAlert "early_data in CertificateRequest" 47 (← sendRequest (ext 42 (u32 123)))
+  expectClientAlert "malformed early_data in NewSessionTicket" 50 (← sendTicket (ext 42 (u16 123)))
+  let unknown := ext 0x7a7a .empty
+  let _ ← IO.ofExcept (← sendRequest (unknown ++ ext 5 .empty ++ ext 18 .empty))
+  let _ ← IO.ofExcept (← sendTicket (unknown ++ ext 42 (u32 123)))
+  for extra in [unknown, ext 5 .empty, ext 18 .empty, ext 34 .empty, ext 52 .empty] do
+    expectClientAlert "unsolicited CertificateEntry extension" 110
+      (← sendCert (entry ++ v16 extra))
+  expectClientAlert "unsolicited extension on intermediate" 110
+    (← sendCert (entry ++ v16 .empty ++ entry ++ v16 unknown))
+  expectClientAlert "duplicate CertificateEntry extension" 50
+    (← sendCert (entry ++ v16 (unknown ++ unknown)))
+  let chain ← IO.ofExcept (Handshake.encodeCertificate (Array.replicate 16 certDer))
+  let ok ← IO.ofExcept (Client.feed waiting.state (← protectedHandshake waiting.state chain.encoded))
+  check "16 certificate entries must be accepted" (ok.state.peerCertificates.size == 16)
+  -- Deliberately invalid DER tests that the count limit runs first.
+  let bad ← IO.ofExcept (Handshake.encodeCertificate (Array.replicate 17 (ByteArray.mk #[0])))
+  let .error (.handshakeCodec "too many certificate entries") :=
+      Client.feed waiting.state (← protectedHandshake waiting.state bad.encoded)
+    | throw (IO.userError "17 entries reached DER decoding")
+
+private def testRequestedExtensions (config : Server.Config) : IO Unit := do
+  let client ← IO.ofExcept (Client.start {
+    clientRandom := repeated 32 0x28, x25519Private := repeated 32 0x29})
+  let flight ← unwrapServer "request-only flight"
+    (Server.feed (Server.start {config with requestClientCertificate := true}) client.wireBytes)
+  let some keys := flight.state.readKeys? | throw (IO.userError "missing client handshake keys")
+  let entry ← IO.ofExcept (Handshake.encodeVector24 config.certificateChain[0]!)
+  for (kind, alert) in [(51, 47), (13, 47), (34, 110), (52, 110), (0x7a7a, 110)] do
+    let withExtension := entry ++ v16 (ext kind .empty)
+    for entries in [withExtension, entry ++ v16 .empty ++ withExtension] do
+      let list ← IO.ofExcept (Handshake.encodeVector24 entries)
+      let msg ← IO.ofExcept (Handshake.frame Handshake.certificateType (v8 .empty ++ list))
+      let (_, wire) ← unwrapRecord "client Certificate" (Record.«seal» keys .handshake msg.encoded)
+      expectServerAlert s!"request-only client CertificateEntry extension {kind}" alert
+        (Server.feed flight.state wire)
+      let compat ← unwrapServer "Go request-only extension"
+        (Server.feed {flight.state with compatProfile := .go124} wire)
+      check "Go request-only certificate was discarded" compat.state.pendingPeerIdentity.isSome
+
+private def testOidFilters (serverPem : String) : IO Unit := do
+  let pem ← IO.FS.readFile (← resolveFixture "Test/Fixtures/Identity/client.pem")
+  let key ← IO.FS.readBinFile (← resolveFixture "Test/Fixtures/Identity/client-key.der")
+  let chain ← IO.ofExcept (TLS13.X509.PEM.decodeCertificates pem)
+  let leaf ← IO.ofExcept (TLS13.X509.Certificate.decode chain[0]!)
+  let now := leaf.tbsCertificate.validity.notBefore.unixSeconds + 1
+  let identity ← IO.ofExcept (Identity.create chain (key.extract 16 48) .clientAuth now true)
+  let trustStore ← IO.ofExcept (TLS13.X509.Chain.TrustStore.decodePEM serverPem)
+  let client ← IO.ofExcept (Client.start {
+    clientRandom := repeated 32 0x31, x25519Private := repeated 32 0x32,
+    identity := some identity, peerAuth := some {trustStore, now, hostname := "localhost"}})
+  let sh ← IO.ofExcept (Handshake.encodeServerHello (repeated 32 0x33) .empty
+    .x25519 (HaclStar.X25519.base (repeated 32 0x34)))
+  let ee ← IO.ofExcept (Handshake.encodeEncryptedExtensions none)
+  let accepted ← IO.ofExcept (Client.feed client.state
+    (← unwrapRecord "OID ServerHello" (Record.encodePlaintext .handshake sh.encoded)))
+  let waiting ← IO.ofExcept (Client.feed accepted.state (← protectedHandshake accepted.state ee.encoded))
+  let request := fun filters => Handshake.frame Handshake.certificateRequestType
+    (v8 .empty ++ v16 (ext 13 (v16 (u16 Handshake.ed25519)) ++ ext 48 (v16 filters)))
+  let filterOid := fun id values =>
+    v8 (ByteArray.mk #[6, 3, 0x55, 0x1d, id]) ++ v16 values
+  let purpose := fun id => ByteArray.mk #[6, 8, 0x2b, 6, 1, 5, 5, 7, 3, id]
+  let eku := fun purposes => filterOid 37 (ByteArray.mk #[0x30, purposes.size.toUInt8] ++ purposes)
+  let clientAuth := eku (purpose 2)
+  let digitalSig := filterOid 15 (ByteArray.mk #[3, 2, 7, 0x80])
+  let encipherment := filterOid 15 (ByteArray.mk #[3, 2, 5, 0x20])
+  let unknown := filterOid 0x7f (ByteArray.mk #[0xff])
+  for (filters, wanted) in [
+      (ByteArray.empty, true), (unknown, true), (filterOid 37 .empty, true),
+      (clientAuth, true), (clientAuth ++ digitalSig ++ unknown, true),
+      (eku (purpose 1), false), (eku (purpose 2 ++ purpose 1), false),
+      (clientAuth ++ encipherment, false)] do
+    let msg ← IO.ofExcept (request filters)
+    let checked ← IO.ofExcept (Client.feed waiting.state (← protectedHandshake waiting.state msg.encoded))
+    check "wrong client credential selection for oid_filters"
+      (checked.state.certificateRequested && checked.state.clientCredential?.isSome == wanted)
+  let anyPurpose := eku (ByteArray.mk #[6, 4, 0x55, 0x1d, 37, 0])
+  for filters in [clientAuth ++ clientAuth, unknown ++ unknown, anyPurpose,
+      filterOid 37 (purpose 2), v8 .empty ++ v16 .empty, clientAuth.push 0] do
+    let msg ← IO.ofExcept (request filters)
+    expectClientAlert "malformed oid_filters" 50
+      (Client.feed waiting.state (← protectedHandshake waiting.state msg.encoded))
 
 set_option maxRecDepth 2048 in
 def main : IO Unit := do
@@ -379,6 +649,8 @@ def main : IO Unit := do
     (hello.signatureAlgorithms ==
       #[0x3a3a, Handshake.ed25519, Handshake.ecdsaSecp256r1Sha256])
   check "SNI did not parse" (hello.serverName == some "interop.example")
+  check "opaque ALPN bytes were lost" (hello.alpnProtocolBytes ==
+    #[ByteArray.mk #[0xff, 0xfe], "h2".toUTF8, "http/1.1".toUTF8])
   check "ALPN list changed" (hello.alpnProtocols == #["h2", "http/1.1"])
   check "exact ClientHello transcript bytes were not retained"
     (hello.encoded == richMessage.encoded)
@@ -398,6 +670,11 @@ def main : IO Unit := do
   }
   testRetryCodecs
   testRetryCookies richServerConfig
+  testLargeExtensionBlock
+  testProfiles richServerConfig
+  testClientExtensions certificateDer
+  testRequestedExtensions richServerConfig
+  testOidFilters certificatePem
 
   -- Reassemble one PQ-sized ClientHello across three handshake records and
   -- three unrelated TCP delivery boundaries. The first TCP chunk even ends
@@ -417,11 +694,11 @@ def main : IO Unit := do
   let fragmentedWire := firstRecord ++ secondRecord ++ thirdRecord
   let tcpCut1 := 3
   let tcpCut2 := firstRecord.size + 197
-  let partialHeader ← unwrapServer "buffer partial TLS record header"
+  let partialHeader ← unwrapServer "buffer incomplete TLS record header"
     (Server.feed (Server.start richServerConfig)
       (fragmentedWire.extract 0 tcpCut1))
-  check "partial record header produced output" partialHeader.wireBytes.isEmpty
-  check "partial record header advanced handshake phase"
+  check "incomplete record header produced output" partialHeader.wireBytes.isEmpty
+  check "incomplete record header advanced handshake phase"
     (partialHeader.state.phase == .waitingClientHello)
   let partialSecondRecord ← unwrapServer "buffer fragmented handshake records"
     (Server.feed partialHeader.state
@@ -508,7 +785,8 @@ def main : IO Unit := do
     (makeClientHello (some emptyShares))
   let emptyShareHello ← unwrap "parse empty key_share"
     (Handshake.parseClientHello emptyShareMessage)
-  check "empty key_share was not accepted" emptyShareHello.keyShares.isEmpty
+  check "empty key_share was not accepted"
+    (emptyShareHello.hasKeyShareExtension && emptyShareHello.keyShares.isEmpty)
   check "supported group was lost with empty key_share"
     (emptyShareHello.supportedGroups == #[.x25519])
 
@@ -566,10 +844,10 @@ def main : IO Unit := do
     (Server.feed retryFlight.state changedSecondWire)
   let secondWire ← unwrapRecord "frame second ClientHello record"
     (Record.encodePlaintext .handshake secondMessage.encoded)
-  let partialSecondWire ← unwrapRecord "frame partial second ClientHello"
+  let partialSecondWire ← unwrapRecord "frame second ClientHello prefix"
     (Record.encodePlaintext .handshake
       (secondMessage.encoded.extract 0 11))
-  let partialSecond ← unwrapServer "buffer partial second ClientHello"
+  let partialSecond ← unwrapServer "buffer second ClientHello prefix"
     (Server.feed retryFlight.state partialSecondWire)
   match Server.feed partialSecond.state prematureCcs with
   | .error .interleavedHandshake => pure ()
@@ -584,9 +862,8 @@ def main : IO Unit := do
   check "server changed the group selected by HRR"
     (retryCompleted.state.groupSelected == some .x25519)
 
-  -- This configuration has no ticket provider. Offers without PSK modes and
-  -- changed PSK identities after HRR fall back to certificate authentication;
-  -- the pre_shared_key extension must still be last.
+  -- Syntax admission precedes ticket selection even without a ticket provider.
+  -- Only the Go profile can fall back when PSK modes are absent.
   let pskModes :=
     ext Handshake.pskKeyExchangeModesExtension
       (v8 (ByteArray.empty.push 1))
@@ -608,8 +885,10 @@ def main : IO Unit := do
       offerWithoutModes.modes.isEmpty && !offerWithoutModes.dhe)
   let pskWithoutModesWire ← unwrapRecord "frame PSK without modes record"
     (Record.encodePlaintext .handshake pskWithoutModes.encoded)
-  let pskWithoutModesRetry ← unwrapServer "retry PSK without modes"
+  expectMissingExtension "missing PSK modes" Handshake.pskKeyExchangeModesExtension
     (Server.feed (Server.start richServerConfig) pskWithoutModesWire)
+  let pskWithoutModesRetry ← unwrapServer "Go retry PSK without modes"
+    (Server.feed (Server.start {richServerConfig with compatProfile := .go124}) pskWithoutModesWire)
   checkRetryFlight "PSK without modes" pskWithoutModes pskWithoutModesRetry
   let pskNotFinal ← unwrap "frame non-final PSK"
     (makeClientHello (some

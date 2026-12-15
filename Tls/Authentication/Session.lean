@@ -66,7 +66,7 @@ def server_completion {config : Server.Config} {view : Server.Authentication.Vie
   retained := rfl
 
 /-- The server's policy classification is applied to the Finished source that
-installed these keys. Optional authentication may admit an empty certificate. -/
+installed these keys. Optional authentication may accept an empty certificate. -/
 theorem server_authentication_classified {config : Server.Config}
     {view : Server.Authentication.View} (source : ServerKeySource config view)
     {policy : Server.ClientAuthPolicy} (configured : config.clientAuth = some policy) :
@@ -937,7 +937,7 @@ end ServerContext
 
 /-- One honest client signing and a single context for its paired handshake
 suffice even though `ServerSecurity` covers all witnesses of that pairing.
-The same RSA public key can admit more than one PSS digest. -/
+The same RSA public key can support more than one PSS digest. -/
 theorem serverSecurity_nonempty {model : HaclStar.Model} {config : Server.Config}
     {delivery : Server.Authentication.Delivery config} (session : ServerDelivery delivery)
     {policy : Server.ClientAuthPolicy}

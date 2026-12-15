@@ -25,7 +25,7 @@ def AcceptedHello (before after : State) (message : Handshake.Message) (wire : B
 /-- Proof-only names for private executable helpers. Keeping these wrappers
 noncomputable avoids exporting duplicate code for compiler-private specializations. -/
 noncomputable def FlightAlpn (state : State) (hello : Handshake.ClientHello) : Option String :=
-  selectAlpn state.alpnProtocols hello.alpnProtocols
+  selectAlpn state.alpnProtocols hello.alpnProtocolBytes
 
 noncomputable def FlightFinished (secret transcriptHash : ByteArray) (hash : TLS13.KeySchedule.Hash) : ByteArray :=
   finishedVerifyData secret transcriptHash hash
@@ -75,9 +75,10 @@ private theorem requested_handshake_ok {α : Type} {source : Except String α} {
 
 theorem acceptedHello_source {state next : State} {message : Handshake.Message} {wire : ByteArray}
     (accepted : AcceptedHello state next message wire) :
-    ∃ hello, decodeClientHello message = .ok hello ∧ HelloDispatch state next message hello wire := by
+    ∃ hello, decodeClientHello message state.compatProfile = .ok hello ∧ HelloDispatch state next message hello wire := by
   unfold AcceptedHello acceptClientHello at accepted
   obtain ⟨hello, decoded, accepted⟩ := bind_ok accepted
+  obtain ⟨_, _, accepted⟩ := bind_ok accepted
   obtain ⟨_, _, accepted⟩ := bind_ok accepted
   refine ⟨hello, decoded, ?_⟩
   unfold HelloDispatch
@@ -127,9 +128,9 @@ theorem selectResumption_source {state : State} {hello : Handshake.ClientHello}
     (selected : selectResumption state hello transcriptBeforeHello = .ok (some selection)) :
     state.clientAuth.isSome = false ∧ ∃ config offer,
       state.ticketConfig = some config ∧ SessionTicket.parseOffer hello = .ok offer ∧
-      SessionTicket.select (requestedTicketConfig state.requestClientCertificate config)
+      SessionTicket.select (requestedTicketConfig state.requestClientCertificate config state.maximumPeerRSABits state.compatProfile)
         state.suite offer transcriptBeforeHello = .ok (some selection) ∧
-      Nonempty (SessionTicket.SelectionSource (requestedTicketConfig state.requestClientCertificate config) state.suite
+      Nonempty (SessionTicket.SelectionSource (requestedTicketConfig state.requestClientCertificate config state.maximumPeerRSABits state.compatProfile) state.suite
         (transcriptBeforeHello ++ offer.truncated) 5 0
         (offer.identities.toList.zip offer.binders.toList) selection) := by
   unfold selectResumption at selected
@@ -282,18 +283,18 @@ theorem issueTicketFlight_fields {state : State} {hello : Handshake.ClientHello}
   · exact sealHandshakeFlight_fields sealed
 
 /-- Deferred tickets use the same audited record sealer as immediate tickets. -/
-theorem finishRequestedTicket_source {state next : State} {wire : ByteArray}
-    (issued : finishRequestedTicket state = .ok (next, wire)) :
+private theorem issueRequestedTicket_source {state next : State} {wire : ByteArray}
+    (issued : issueRequestedTicket state = .ok (next, wire)) :
     (next = state ∧ wire = .empty) ∨
       ∃ pending expected keys ticketKeys,
         state.pendingRequestedTicket = some pending ∧
         state.expectedClientFinished? = some expected ∧
         state.writeKeys? = some keys ∧
         issueTicketFlight (ticketStateWithIdentity {state with ticketConfig := some pending.config}
-          (state.pendingPeerIdentity.getD {})) pending.hello pending.master state.transcript expected keys =
+          (state.pendingPeerIdentity.getD {}) pending.originalCreatedAt?) pending.hello pending.master state.transcript expected keys =
           .ok (ticketKeys, wire) ∧
         next = {state with writeKeys? := some ticketKeys, pendingRequestedTicket := none} := by
-  unfold finishRequestedTicket at issued
+  unfold issueRequestedTicket at issued
   simp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at issued
   split at issued
   · rename_i pending captured
@@ -323,19 +324,47 @@ theorem prepareRequestedClientFlight_frame {state next : State}
     cases prepared; exact ⟨rfl, rfl, rfl, rfl⟩
   · cases prepared; exact ⟨rfl, rfl, rfl, rfl⟩
 
-theorem finishRequestedTicket_frame {state next : State} {wire : ByteArray}
-    (issued : finishRequestedTicket state = .ok (next, wire)) :
-    next.phase = state.phase ∧ next.readKeys? = state.readKeys? ∧
-      next.clientApplicationKeys? = state.clientApplicationKeys? := by
-  rcases finishRequestedTicket_source issued with ⟨rfl, _⟩ | ⟨_, _, _, _, _, _, _, _, rfl⟩
-  all_goals exact ⟨rfl, rfl, rfl⟩
+theorem acceptClientFinished_write_frame {state next : State} {message : Handshake.Message}
+    (finished : acceptClientFinished state message = .ok next) :
+    next.writeKeys? = state.writeKeys? ∧ next.sendingKeyUpdates = state.sendingKeyUpdates := by
+  unfold acceptClientFinished at finished
+  obtain ⟨_, _, finished⟩ := bind_ok finished
+  repeat' first | (split at finished) | (cases finished)
+  all_goals exact ⟨rfl, rfl⟩
+
+/-- Any protected deferred ticket is produced only after a successful
+Finished check. It carries precisely the authenticated identity. -/
+theorem finishRequestedTicket_source {state next : State} {message : Handshake.Message}
+    {wire : ByteArray} (issued : finishRequestedTicket state message = .ok (next, wire)) :
+    ∃ completed, acceptClientFinished state message = .ok completed ∧
+      ((next = completed ∧ wire = .empty) ∨
+        ∃ pending expected keys ticketKeys,
+          state.pendingRequestedTicket = some pending ∧
+          state.expectedClientFinished? = some expected ∧
+          state.writeKeys? = some keys ∧
+          issueTicketFlight (ticketStateWithIdentity {state with ticketConfig := some pending.config}
+            (state.pendingPeerIdentity.getD {}) pending.originalCreatedAt?)
+            pending.hello pending.master state.transcript expected keys = .ok (ticketKeys, wire) ∧
+          next = {completed with writeKeys? := some ticketKeys}) := by
+  unfold finishRequestedTicket at issued
+  obtain ⟨completed, checked, issued⟩ := bind_ok issued
+  obtain ⟨⟨ticketed, ticketWire⟩, sealed, issued⟩ := bind_ok issued
+  cases issued
+  refine ⟨completed, checked, ?_⟩
+  rcases issueRequestedTicket_source sealed with ⟨rfl, rfl⟩ |
+      ⟨pending, expected, keys, ticketKeys, captured, predicted, present, flight, rfl⟩
+  · rw [← (acceptClientFinished_write_frame checked).1]
+    exact .inl ⟨rfl, rfl⟩
+  · exact .inr ⟨pending, expected, keys, ticketKeys, captured, predicted, present, flight, rfl⟩
 
 theorem finishRequestedTicket_within {H : CipherSuite → TLS13.KeySchedule.Spec.Hkdf}
-    {state next : State} {wire : ByteArray}
-    (issued : finishRequestedTicket state = .ok (next, wire)) :
+    {state next : State} {message : Handshake.Message} {wire : ByteArray}
+    (issued : finishRequestedTicket state message = .ok (next, wire)) :
     Record.WithinEpoch H state.writeKeys? next.writeKeys? wire := by
-  rcases finishRequestedTicket_source issued with ⟨rfl, rfl⟩ | ⟨_, _, _, _, _, _, present, sealed, rfl⟩
-  · exact Record.WithinEpoch.refl _
+  obtain ⟨_, checked, ⟨rfl, rfl⟩ | ⟨_, _, _, _, _, _, present, sealed, rfl⟩⟩ :=
+    finishRequestedTicket_source issued
+  · rw [(acceptClientFinished_write_frame checked).1]
+    exact Record.WithinEpoch.refl _
   · simp only [present]
     exact issueTicketFlight_within sealed
 
@@ -371,7 +400,7 @@ theorem checkRequestedMessageBound_limit {buffer : ByteArray}
     buffer[1]!.toNat * 65536 + buffer[2]!.toNat * 256 + buffer[3]!.toNat ≤
       (if buffer[0]! == Handshake.certificateType then 262144 else 65536) := by
   unfold checkRequestedMessageBound checkHandshakeMessageBound at checked
-  simp only [header, ite_true, Bool.true_and, Bind.bind, Except.bind, Pure.pure, Except.pure] at checked
+  simp only [header, ite_true, Bool.true_and, show min 262144 1048576 = 262144 by decide, Bind.bind, Except.bind, Pure.pure, Except.pure] at checked
   split at checked <;> split at checked
   all_goals try cases checked
   all_goals simp_all
@@ -380,8 +409,9 @@ theorem checkRequestedMessageBound_limit {buffer : ByteArray}
 /-- A resumed certificate identity passes the provider, request mode, expiry
 and RSA key checks before the PSK binder is checked. -/
 theorem requestedTicketConfig_source {config : SessionTicket.Config} {requested : Bool}
+    {maximum : Nat} {profile : CompatProfile}
     {ticket : ByteArray} {session : SessionTicket.Session}
-    (opened : (requestedTicketConfig requested config).open ticket = some session) :
+    (opened : (requestedTicketConfig requested config maximum profile).open ticket = some session) :
     config.open ticket = some session ∧
       PeerCertificate.restorable (sessionPeerIdentity session) requested config.timeNanoseconds = true := by
   unfold requestedTicketConfig at opened
@@ -392,7 +422,7 @@ theorem requestedTicketConfig_source {config : SessionTicket.Config} {requested 
     split at opened
     · rename_i accepted
       cases opened
-      exact ⟨by assumption, PeerCertificate.restorableWithRSA_restorable accepted⟩
+      exact ⟨by assumption, PeerCertificate.restorableWithPolicy_restorable accepted⟩
     · cases opened
 
 /-- This statement retains the actual CertificateVerify parser, transcript
@@ -409,7 +439,7 @@ theorem acceptRequestedCertificate_possession {state next : State} {message : Ha
       PeerCertificate.tls13Prepared scheme content = some prepared ∧
       state.pendingPeerLeaf = some leaf ∧
       PeerCertificate.verifyPrepared scheme leaf.tbsCertificate.subjectPublicKeyInfo.key
-        prepared verify.signature state.allowWeakRSA = true ∧
+        prepared verify.signature state.allowWeakRSA state.compatProfile = true ∧
       next.requestedCertificateVerified = true ∧ next.peerIdentity = state.peerIdentity := by
   unfold acceptRequestedCertificate at accepted
   split at accepted
@@ -434,15 +464,18 @@ theorem acceptRequestedCertificate_possession {state next : State} {message : Ha
     · cases accepted
   · cases accepted
 
-/-- A fatal client Finished cannot roll back ticket nonces or erase bytes
-already emitted before it. The failure also relinquishes the deferred secret. -/
-theorem failureFromError_clientFlight (state : State) (flight : ClientFailurePrefix)
-    (cause : Error) (pending : ByteArray) :
-    let failed := failureFromError state (.clientFlightFailed flight cause) pending
-    failed.wireBytes = pending ++ flight.wireBytes ∧
-      failed.state.writeKeys? = some flight.writeKeys ∧ failed.error = cause ∧
-      failed.state.pendingRequestedTicket = none ∧ failed.state.clientHandshakeSecret? = none ∧
-      failed.state.peerIdentity = state.peerIdentity := by
+/-- A failed Finished reaches neither the ticket provider nor its sealer.
+The normalized failure discards deferred material and retains only prior bytes. -/
+theorem finishRequestedTicket_failed {state : State} {message : Handshake.Message}
+    {cause : Error} (failed : acceptClientFinished state message = .error cause) :
+    finishRequestedTicket state message = .error cause := by
+  simp only [finishRequestedTicket, failed, Bind.bind, Except.bind]
+
+theorem failureFromError_clientFinished (state : State) (pending : ByteArray) :
+    let failed := failureFromError state .clientFinishedMismatch pending
+    failed.wireBytes = pending ∧ failed.state.writeKeys? = state.writeKeys? ∧
+      failed.state.pendingRequestedTicket = none ∧ failed.state.pendingPeerIdentity = none ∧
+      failed.state.clientHandshakeSecret? = none ∧ failed.state.peerIdentity = state.peerIdentity := by
   exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 /-- Fields shared by both successful server flights. The pending client epoch
@@ -584,7 +617,9 @@ structure ResumedKeySchedule (state next : State) (hello : Handshake.ClientHello
   pendingDerived : Record.deriveTrafficKeys
     (TLS13.KeySchedule.deriveSecretFor state.suite.hash masterSecret "c ap traffic"
       (state.suite.hash.digest transcript)) state.suite = .ok pendingKeys
-  ticketIssued : issueTicketFlight (ticketStateWithIdentity state (sessionPeerIdentity selection.session)
+  ticketIssued : issueTicketFlight (ticketStateWithIdentity
+    { state with ticketConfig := if state.requestClientCertificate then none else state.ticketConfig }
+    (sessionPeerIdentity selection.session)
     (some selection.session.originalCreatedAt))
     hello masterSecret transcript expectedFinished initialWriteKeys =
     .ok (writeKeys, ticketWire)

@@ -213,10 +213,26 @@ private def checkAuthentication (h : Hosts) : IO Unit := do
 
 private def checkRoutingFailures : IO Unit := do
   let reject := fun (_ : Handshake.ClientHello) => throw (IO.userError "unexpected routing")
-  let (c, s) ← endpoints
-  c.transport.send (← IO.ofExcept (Record.encodePlaintext .alert ⟨#[2, 40]⟩))
-  fails "peer alert" (Tls.IO.accept s.transport reject)
-  check ((← s.count.get) == 0) "answered an initial peer alert"
+  for (fragmented, description) in [(false, 40), (false, 90), (true, 40), (true, 90)] do
+    let (c, s) ← endpoints
+    if fragmented then
+      c.transport.send (← IO.ofExcept (Record.encodePlaintext .handshake ⟨#[Handshake.clientHelloType]⟩))
+    c.transport.send (← IO.ofExcept (Record.encodePlaintext .alert ⟨#[2, description]⟩))
+    c.transport.shutdownWrite
+    fails "peer alert" (Tls.IO.accept s.transport reject)
+    check ((← s.count.get) == 0) "answered a peer alert during routing"
+  let nonfinal := Handshake.clientHelloBody ⟨Array.replicate 32 0⟩ .empty [0x1301]
+    [⟨Handshake.preSharedKeyExtension, .empty⟩, ⟨Handshake.paddingExtension, .empty⟩]
+  for (body, description) in [(nonfinal, 47), (ByteArray.empty, 50)] do
+    let (c, s) ← endpoints
+    let message ← IO.ofExcept (Handshake.frame Handshake.clientHelloType body)
+    c.transport.send (← IO.ofExcept (Record.encodePlaintext .handshake message.encoded))
+    c.transport.shutdownWrite
+    fails "TLS server" (Tls.IO.accept s.transport reject)
+    let some head ← c.transport.recv 2 | throw (IO.userError "missing routing alert")
+    let some tail ← c.transport.recv 5 | throw (IO.userError "truncated routing alert")
+    check ((← s.count.get) == 1 && head ++ tail == ByteArray.mk #[21,3,3,0,2,2,description])
+      "pre-routing alert description or legacy_record_version"
   let (c, s) ← endpoints
   c.transport.send (← IO.ofExcept (Record.encodePlaintext .handshake ⟨#[1, 1, 0, 1]⟩))
   fails "exceeds maximum" (Tls.IO.accept s.transport reject)

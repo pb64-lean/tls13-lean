@@ -19,7 +19,7 @@ traffic counters, and closure flags have their own operational histories. -/
 def authenticationView (state : State) : State :=
   { state with
     decoder := {}
-    handshakeBuffered := ByteArray.empty
+    handshakeBuffer := {}
     readKeys? := none
     writeKeys? := none
     exporterMasterSecret? := none
@@ -27,8 +27,13 @@ def authenticationView (state : State) : State :=
     receivedTickets := #[]
     sendingKeyUpdates := 0
     peerKeyUpdatePending := false
+    compatibilityCCS := 0
+    userCanceledAlerts := 0
+    consecutiveKeyUpdates := 0
+    consecutiveEmptyRecords := 0
     localClosed := false
-    peerClosed := false }
+    peerClosed := false
+    fatalClosed := false }
 
 /-- The configured validation checks over the certificates selected from the
 server's Certificate message. An absent policy supplies no trust assertion. -/
@@ -108,7 +113,7 @@ inductive AuthenticationHistory (config : Config) : State → Prop where
       AuthenticationHistory config { state with
         phase := .waitingCertificate
         certificateRequested := true
-        clientSignatureAlgorithms := request.signatureAlgorithms
+        clientSignatureAlgorithms := requestedAlgorithms state request
         transcript := state.transcript ++ message.encoded }
   | certificate {state : State} {message : Handshake.Message}
       {certificate : Handshake.Certificate} {parsed : Array TLS13.X509.Certificate} :
@@ -195,7 +200,9 @@ private theorem processAlert_authenticationView {state next : State}
     · cases h
     · cases h; exact ⟨rfl, rfl⟩
   · split at h
-    · cases h; exact ⟨rfl, rfl⟩
+    · split at h
+      · cases h
+      · cases h; exact ⟨rfl, rfl⟩
     · cases h
 
 private theorem feedPlaintextHandshake_authentication {config : Config}
@@ -216,10 +223,10 @@ private theorem processHandshakeBuffer_authentication {config : Config}
   · cases h
   · cases h; exact history
   · rename_i message rest htake
-    have canonical := Handshake.takeMessage?_canonical (liftHandshake_ok htake)
-    have hsize : rest.size < state.handshakeBuffered.size := takeHandshake?_size htake
+    have canonical := Handshake.takeMessage?_canonical (takeHandshake?_ok htake)
+    have hsize : rest.size < state.handshakeBuffer.front.size := takeHandshake?_size htake
     have adjusted : AuthenticationHistory config
-        { state with handshakeBuffered := rest } := .administrative history rfl rfl
+        { state with handshakeBuffer := {front := rest} } := .administrative history rfl rfl
     simp only [pure_bind] at h
     split at h
     · cases h
@@ -229,7 +236,8 @@ private theorem processHandshakeBuffer_authentication {config : Config}
       obtain ⟨extensions, he, h⟩ := except_bind_ok_inv h
       obtain ⟨alpn, ha, h⟩ := except_bind_ok_inv h
       have advanced := AuthenticationHistory.extensions adjusted phase
-        (Handshake.parseEncryptedExtensions_of_detailed (liftServerHandshake_ok he))
+        (Handshake.parseEncryptedExtensions_of_detailed
+          (Handshake.parseEncryptedExtensionsDetailed_of_offer (liftServerHandshake_ok he)))
         (liftHandshake_ok ha) canonical
       split at h
       · obtain ⟨_, h⟩ := unless_ok h
@@ -239,13 +247,14 @@ private theorem processHandshakeBuffer_authentication {config : Config}
       split at h
       · obtain ⟨_, h⟩ := if_throw_ok h
         obtain ⟨request, hr, h⟩ := except_bind_ok_inv h
-        have advanced := AuthenticationHistory.request adjusted phase (liftHandshake_ok hr) canonical
+        have advanced := AuthenticationHistory.request adjusted phase
+          (Handshake.parseCertificateRequest_of_detailed (liftServerHandshake_ok hr)) canonical
         exact processHandshakeBuffer_authentication h advanced
       · obtain ⟨_, h⟩ := unless_ok h
         obtain ⟨certificate, hc, h⟩ := except_bind_ok_inv h
         obtain ⟨parsed, hp, h⟩ := except_bind_ok_inv h
         have advanced := AuthenticationHistory.certificate adjusted phase
-          (message := message) ⟨liftHandshake_ok hc, hp⟩ canonical
+          (message := message) ⟨Handshake.parseCertificate_of_bounded (liftServerHandshake_ok hc), hp⟩ canonical
         exact processHandshakeBuffer_authentication h advanced
     · rename_i phase
       obtain ⟨_, h⟩ := unless_ok h
@@ -281,14 +290,14 @@ private theorem processHandshakeBuffer_authentication {config : Config}
             split at h
             · cases h
             · rename_i stateF moreWire hnext
-              have hbuf : stateK.handshakeBuffered.size < state.handshakeBuffered.size := by
+              have hbuf : stateK.handshakeBuffer.front.size < state.handshakeBuffer.front.size := by
                 rw [acceptKeyUpdate_buffered hacc]; exact hsize
               have result := processHandshakeBuffer_authentication hnext
                 (.keyUpdate adjusted phase hacc canonical)
               cases h
               exact result
         · cases h
-  termination_by state.handshakeBuffered.size
+  termination_by state.handshakeBuffer.front.size
   decreasing_by all_goals first | exact hsize | exact hbuf
 
 private theorem processProtectedRecord_authentication {config : Config}
@@ -306,7 +315,8 @@ private theorem processProtectedRecord_authentication {config : Config}
     · cases h; exact advanced
     · split at h
       · obtain ⟨_, h⟩ := unless_ok h
-        cases h; exact advanced
+        obtain ⟨_, h⟩ := if_throw_ok h
+        cases h; exact .administrative advanced rfl rfl
       · obtain ⟨_, h⟩ := if_throw_ok h
         obtain ⟨⟨_, _⟩, hp, h⟩ := except_bind_ok_inv h
         cases h
@@ -337,7 +347,7 @@ private theorem processRecord_authentication {config : Config}
   simp only [pure_bind] at h
   split at h <;> split at h <;>
     first
-      | (obtain ⟨_, h⟩ := unless_ok h; cases h; exact history)
+      | (obtain ⟨_, h⟩ := unless_ok h; cases h; exact .administrative history rfl rfl)
       | (obtain ⟨⟨_, _⟩, hp, h⟩ := except_bind_ok_inv h
          cases h
          exact feedPlaintextHandshake_authentication hp history)
@@ -391,6 +401,7 @@ private theorem sealApplication_authenticationView {state : State}
     authenticationView out.state = authenticationView state ∧
       out.state.readKeys? = state.readKeys? := by
   unfold sealApplication at h
+  obtain ⟨_, h⟩ := if_throw_ok h
   simp only [pure_bind] at h
   split at h
   · split at h
@@ -407,6 +418,7 @@ private theorem closeNotify_authenticationView {state : State} {out : Output}
     authenticationView out.state = authenticationView state ∧
       out.state.readKeys? = state.readKeys? := by
   unfold closeNotify at h
+  obtain ⟨_, h⟩ := if_throw_ok h
   simp only [pure_bind] at h
   obtain ⟨_, h⟩ := unless_ok h
   obtain ⟨⟨_, _⟩, hp, h⟩ := except_bind_ok_inv h
@@ -418,38 +430,33 @@ private theorem closeNotify_authenticationView {state : State} {out : Output}
     obtain ⟨⟨_, _⟩, _, hp⟩ := except_bind_ok_inv hp
     cases hp; exact ⟨rfl, rfl⟩
 
-private theorem sealFatalAlert_authenticationView {state : State} {out : Output}
-    {description : UInt8} (h : sealFatalAlert state description = .ok out) :
-    authenticationView out.state = authenticationView state ∧
-      out.state.readKeys? = state.readKeys? := by
-  obtain ⟨_, _, rfl, _⟩ := sealFatalAlert_ok h
-  exact ⟨rfl, rfl⟩
-
 theorem step_authentication {config : Config}
     {state : State} {op : Op} {out : Output} (h : step state op = .ok out)
-    (history : AuthenticationHistory config state) : AuthenticationHistory config out.state := by
+    (history : AuthenticationHistory config state) : Ending (AuthenticationHistory config) out.state := by
   cases op with
-  | feed chunk => exact feed_authentication h history
+  | feed chunk => exact Ending.keep (feed_authentication h history)
   | send plaintext =>
+      apply Ending.keep
       exact .administrative history (sealApplication_authenticationView h).1
         (sealApplication_authenticationView h).2
   | close =>
+      apply Ending.keep
       exact .administrative history (closeNotify_authenticationView h).1
         (closeNotify_authenticationView h).2
   | requestKeyUpdate peer =>
       obtain ⟨_, _, _, _, _, _, _, _, _, _, _, eq, _⟩ := requestKeyUpdate_epoch
         (state := state) (peer := peer) h
       rw [eq]
+      apply Ending.keep
       exact .administrative history rfl rfl
   | fatalAlert description =>
-      exact .administrative history (sealFatalAlert_authenticationView h).1
-        (sealFatalAlert_authenticationView h).2
+      exact ⟨state, history, .inr (sealFatalAlert_terminated h)⟩
 
 theorem run_authentication {config : Config} {ops : List Op} :
     ∀ {state : State} {out : Output}, run state ops = .ok out →
-      AuthenticationHistory config state → AuthenticationHistory config out.state := by
+      AuthenticationHistory config state → Ending (AuthenticationHistory config) out.state := by
   induction ops with
-  | nil => intro state out h history; cases h; exact history
+  | nil => intro state out h history; cases h; exact Ending.keep history
   | cons op rest ih =>
     intro state out h history
     unfold run at h
@@ -459,16 +466,23 @@ theorem run_authentication {config : Config} {ops : List Op} :
       split at h
       · cases h
       · rename_i final hr
-        have result := ih hr (step_authentication hs history)
-        cases h
-        exact result
+        obtain ⟨last, previous, eq⟩ := step_authentication hs history
+        rcases eq with live | terminal
+        · subst last
+          have result := ih hr previous
+          cases h
+          exact result
+        · rw [terminal] at hr
+          obtain ⟨rfl, rfl⟩ := run_after_terminate hr
+          cases h
+          exact ⟨last, previous, .inr rfl⟩
 
 /-- Every successful execution from start has a source authentication history;
 the input operations and their transport chunks are unrestricted. -/
 theorem start_run_authentication {config : Config} {initial out : Output}
     {ops : List Op} (started : start config = .ok initial)
     (executed : run initial.state ops = .ok out) :
-    AuthenticationHistory config out.state :=
+    Ending (AuthenticationHistory config) out.state :=
   run_authentication executed (.start started)
 
 private theorem acceptServerHello_authentication_phase {state next : State}
@@ -678,7 +692,7 @@ private theorem start_peerAuth {config : Config} {out : Output}
                             cases h; exact ⟨rfl, rfl⟩))))
 
 /-- The configured policy remains fixed and the trust result is absent
-through every unfinished handshake, including retries and partial records. -/
+through every unfinished handshake, including retries and fragmented records. -/
 theorem AuthenticationHistory.before_finished {config : Config} {state : State}
     (history : AuthenticationHistory config state) (unfinished : state.phase ≠ .connected) :
     state.peerAuth = config.peerAuth ∧ state.verifiedPeerChain? = none := by
@@ -1069,12 +1083,45 @@ theorem AuthenticationHistory.peer_authentication {config : Config} {state : Sta
     signatureTranscript, sameSuite, sameHandshakeSecret, sameServerSecret, sameClientSecret, completed,
     finishedCanonical, retained, policy⟩⟩
 
+private theorem completeServerHandshake_termination_view {state next : State}
+    {message : Handshake.Message} {wire : ByteArray}
+    (h : completeServerHandshake state message = .ok (next, wire)) :
+    authenticationView next.terminate = authenticationView next := by
+  unfold completeServerHandshake at h
+  simp only [pure_bind] at h
+  obtain ⟨finished, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨serverSecret, _, h⟩ := except_bind_ok_inv h
+  split at h
+  case isFalse => cases h
+  obtain ⟨handshakeSecret, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨clientApplicationKeys, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨serverApplicationKeys, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨clientHandshakeSecret, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨authentication, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨clientFinished, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨handshakeWriteKeys, hk, h⟩ := except_bind_ok_inv h
+  obtain ⟨sealed, hs, h⟩ := except_bind_ok_inv h
+  obtain ⟨advancedKeys, finishedWire⟩ := sealed
+  split at h
+  · cases h; rfl
+  · obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+    cases h; rfl
+
 theorem start_run_peer_authentication {config : Config} {initial out : Output}
     {ops : List Op} (started : start config = .ok initial)
     (executed : run initial.state ops = .ok out) (connected : out.state.phase = .connected)
     (full : out.state.resumed = false) :
     Nonempty (PeerAuthentication config out.state) :=
-  (start_run_authentication started executed).peer_authentication connected full
+by
+  obtain ⟨last, history, eq⟩ := start_run_authentication started executed
+  rcases eq with live | terminal
+  · rw [live] at connected full ⊢
+    exact history.peer_authentication connected full
+  · rw [terminal] at connected full ⊢
+    obtain ⟨auth⟩ := history.peer_authentication connected full
+    have retained := congrArg (fun st => authenticationView st.terminate) auth.retained
+    exact ⟨{auth with retained := retained.trans (completeServerHandshake_termination_view (next := auth.established) auth.completed)}⟩
 
 /-- Authentication evidence for a specified successful Finished source call.
 This adapter keeps the exact source state and message when interpreting an
@@ -1196,7 +1243,15 @@ theorem start_run_resumed_authentication {config : Config} {initial out : Output
     {ops : List Op} (started : start config = .ok initial)
     (executed : run initial.state ops = .ok out) (connected : out.state.phase = .connected)
     (resumed : out.state.resumed = true) : Nonempty (ResumedAuthentication config out.state) :=
-  (start_run_authentication started executed).resumed_authentication connected resumed
+by
+  obtain ⟨last, history, eq⟩ := start_run_authentication started executed
+  rcases eq with live | terminal
+  · rw [live] at connected resumed ⊢
+    exact history.resumed_authentication connected resumed
+  · rw [terminal] at connected resumed ⊢
+    obtain ⟨auth⟩ := history.resumed_authentication connected resumed
+    have retained := congrArg (fun st => authenticationView st.terminate) auth.retained
+    exact ⟨{auth with retained := retained.trans (completeServerHandshake_termination_view (next := auth.established) auth.completed)}⟩
 
 /-- One application fragment delivered by the client, with the actual read
 query and the authentication history at that query. -/
@@ -1209,7 +1264,7 @@ structure Delivery (config : Config) where
   history : AuthenticationHistory config before
   connected : before.phase = .connected
   available : before.peerClosed = false
-  noInterleaving : before.handshakeBuffered.isEmpty = true
+  noInterleaving : before.handshakeBuffer.isEmpty = true
   selectedKeys : before.readKeys? = some keys
   opened : Record.«open» keys record = .ok (nextKeys, plaintext)
   application : plaintext.contentType = .applicationData
@@ -1294,6 +1349,7 @@ private theorem processProtectedRecord_deliveries {config : Config}
       split at h
       · rename_i application
         obtain ⟨unfragmented, h⟩ := unless_ok h
+        obtain ⟨_, h⟩ := if_throw_ok h
         cases h
         let event : Delivery config := {
           before := state
@@ -1379,6 +1435,8 @@ private theorem feedWithFailure_deliveries_exact {config : Config}
       events.map Delivery.source = replayFeed (fun s r _ => recordDeliverySources s r) state chunk ∧
       out.plaintext = deliveryBytes events := by
   unfold feedWithFailure at h
+  split at h
+  case isTrue => cases h
   split at h
   · rename_i closed
     cases h
@@ -1470,7 +1528,15 @@ private theorem run_deliveries_exact {config : Config} {ops : List Op} :
         · cases h
         · rename_i final hr
           obtain ⟨events, hfirst, he⟩ := step_deliveries_exact hs history
-          obtain ⟨more, hmore, hm⟩ := ih hr (step_authentication hs history)
+          obtain ⟨last, previous, eq⟩ := step_authentication hs history
+          rcases eq with live | terminal
+          case inr =>
+            rw [terminal] at hr
+            obtain ⟨rfl, rfl⟩ := run_after_terminate hr
+            cases h
+            exact ⟨events, by simp [runDeliverySources, replayRun, hs, hfirst], by simpa using he⟩
+          subst last
+          obtain ⟨more, hmore, hm⟩ := ih hr previous
           cases h
           exact ⟨events ++ more,
             by simp only [runDeliverySources, replayRun, hs, List.map_append, hfirst, hmore],

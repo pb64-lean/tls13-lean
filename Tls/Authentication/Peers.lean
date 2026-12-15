@@ -517,7 +517,10 @@ theorem run_peer_origin {config : Server.Config} {out : Server.Output}
         (∀ event ∈ history, owns event.principal event.publicKey) →
         (∀ candidate, owns candidate peer.query.publicKey → candidate = principal) →
         PeerOrigin sources history principal peer.query := by
-  obtain ⟨completion⟩ := history_completion (run_history executed) connected
+  obtain ⟨before, after, message, history, phase, completed, canonical, retained⟩ :=
+    run_connected_finished executed connected
+  let completion : Completion config out.state :=
+    ⟨before, after, message, history, phase, completed, canonical, retained⟩
   obtain ⟨peer⟩ := completion.required_peer configured required
   refine ⟨completion, peer, completion.finished_bytes peer, ?_⟩
   intro sources history queries uncompromised owns principal integrity binding queried secret origins credentials identity

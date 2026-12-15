@@ -252,7 +252,7 @@ theorem decodeStep_conservation {buffered rest : ByteArray}
     {record : RawRecord}
     (h : decodeStep buffered = .ok (some (record, rest))) :
     record.encode ++ rest = buffered := by
-  unfold decodeStep at h
+  simp only [decodeStep, decodeStepWith, Nat.zero_add, Nat.sub_zero] at h
   split at h
   · simp at h
   · split at h
@@ -389,7 +389,7 @@ theorem decodeStep_encode_append {record : RawRecord} (rest : ByteArray)
     rw [ByteArray.empty_append, size_encodeHeader, Nat.add_sub_cancel_left,
       Nat.add_sub_cancel_left]
     exact ByteArray.extract_append_eq_right rfl rfl
-  simp only [decodeStep, get!_encodeHeader_append_zero,
+  simp only [decodeStep, decodeStepWith, Nat.zero_add, Nat.sub_zero, get!_encodeHeader_append_zero,
     ContentType.ofUInt8?_toUInt8, hlen, hcheck, hif1, hif2, if_false,
     getUInt16_encodeHeader_append_version, hextract1, hextract2]
 
@@ -402,6 +402,71 @@ theorem encodeRawRecords_push (records : Array RawRecord)
   unfold encodeRawRecords
   rw [Array.foldl_push]
 
+private theorem get!_suffix {b : ByteArray} {offset i : Nat}
+    (h : i < b.size - offset) :
+    (b.extract offset b.size).get! i = b.get! (offset + i) := by
+  rw [get!_eq_getElem (by simpa only [ByteArray.size_extract, Nat.min_self] using h),
+    ByteArray.getElem_extract, get!_eq_getElem (by omega)]
+
+private theorem getUInt16_suffix {b : ByteArray} {offset i : Nat}
+    (h : i + 1 < b.size - offset) :
+    getUInt16 (b.extract offset b.size) i = getUInt16 b (offset + i) := by
+  rw [getUInt16, getUInt16, get!_suffix (by omega), get!_suffix h, Nat.add_assoc]
+
+/-- A cursor step denotes exactly the single-step decoder on the remaining
+bytes, including early header errors and truncated fragments. -/
+private theorem decodeStep_suffix (b : ByteArray) (offset : Nat) :
+    decodeStep (b.extract offset b.size) =
+      match decodeStepAt b offset with
+      | .error e => .error e
+      | .ok none => .ok none
+      | .ok (some (record, next)) => .ok (some (record, b.extract next b.size)) := by
+  simp only [decodeStep, decodeStepAt, decodeStepWith, Nat.zero_add, Nat.sub_zero,
+    ByteArray.size_extract, Nat.min_self, id]
+  split
+  · rfl
+  · have enough : 5 ≤ b.size - offset := by unfold headerLength at *; omega
+    rw [get!_suffix (by omega), Nat.add_zero, getUInt16_suffix (by omega)]
+    split
+    · rfl
+    · split
+      · rfl
+      · split
+        · rfl
+        · rw [getUInt16_suffix (by omega), ByteArray.extract_extract,
+            Nat.min_eq_left (by omega), ByteArray.extract_extract, Nat.min_eq_right (by omega)]
+
+/-- Equal unread suffixes give the same records and terminal result, regardless
+of the consumed bytes or the positions of the respective cursors. -/
+private theorem decodePrefixAt_congr {a b : ByteArray} {i j : Nat} (records : Array RawRecord)
+    (same : a.extract i a.size = b.extract j b.size) :
+    decodePrefixAt a i records = decodePrefixAt b j records := by
+  have step := congrArg decodeStep same
+  rw [decodeStep_suffix, decodeStep_suffix] at step
+  rw [decodePrefixAt, decodePrefixAt]
+  split <;> split <;> simp_all only [Except.error.injEq, Except.ok.injEq,
+    Option.some.injEq, Prod.mk.injEq, reduceCtorEq]
+  · obtain ⟨rfl, rest⟩ := step
+    exact decodePrefixAt_congr _ rest
+  termination_by a.size - i
+  decreasing_by apply decodeStepAt_progress; assumption
+
+/-- Recover the familiar one-record recursion equation for the cursor loop.
+All downstream proofs reason about this equation without copying suffixes in
+the executable decoder. -/
+private theorem decodePrefix_eq (buffered : ByteArray) (records : Array RawRecord) :
+    decodePrefix buffered records =
+      match decodeStep buffered with
+      | .error e => (⟨buffered⟩, records, some e)
+      | .ok none => (⟨buffered⟩, records, none)
+      | .ok (some (record, rest)) => decodePrefix rest (records.push record) := by
+  have step := decodeStep_suffix buffered 0
+  rw [ByteArray.extract_zero_size] at step
+  unfold decodePrefix
+  rw [step, decodePrefixAt, ByteArray.extract_zero_size]
+  split <;> rename_i read <;> rw [read]
+  · exact decodePrefixAt_congr _ ByteArray.extract_zero_size.symm
+
 /-- The prefix and retained suffix reconstruct the input. The next step on the
 suffix yields precisely the reported error or requests more bytes. -/
 private theorem decodePrefix_spec {buffered : ByteArray} {next : Decoder}
@@ -409,7 +474,7 @@ private theorem decodePrefix_spec {buffered : ByteArray} {next : Decoder}
     (h : decodePrefix buffered records = (next, emitted, err)) :
     encodeRawRecords emitted ++ next.buffered = encodeRawRecords records ++ buffered ∧
       decodeStep next.buffered = err.elim (.ok none) Except.error := by
-  rw [decodePrefix] at h
+  rw [decodePrefix_eq] at h
   split at h
   · cases h
     exact ⟨rfl, by assumption⟩
@@ -509,7 +574,7 @@ theorem decodeStep_wellFormed {buffered rest : ByteArray}
     {record : RawRecord}
     (h : decodeStep buffered = .ok (some (record, rest))) :
     record.WellFormed := by
-  unfold decodeStep at h
+  simp only [decodeStep, decodeStepWith, Nat.zero_add, Nat.sub_zero] at h
   split at h
   · simp at h
   · split at h
@@ -573,7 +638,7 @@ private theorem decodePrefix_accum {b : ByteArray} {next : Decoder} {err : Optio
     {acc ems : Array RawRecord} (recs : Array RawRecord)
     (h : decodePrefix b acc = (next, ems, err)) :
     decodePrefix b (recs ++ acc) = (next, recs ++ ems, err) := by
-  rw [decodePrefix] at h ⊢
+  rw [decodePrefix_eq] at h ⊢
   split at h
   · cases h
     rfl
@@ -589,7 +654,7 @@ private theorem decodePrefix_extend {b chunk : ByteArray} {next : Decoder}
     {recs ems : Array RawRecord}
     (h : decodePrefix b recs = (next, ems, none)) :
     decodePrefix (b ++ chunk) recs = decodePrefix (next.buffered ++ chunk) ems := by
-  rw [decodePrefix] at h
+  rw [decodePrefix_eq] at h
   split at h
   · cases h
   · cases h
@@ -597,7 +662,7 @@ private theorem decodePrefix_extend {b chunk : ByteArray} {next : Decoder}
   · rename_i record rest hstep
     have hmore := decodeStep_append_some chunk hstep
     have ih := decodePrefix_extend (chunk := chunk) h
-    rw [decodePrefix]
+    rw [decodePrefix_eq]
     split <;> simp_all
   termination_by b.size
   decreasing_by apply decodeStep_size_lt; assumption
@@ -967,21 +1032,12 @@ theorem ContentType.toUInt8_ne_zero (ct : ContentType) : ct.toUInt8 ≠ 0 := by
   cases ct <;> decide
 
 theorem size_zeroBytes (count : Nat) : (zeroBytes count).size = count := by
-  induction count with
-  | zero => rfl
-  | succ n ih => simp [zeroBytes, ByteArray.size_push, ih]
+  exact Array.size_replicate
 
 theorem get!_zeroBytes {count i : Nat} (h : i < count) :
     (zeroBytes count).get! i = 0 := by
-  induction count with
-  | zero => omega
-  | succ n ih =>
-      show ((zeroBytes n).push 0).get! i = 0
-      rw [get!_push (by rw [size_zeroBytes]; omega)]
-      rcases Nat.lt_or_ge i n with hi | hi
-      · rw [if_pos (by rw [size_zeroBytes]; exact hi)]
-        exact ih hi
-      · rw [if_neg (by rw [size_zeroBytes]; omega)]
+  show (Array.replicate count (0 : UInt8))[i]! = 0
+  rw [getElem!_pos _ _ (by simpa using h), Array.getElem_replicate]
 
 theorem size_innerPlaintext (ct : ContentType) (fragment : ByteArray)
     (paddingLength : Nat) :
@@ -1486,6 +1542,8 @@ inductive WriteRun : Option TrafficKeys → Option TrafficKeys → List ByteArra
   | idle : WriteRun none none [] [] .empty
   /-- The run ends in epoch `keys` without protecting anything more. -/
   | done (keys : TrafficKeys) : WriteRun (some keys) (some keys) [keys.secret] [] .empty
+  /-- Discard the last epoch. There is no continuation and no extra nonce. -/
+  | terminate (keys : TrafficKeys) : WriteRun (some keys) none [keys.secret] [] .empty
   | plain {src dst : Option TrafficKeys} {wire rest : ByteArray}
       {secrets : List ByteArray} {nonces : List (ByteArray × ByteArray)}
       (hw : PlainWrite src wire) (hrest : WriteRun src dst secrets nonces rest) :
@@ -1524,7 +1582,7 @@ theorem WriteRun.secrets_head {keys : TrafficKeys} {dst : Option TrafficKeys}
   generalize hsrc : (some keys : Option TrafficKeys) = src at h
   induction h generalizing keys with
   | idle => cases hsrc
-  | done k => cases hsrc; exact ⟨[], rfl⟩
+  | done k | terminate k => cases hsrc; exact ⟨[], rfl⟩
   | protect hnonce hseal hrest ih =>
       cases hsrc
       obtain ⟨rest, hrest'⟩ := ih rfl
@@ -1539,7 +1597,7 @@ theorem WriteRun.mem_secrets {src dst : Option TrafficKeys}
     (h : WriteRun src dst secrets nonces wire) : ∀ p ∈ nonces, p.1 ∈ secrets := by
   induction h with
   | idle => intro p hp; cases hp
-  | done k => intro p hp; cases hp
+  | done k | terminate k => intro p hp; cases hp
   | protect hnonce hseal hrest ih =>
       intro p hp
       cases hp with
@@ -1564,7 +1622,7 @@ theorem WriteRun.mem_epoch {keys : TrafficKeys} {dst : Option TrafficKeys}
   generalize hsrc : (some keys : Option TrafficKeys) = src at h
   induction h generalizing keys with
   | idle => cases hsrc
-  | done k => intro p hp; cases hp
+  | done k | terminate k => intro p hp; cases hp
   | protect hnonce hseal hrest ih =>
       cases hsrc
       intro p hp _
@@ -1603,7 +1661,7 @@ theorem WriteRun.nodup {src dst : Option TrafficKeys}
     nonces.Nodup := by
   induction h with
   | idle => exact List.nodup_nil
-  | done k => exact List.nodup_nil
+  | done k | terminate k => exact List.nodup_nil
   | protect hnonce hseal hrest ih =>
       rename_i keys next _ _ _ _ nonce _ _ _ _
       refine List.nodup_cons.mpr ⟨?_, ih hfresh⟩
@@ -1644,6 +1702,8 @@ inductive AeadWriteRun : Option TrafficKeys → Option TrafficKeys →
   | idle : AeadWriteRun none none [] [] .empty
   | done (keys : TrafficKeys) :
       AeadWriteRun (some keys) (some keys) [keys.key] [] .empty
+  /-- Discard the last epoch. There is no continuation and no extra nonce. -/
+  | terminate (keys : TrafficKeys) : AeadWriteRun (some keys) none [keys.key] [] .empty
   | plain {src dst : Option TrafficKeys} {wire rest : ByteArray}
       {aeadKeys : List ByteArray} {keyNonces : List (ByteArray × ByteArray)}
       (hw : PlainWrite src wire) (hrest : AeadWriteRun src dst aeadKeys keyNonces rest) :
@@ -1677,6 +1737,7 @@ theorem WriteRun.toAeadWriteRun {src dst : Option TrafficKeys}
         keyNonces.map Prod.snd = nonces.map Prod.snd := by
   induction h with
   | idle => exact ⟨[], [], AeadWriteRun.idle, rfl⟩
+  | terminate keys => exact ⟨[keys.key], [], .terminate keys, rfl⟩
   | done keys => exact ⟨[keys.key], [], AeadWriteRun.done keys, rfl⟩
   | protect hnonce hseal hrest ih =>
       obtain ⟨aeadKeys, keyNonces, haead, hnonces⟩ := ih
@@ -1700,7 +1761,7 @@ private theorem AeadWriteRun.keys_head {keys : TrafficKeys}
   generalize hsrc : (some keys : Option TrafficKeys) = src at h
   induction h generalizing keys with
   | idle => cases hsrc
-  | done k => cases hsrc; exact ⟨[], rfl⟩
+  | done k | terminate k => cases hsrc; exact ⟨[], rfl⟩
   | protect hnonce hseal hrest ih =>
       cases hsrc
       obtain ⟨rest, hrest'⟩ := ih rfl
@@ -1715,7 +1776,7 @@ private theorem AeadWriteRun.mem_keys {src dst : Option TrafficKeys}
     ∀ p ∈ keyNonces, p.1 ∈ aeadKeys := by
   induction h with
   | idle => intro p hp; cases hp
-  | done keys => intro p hp; cases hp
+  | done keys | terminate keys => intro p hp; cases hp
   | protect hnonce hseal hrest ih =>
       intro p hp
       cases hp with
@@ -1739,7 +1800,7 @@ private theorem AeadWriteRun.mem_epoch {keys : TrafficKeys}
   generalize hsrc : (some keys : Option TrafficKeys) = src at h
   induction h generalizing keys with
   | idle => cases hsrc
-  | done k => intro p hp; cases hp
+  | done k | terminate k => intro p hp; cases hp
   | protect hnonce hseal hrest ih =>
       cases hsrc
       intro p hp _
@@ -1770,7 +1831,7 @@ theorem AeadWriteRun.nodup {src dst : Option TrafficKeys}
     (hfresh : aeadKeys.Nodup) : keyNonces.Nodup := by
   induction h with
   | idle => exact List.nodup_nil
-  | done keys => exact List.nodup_nil
+  | done keys | terminate keys => exact List.nodup_nil
   | protect hnonce hseal hrest ih =>
       rename_i keys next _ _ _ _ nonce _ _ _ _
       refine List.nodup_cons.mpr ⟨?_, ih hfresh⟩
@@ -1795,9 +1856,9 @@ private theorem feed_single {wire : ByteArray} {record : RawRecord} (hw : record
   change decodePrefix (.empty ++ record.encode) #[] = _
   have h := decodeStep_encode_append .empty hw
   rw [ByteArray.append_empty] at h
-  rw [ByteArray.empty_append, decodePrefix, h]
+  rw [ByteArray.empty_append, decodePrefix_eq, h]
   simp only
-  rw [decodePrefix]
+  rw [decodePrefix_eq]
   rfl
 
 private theorem seal_frame {keys next : TrafficKeys} {contentType : ContentType}
@@ -1846,11 +1907,11 @@ theorem AeadWriteRun.protected_count {src dst : Option TrafficKeys}
     ∃ records, Decoder.feed {} wire = .ok ({}, records) ∧
       keyNonces.length = records.toList.countP (fun r => r.contentType == .applicationData) := by
   induction h with
-  | idle | done =>
+  | idle | done | terminate =>
       refine ⟨#[], ?_, rfl⟩
       rw [Decoder.feed_ok_iff]
       unfold Decoder.feedIncremental
-      rw [decodePrefix]
+      rw [decodePrefix_eq]
       rfl
   | install _ ih | rekey _ ih => exact ih
   | plain hw _ ih =>
@@ -1875,7 +1936,7 @@ theorem AeadWriteRun.protected_nonempty_of_wire {keys : TrafficKeys}
   generalize hsrc : (some keys : Option TrafficKeys) = src at h
   induction h generalizing keys with
   | idle | install => cases hsrc
-  | done => exact ⟨0, rfl⟩
+  | done | terminate => exact ⟨0, rfl⟩
   | protect => cases hempty
   | rekey _ ih => exact ih hempty rfl
   | plain hw _ ih =>
@@ -1883,6 +1944,32 @@ theorem AeadWriteRun.protected_nonempty_of_wire {keys : TrafficKeys}
       cases hw
       obtain ⟨n, rfl⟩ := ih hempty rfl
       exact ⟨n + 1, by rw [List.replicate_succ, List.foldr_cons]⟩
+
+/-- Erasure changes only the final state. Every seal, epoch and byte is retained. -/
+theorem WriteRun.eraseLast {src dst : Option TrafficKeys} {epochs : List ByteArray}
+    {nonces : List (ByteArray × ByteArray)} {wire : ByteArray}
+    (h : WriteRun src dst epochs nonces wire) :
+    WriteRun src none epochs nonces wire := by
+  induction h with
+  | idle => exact .idle
+  | done k | terminate k => exact .terminate k
+  | plain hw _ ih => exact .plain hw ih
+  | protect hn hs _ ih => exact .protect hn hs ih
+  | rekey _ ih => exact .rekey ih
+  | install _ ih => exact .install ih
+
+/-- Erasure changes only the final state. Every seal, epoch and byte is retained. -/
+theorem AeadWriteRun.eraseLast {src dst : Option TrafficKeys} {epochs : List ByteArray}
+    {nonces : List (ByteArray × ByteArray)} {wire : ByteArray}
+    (h : AeadWriteRun src dst epochs nonces wire) :
+    AeadWriteRun src none epochs nonces wire := by
+  induction h with
+  | idle => exact .idle
+  | done k | terminate k => exact .terminate k
+  | plain hw _ ih => exact .plain hw ih
+  | protect hn hs _ ih => exact .protect hn hs ih
+  | rekey _ ih => exact .rekey ih
+  | install _ ih => exact .install ih
 
 /-- The write-side effect of one state-machine step, phrased as a transformer
 over whatever the connection does next. Steps compose by `Extends.trans`, so a

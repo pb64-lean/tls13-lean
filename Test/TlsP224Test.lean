@@ -1,4 +1,5 @@
 import Tls.Signing
+import Tls.Server
 import TLS13.X509.Chain
 import HaclStar.Hex
 
@@ -52,12 +53,59 @@ private def replacePoint (certificate point replacement : ByteArray) : IO ByteAr
   let offset ← need offsets[0]? "point offset missing"
   return certificate.extract 0 offset ++ replacement ++ certificate.extract (offset+point.size) certificate.size
 
+/-- Sign the TLS 1.3 client CertificateVerify input for a synthetic
+request-only flight using the disposable P-224 fixture key. -/
+private def requestedP224 (der : ByteArray) (now : Int) : IO Unit := do
+  let presented ← get (Handshake.encodeCertificate #[der])
+  let state : Server.State := { Server.start default with
+    phase := .waitingClientFinished, requestClientCertificate := true
+    clientHandshakeSecret? := some (Record.zeroBytes 32), transcript := "test flight".toUTF8 }
+  let waiting ← get (Server.acceptRequestedCertificate state presented)
+  let content ← get (Signature.clientCertificateVerifyContent
+    (waiting.suite.hash.digest waiting.transcript) waiting.suite.hash)
+  let digest ← need (PeerCertificate.tls13Prepared (.ecdsa .sha256) content) "missing SHA-256"
+  let raw ← need (HaclStar.ECDSA.signHandshakeDigest .p224 (scalar 1) digest (scalar 2))
+    "P-224 test signature failed"
+  let proof ← get (Handshake.encodeCertificateVerify 0x0403
+    (← get (Signing.encodeECDSASignature .p224 raw)))
+  let .error .clientCertificateVerifyFailed := Server.acceptRequestedCertificate waiting proof
+    | throw (IO.userError "strict TLS 1.3 accepted P-224 proof of possession")
+  let compat ← get (Server.acceptRequestedCertificate {waiting with compatProfile := .go124} proof)
+  check compat.requestedCertificateVerified "Go profile rejected P-224 proof of possession"
+  let identity : PeerCertificate.Identity := {certificates := #[der]}
+  check (!PeerCertificate.restorableWithPolicy identity true now false 8192 .strict &&
+    PeerCertificate.restorableWithPolicy identity true now false 8192 .go124)
+    "P-224 ticket ignored current profile"
+
+/-- Check each mismatched signature under the
+permissive profile before testing the strict scheme-to-curve binding. -/
+private def verifyCurves : IO Unit := do
+  for curve in [HaclStar.ECDSA.Curve.p256, .p384, .p521] do
+    let value := fun byte => (Record.zeroBytes (curve.scalarBytes - 1)).push byte
+    let point ← need (HaclStar.ECDSA.publicKey curve (value 1)) "missing public key"
+    let key : PublicKey := match curve with
+      | .p224 => .p224 point
+      | .p256 => .p256 point
+      | .p384 => .p384 point
+      | .p521 => .p521 point
+    for (hash, expected) in [(RSA.PeerHash.sha256, HaclStar.ECDSA.Curve.p256),
+        (.sha384, .p384), (.sha512, .p521)] do
+      let digest ← need (PeerCertificate.tls13Prepared (.ecdsa hash) "test".toUTF8) "missing digest"
+      let raw ← need (HaclStar.ECDSA.signHandshakeDigest curve (value 1) digest
+        (value hash.length.toUInt8)) "ECDSA test signature failed"
+      let sig ← get (Signing.encodeECDSASignature curve raw)
+      check (PeerCertificate.verifyPrepared (.ecdsa hash) key digest sig false .go124 &&
+        PeerCertificate.verifyPrepared (.ecdsa hash) key digest sig == (curve == expected))
+        s!"wrong curve binding for {curve.name} and {hash.length}-byte digest"
+
 def main (args : List String) : IO Unit := do
   let some path := args.head? | throw (IO.userError "P224 certificate path required")
   let directory := (System.FilePath.mk path).parent.getD "."
   let certificates ← get (PEM.decodeCertificates (← IO.FS.readFile path))
   let der ← need certificates[0]? "missing certificate"
   let certificate ← get (Certificate.decode der)
+  requestedP224 der (certificate.tbsCertificate.validity.notBefore.unixSeconds * 1000000000)
+  verifyCurves
   let point ← loadPoint directory "p224-sec1.key" 1
   let second ← loadPoint directory "p224-mismatch-sec1.key" 2
   check (point.size == 57 && point[0]? == some 4) "P224 point width/prefix"
@@ -122,4 +170,4 @@ def main (args : List String) : IO Unit := do
   let order ← get (RSA.i2osp HaclStar.ECDSA.Curve.p224.order 28)
   check (!(Signing.encodeECDSASignature .p224 (order++scalar 1)).isOk)
     "P224 out-of-range signature scalar accepted"
-  IO.println "P224 certificate/SPKI, independent SHA2 signatures, DER bounds and TLS13 rejection passed"
+  IO.println "P224 certificate/SPKI, independent SHA2 signatures, DER bounds and strict/Go profile verification passed"

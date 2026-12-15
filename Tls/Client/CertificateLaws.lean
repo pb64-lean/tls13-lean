@@ -86,7 +86,7 @@ theorem parseCertificate_leaf {message : Handshake.Message}
     (success : Handshake.parseCertificate message = .ok certificate) :
     0 < certificate.entries.size ∧
       certificate.leafDer = certificate.entries[0]!.der := by
-  unfold Handshake.parseCertificate at success
+  unfold Handshake.parseCertificate Handshake.parseCertificateWithLimit at success
   split at success
   · split at success
     · cases success

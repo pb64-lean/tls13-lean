@@ -129,6 +129,8 @@ peer KeyUpdate leaves the connection usable. Local read-only exporter query erro
 `exportKeyingMaterial` (`invalidExporterRequest`, `notConnected`,
 `connectionClosed`) do not mutate or invalidate an open connection. -/
 inductive Error where
+  | unexpectedEOF
+  | handshakeTooLarge (actual limit : Nat)
   | invalidEntropy (field : String) (expected actual : Nat)
   | invalidPrivateKey (group : Handshake.NamedGroup)
   | handshakeCodec (message : String)
@@ -164,6 +166,8 @@ private def contentTypeName : Record.ContentType → String
 namespace Error
 
 def render : Error → String
+  | .unexpectedEOF => "TLS unexpectedEOF before close_notify"
+  | .handshakeTooLarge actual limit => s!"TLS handshake body exceeds {limit} bytes (got {actual})"
   | .invalidEntropy field expected actual =>
       s!"TLS {field} must be {expected} bytes, got {actual}"
   | .invalidPrivateKey group =>
@@ -214,7 +218,7 @@ def fatalAlertDescription? : Error → Option UInt8
   | .certificateVerifySchemeMismatch _ => some 47
   | .certificateVerifyFailed => some 51
   | .finishedMismatch => some 51
-  | .handshakeCodec _ => some 50
+  | .handshakeCodec _ | .handshakeTooLarge .. => some 50
   | .unexpectedHandshake _ _ => some 10
   | .unexpectedRecord _ _ => some 10
   | .interleavedHandshake => some 10
@@ -233,6 +237,11 @@ Once this many KeyUpdates have been sent, requests for another reciprocal
 update are still honored on the read side but no response is emitted. -/
 def maxSendingKeyUpdates : Nat := (2 ^ 48) - 1
 
+def maxConsecutiveKeyUpdates : Nat := 16
+def maxCompatibilityCCS : Nat := 2
+def maxUserCanceledAlerts : Nat := 4
+def maxConsecutiveEmptyRecords : Nat := 32
+
 /--
 Pure connection state. Traffic keys and ephemeral private values are kept
 inside the state but the structure intentionally has no `Repr` instance, so
@@ -241,7 +250,7 @@ ordinary debugging cannot accidentally print them.
 structure State where
   phase : Phase
   decoder : Record.Decoder := {}
-  handshakeBuffered : ByteArray := ByteArray.empty
+  handshakeBuffer : Handshake.Buffer := {}
   transcript : ByteArray := ByteArray.empty
   x25519Private : ByteArray
   p256Private : Option ByteArray := none
@@ -300,9 +309,18 @@ structure State where
   alpnSelected : Option String := none
   localClosed : Bool := false
   peerClosed : Bool := false
+  fatalClosed : Bool := false
+  consecutiveKeyUpdates : Nat := 0
+  compatibilityCCS : Nat := 0
+  userCanceledAlerts : Nat := 0
+  consecutiveEmptyRecords : Nat := 0
   deriving Inhabited
 
 namespace State
+
+/-- All retained handshake bytes in wire order. The incremental framer reads
+only the contiguous front until the next complete message arrives. -/
+def handshakeBuffered (state : State) : ByteArray := state.handshakeBuffer.bytes
 
 /-- Supply the receipt time of a server flight before feeding a possible
 HelloRetryRequest. The retry binder uses this sample to recheck the ticket
@@ -320,7 +338,24 @@ def connected (state : State) : Bool :=
 def closed (state : State) : Bool :=
   state.localClosed && state.peerClosed
 
+/-- A fatal shutdown has no half-open direction and retains no traffic keys. -/
+def terminate (state : State) : State :=
+  { state with
+    localClosed := true, peerClosed := true, fatalClosed := true
+    decoder := {}, handshakeBuffer := {}, transcript := .empty
+    readKeys? := none, writeKeys? := none
+    exporterMasterSecret? := none, resumptionMasterSecret? := none
+    handshakeSecret? := none, clientHandshakeTrafficSecret? := none
+    serverHandshakeTrafficSecret? := none, receivedTickets := #[], offeredTicket? := none
+    initialHello? := none
+    x25519Private := .empty, p256Private := none, p384Private := none, p521Private := none
+    mlkemKeys := none, identity := none, clientSigningEntropy := {} }
+
 end State
+
+/-- Bare transport EOF is a truncation unless the peer sent close_notify. -/
+def receiveEOF (state : State) : Except Error Unit :=
+  if state.peerClosed && !state.fatalClosed then .ok () else .error .unexpectedEOF
 
 /-- Bytes and state produced by every engine operation. -/
 structure Output where
@@ -407,30 +442,57 @@ private theorem liftHandshake_ok {α : Type} {result : Except String α}
   | error e => simp at h
   | ok b => simpa [Except.mapError] using h
 
-/-- Return one complete framed handshake message without treating an
-incomplete prefix as a codec error. The reassembly itself, and its laws, live
-in `Tls.Handshake`; this only adapts the error type. -/
-private def takeHandshake? (buffered : ByteArray) :
-    Except Error (Option (Handshake.Message × ByteArray)) :=
+/-- Apply the phase and body budgets as soon as the four-byte header is
+available, including every subsequent header in a coalesced flight. -/
+def checkHandshakeMessageBound (phase : Phase) (buffer : ByteArray) : Except Error Unit := do
+  if buffer.size < 4 then return ()
+  let ty := buffer.get! 0
+  let allowed := match phase with
+    | .waitingServerHello | .waitingRetryServerHello => ty == Handshake.serverHelloType
+    | .waitingEncryptedExtensions => ty == Handshake.encryptedExtensionsType
+    | .waitingCertificate => ty == Handshake.certificateType || ty == Handshake.certificateRequestType
+    | .waitingCertificateVerify => ty == Handshake.certificateVerifyType
+    | .waitingServerFinished => ty == Handshake.finishedType
+    | .connected => ty == Handshake.keyUpdateType || ty == Handshake.newSessionTicketType
+  unless allowed do throw (.unexpectedHandshake phase ty)
+  let limit := if ty == Handshake.certificateType then 1048576
+    else if ty == Handshake.keyUpdateType then 1
+    else if ty == Handshake.finishedType then 64
+    else 65536
+  let actual := Handshake.uint24AtOne buffer
+  if actual > limit then throw (.handshakeTooLarge actual limit)
+
+private def takeHandshake? (phase : Phase) (buffered : ByteArray) :
+    Except Error (Option (Handshake.Message × ByteArray)) := do
+  checkHandshakeMessageBound phase buffered
   liftHandshake (Handshake.takeMessage? buffered)
+
+private theorem takeHandshake?_ok {phase : Phase} {buffered : ByteArray}
+    {value : Option (Handshake.Message × ByteArray)}
+    (h : takeHandshake? phase buffered = .ok value) :
+    Handshake.takeMessage? buffered = .ok value := by
+  unfold takeHandshake? at h
+  cases checked : checkHandshakeMessageBound phase buffered <;> rw [checked] at h
+  · cases h
+  · exact liftHandshake_ok h
 
 /-- A successful `takeHandshake?` consumes the four-byte message header plus
 the body, strictly shrinking the buffer. -/
-private theorem takeHandshake?_size {buffered rest : ByteArray}
+private theorem takeHandshake?_size {phase : Phase} {buffered rest : ByteArray}
     {message : Handshake.Message}
-    (h : takeHandshake? buffered = .ok (some (message, rest))) :
+    (h : takeHandshake? phase buffered = .ok (some (message, rest))) :
     rest.size < buffered.size :=
-  Handshake.takeMessage?_size (liftHandshake_ok h)
+  Handshake.takeMessage?_size (takeHandshake?_ok h)
 
 /-- A successful `takeHandshake?` conserves bytes: the decoded message's
 retained exact encoding followed by the returned remainder is the input
 buffer — the handshake-layer mirror of the record-framing conservation law
 (`Tls.Record.Laws.decodeStep_conservation`). -/
-private theorem takeHandshake?_conservation {buffered rest : ByteArray}
+private theorem takeHandshake?_conservation {phase : Phase} {buffered rest : ByteArray}
     {message : Handshake.Message}
-    (h : takeHandshake? buffered = .ok (some (message, rest))) :
+    (h : takeHandshake? phase buffered = .ok (some (message, rest))) :
     message.encoded ++ rest = buffered :=
-  Handshake.takeMessage?_conservation (liftHandshake_ok h)
+  Handshake.takeMessage?_conservation (takeHandshake?_ok h)
 
 def constantTimeEq (left right : ByteArray) : Bool :=
   HaclStar.ConstantTime.bytesEqual left right
@@ -576,7 +638,7 @@ def start (config : Config) : Except Error Output := do
   }
   let offer := { offer with pskOffer := config.initialPsk offer }
   let hello ← liftHandshake (Handshake.encodeClientHello offer)
-  let wireBytes ← liftRecord <| Record.encodePlaintextHandshake hello.encoded
+  let wireBytes ← liftRecord <| Record.encodeInitialClientHello hello.encoded
   let state : State := {
     phase := .waitingServerHello
     transcript := hello.encoded
@@ -717,7 +779,7 @@ def acceptServerHello (state : State) (message : Handshake.Message) :
     resumed := psk.isSome
     peerCertificates := ((selectedTicket state hello).map (·.peerCertificates)).getD #[]
     offeredTicket? := none
-    handshakeBuffered := ByteArray.empty
+    handshakeBuffer := {}
     transcript
     suite
     handshakeSecret? := some handshakeSecret
@@ -761,6 +823,7 @@ def acceptHelloRetryRequest (state : State) (message : Handshake.Message) :
     Except Error (State × ByteArray) := do
   unless state.phase == .waitingServerHello do
     throw (.unexpectedHandshake state.phase Handshake.serverHelloType)
+  if state.fatalClosed then throw .connectionClosed
   unless state.writeKeys?.isNone && state.readKeys?.isNone do
     throw (.internalState "retry after traffic key installation")
   let hrr ← liftServerHandshake state.phase (Handshake.parseHelloRetryRequestDetailed message)
@@ -779,7 +842,7 @@ def acceptHelloRetryRequest (state : State) (message : Handshake.Message) :
     else liftRecord (Record.encodePlaintext .changeCipherSpec (ByteArray.mk #[1]))
   pure ({ state with
     phase := .waitingRetryServerHello
-    handshakeBuffered := ByteArray.empty
+    handshakeBuffer := {}
     transcript := synthetic ++ message.encoded ++ ch2.encoded
     offeredKeyShareGroups := groups
     hrrCipherSuite? := some suite
@@ -802,15 +865,26 @@ private def feedPlaintextHandshake (state : State) (fragment : ByteArray) :
     Except Error (State × ByteArray) := do
   if fragment.isEmpty then
     throw (.unexpectedRecord state.phase .handshake)
-  let buffered := state.handshakeBuffered ++ fragment
-  let some (message, rest) ← takeHandshake? buffered
-    | pure ({ state with handshakeBuffered := buffered }, ByteArray.empty)
+  let buffered := state.handshakeBuffer.push fragment
+  let some (message, rest) ← takeHandshake? state.phase buffered.front
+    | pure ({ state with handshakeBuffer := buffered }, ByteArray.empty)
   unless rest.isEmpty do
     throw (.unexpectedHandshake state.phase (rest.get! 0))
   acceptPlaintextHello state message
 
 private def appendTranscript (state : State) (message : Handshake.Message) : State :=
   { state with transcript := state.transcript ++ message.encoded }
+
+/-- An unsatisfied certificate filter causes an empty Certificate response.
+The leaf came from the validated local identity, never from the peer. -/
+def requestedAlgorithms (state : State) (request : Handshake.CertificateRequest) :
+    Array UInt16 := Id.run do
+  let some identity := state.identity | return #[]
+  let some leaf := identity.certificateChain[0]? | return #[]
+  let .ok parsed := TLS13.X509.Certificate.decode leaf | return #[]
+  if request.matchesExtensions parsed.tbsCertificate.extensions then
+    return request.signatureAlgorithms
+  return #[]
 
 /-- Only send a certificate if its SPKI and key support a requested scheme. -/
 def State.clientCredential? (state : State) : Option (Identity × Signing.Scheme) := do
@@ -908,7 +982,7 @@ def completeServerHandshake (state : State) (message : Handshake.Message) :
   pure ({
     state with
     phase := .connected
-    handshakeBuffered := ByteArray.empty
+    handshakeBuffer := {}
     -- The application traffic secrets are now independent of these handshake
     -- inputs. Do not retain obsolete private scalars, handshake traffic
     -- secrets, or a potentially large certificate transcript for the life of
@@ -934,6 +1008,7 @@ def completeServerHandshake (state : State) (message : Handshake.Message) :
     peerAuth := none
     verifiedPeerChain?
     certificateRequested := false
+    offeredTicket? := none
     clientSignatureAlgorithms := #[]
     readKeys? := some serverApplicationKeys
     writeKeys? := some clientApplicationKeys
@@ -961,7 +1036,7 @@ def exportKeyingMaterial (state : State) (label : String) (length : Nat)
     (context : ByteArray := ByteArray.empty) : Except Error ByteArray := do
   unless state.connected do
     throw (.notConnected state.phase)
-  if state.closed then
+  if state.closed || state.fatalClosed then
     throw .connectionClosed
   let some exporterMasterSecret := state.exporterMasterSecret?
     | if state.localClosed then
@@ -983,26 +1058,21 @@ def exportKeyingMaterial (state : State) (label : String) (length : Nat)
   | .ok out => pure out
   | .error message => throw (.internalState message)
 
-/-- Emit a level-2 alert under the current write keys, or in plaintext before
-ServerHello. Clear the exporter secret and close the local write direction.
-Discard the connection after sending the returned bytes. -/
+/-- Emit at most one final record, using the old epoch. Erasure is the
+last step even when the alert had to be sent before key installation. -/
 def sealFatalAlert (state : State) (description : UInt8) :
     Except Error Output := do
-  if state.localClosed then
-    throw .connectionClosed
+  if state.localClosed || state.fatalClosed then throw .connectionClosed
   let fragment := ByteArray.mk #[2, description]
-  let closed := { state with
-    exporterMasterSecret? := none, resumptionMasterSecret? := none
-    receivedTickets := #[], localClosed := true }
   match state.writeKeys? with
   | some keys =>
-      let (next, wireBytes) ← liftRecord (Record.«seal» keys .alert fragment)
-      pure { state := { closed with writeKeys? := some next }, wireBytes }
+      let (_, wireBytes) ← liftRecord (Record.«seal» keys .alert fragment)
+      pure { state := state.terminate, wireBytes }
   | none =>
       unless state.phase.awaitingHello do
         throw (.internalState "missing write traffic keys")
       let wireBytes ← liftRecord (Record.encodePlaintext .alert fragment)
-      pure { state := closed, wireBytes }
+      pure { state := state.terminate, wireBytes }
 
 private def sendKeyUpdateResponse (state : State)
     (request : Handshake.KeyUpdateRequest := .updateNotRequested) : Except Error (State × ByteArray) := do
@@ -1021,13 +1091,16 @@ private def sendKeyUpdateResponse (state : State)
   else
     pure (state, ByteArray.empty)
 
-private def parseKeyUpdateForClient (message : Handshake.Message) :
+private def parseKeyUpdateForClient (state : State) (message : Handshake.Message) :
     Except Error Handshake.KeyUpdate :=
   if message.msgType == Handshake.keyUpdateType && message.body.size == 1 then
     match Handshake.KeyUpdateRequest.ofUInt8? (message.body.get! 0) with
     | none => .error (.illegalParameter
         s!"invalid KeyUpdate request value {message.body.get! 0}")
-    | some _ => liftHandshake (Handshake.parseKeyUpdate message)
+    | some _ =>
+      if state.consecutiveKeyUpdates ≥ maxConsecutiveKeyUpdates then
+        .error (.unexpectedHandshake state.phase message.msgType)
+      else liftHandshake (Handshake.parseKeyUpdate message)
   else
     -- Wrong type or body length is a handshake syntax/decode error. Only a
     -- well-framed one-byte request with an unknown value is illegal_parameter.
@@ -1035,10 +1108,11 @@ private def parseKeyUpdateForClient (message : Handshake.Message) :
 
 def acceptKeyUpdate (state : State) (message : Handshake.Message) :
     Except Error (State × ByteArray) := do
-  let update ← parseKeyUpdateForClient message
+  let update ← parseKeyUpdateForClient state message
   let readKeys ← requireReadKeys state
   let updatedReadKeys ← liftRecord readKeys.update
-  let state := { state with readKeys? := some updatedReadKeys, peerKeyUpdatePending := false }
+  let state := { state with readKeys? := some updatedReadKeys, peerKeyUpdatePending := false
+                            consecutiveKeyUpdates := state.consecutiveKeyUpdates + 1 }
   match update.request with
   | .updateNotRequested => pure (state, ByteArray.empty)
   | .updateRequested =>
@@ -1063,13 +1137,13 @@ private theorem except_pure {ε α : Type} (a : α) :
 
 private theorem appendTranscript_buffered (state : State)
     (message : Handshake.Message) :
-    (appendTranscript state message).handshakeBuffered =
-      state.handshakeBuffered := rfl
+    (appendTranscript state message).handshakeBuffer.front =
+      state.handshakeBuffer.front := rfl
 
 private theorem sendKeyUpdateResponse_buffered {state next : State}
     {wireBytes : ByteArray}
     (h : sendKeyUpdateResponse state = .ok (next, wireBytes)) :
-  next.handshakeBuffered = state.handshakeBuffered := by
+  next.handshakeBuffer.front = state.handshakeBuffer.front := by
   unfold sendKeyUpdateResponse at h
   split at h
   case isFalse =>
@@ -1102,9 +1176,9 @@ private theorem sendKeyUpdateResponse_buffered {state next : State}
 private theorem acceptKeyUpdate_buffered {state next : State}
     {message : Handshake.Message} {wireBytes : ByteArray}
     (h : acceptKeyUpdate state message = .ok (next, wireBytes)) :
-  next.handshakeBuffered = state.handshakeBuffered := by
+  next.handshakeBuffer.front = state.handshakeBuffer.front := by
   unfold acceptKeyUpdate at h
-  cases h1 : parseKeyUpdateForClient message with
+  cases h1 : parseKeyUpdateForClient state message with
   | error e => rw [h1, except_bind_error] at h; cases h
   | ok update =>
       rw [h1, except_bind_ok] at h
@@ -1142,13 +1216,13 @@ that establishes the connection. Public (but not `@[expose]`d) so
 `Tls.Client.Laws` can state its key-schedule law as a public theorem. -/
 def processHandshakeBuffer (state : State) :
     Except Error (State × ByteArray) :=
-  match htake : takeHandshake? state.handshakeBuffered with
+  match htake : takeHandshake? state.phase state.handshakeBuffer.front with
   | .error e => .error e
   | .ok none => .ok (state, ByteArray.empty)
   | .ok (some (message, rest)) =>
-    have hrest : rest.size < state.handshakeBuffered.size :=
+    have hrest : rest.size < state.handshakeBuffer.front.size :=
       takeHandshake?_size htake
-    let state' := { state with handshakeBuffered := rest }
+    let state' := { state with handshakeBuffer := {front := rest} }
     match state'.phase with
     | .waitingServerHello | .waitingRetryServerHello =>
         .error (.unexpectedHandshake state'.phase message.msgType)
@@ -1156,7 +1230,8 @@ def processHandshakeBuffer (state : State) :
         unless message.msgType == Handshake.encryptedExtensionsType do
           throw (.unexpectedHandshake state'.phase message.msgType)
         let encryptedExtensions ← liftServerHandshake state'.phase
-          (Handshake.parseEncryptedExtensionsDetailed message)
+          (Handshake.parseEncryptedExtensionsForOffer message
+            (state'.initialHello?.any (·.serverName.isSome)) (!state'.offeredAlpnProtocols.isEmpty))
         let alpnSelected ← liftHandshake (Handshake.selectedAlpnProtocol encryptedExtensions)
         if let some protocol := alpnSelected then
           unless state'.offeredAlpnProtocols.contains protocol do
@@ -1168,16 +1243,16 @@ def processHandshakeBuffer (state : State) :
         if message.msgType == Handshake.certificateRequestType then
           if state'.certificateRequested then
             throw (.unexpectedHandshake state'.phase message.msgType)
-          let request ← liftHandshake (Handshake.parseCertificateRequest message)
+          let request ← liftServerHandshake state'.phase (Handshake.parseCertificateRequestDetailed message)
           processHandshakeBuffer (appendTranscript { state' with
             phase := .waitingCertificate
             certificateRequested := true
-            clientSignatureAlgorithms := request.signatureAlgorithms
+            clientSignatureAlgorithms := requestedAlgorithms state' request
           } message)
         else
           unless message.msgType == Handshake.certificateType do
             throw (.unexpectedHandshake state'.phase message.msgType)
-          let certificate ← liftHandshake (Handshake.parseCertificate message)
+          let certificate ← liftServerHandshake state'.phase (Handshake.parseServerCertificateBounded message)
           let parsedCertificates ← certificate.entries.mapM fun entry =>
             decodeCertificate entry.der
           let parsedLeaf := parsedCertificates[0]!
@@ -1226,8 +1301,8 @@ def processHandshakeBuffer (state : State) :
           match hacc : acceptKeyUpdate state' message with
           | .error e => .error e
           | .ok (stateK, wireBytes) =>
-            have hbuf : stateK.handshakeBuffered.size <
-                state.handshakeBuffered.size := by
+            have hbuf : stateK.handshakeBuffer.front.size <
+                state.handshakeBuffer.front.size := by
               rw [acceptKeyUpdate_buffered hacc]
               exact hrest
             match processHandshakeBuffer stateK with
@@ -1236,7 +1311,7 @@ def processHandshakeBuffer (state : State) :
                 .ok (stateF, wireBytes ++ moreWireBytes)
         else
           .error (.unexpectedHandshake state'.phase message.msgType)
-  termination_by state.handshakeBuffered.size
+  termination_by state.handshakeBuffer.front.size
   decreasing_by
     all_goals first
       | exact hbuf
@@ -1268,7 +1343,7 @@ private def processAlert (state : State) (fragment : ByteArray) (duringHandshake
     throw (.invalidAlertLength fragment.size)
   let level := fragment.get! 0
   let description := fragment.get! 1
-  if description == 0 then
+  if level != 2 && description == 0 then
     if duringHandshake then
       throw .peerClosedDuringHandshake
     else
@@ -1282,9 +1357,11 @@ private def processAlert (state : State) (fragment : ByteArray) (duringHandshake
         resumptionMasterSecret? := if state.localClosed then none else state.resumptionMasterSecret?
         peerClosed := true
       }, ByteArray.empty)
-  else if description == 90 then
+  else if level != 2 && description == 90 then
     -- user_canceled is informational and must be followed by close_notify.
-    pure (state, ByteArray.empty)
+    if state.userCanceledAlerts ≥ maxUserCanceledAlerts then
+      throw (.unexpectedRecord state.phase .alert)
+    pure ({ state with userCanceledAlerts := state.userCanceledAlerts + 1 }, ByteArray.empty)
   else
     throw (.peerAlert level description)
 
@@ -1300,19 +1377,24 @@ private def processProtectedRecord (state : State) (record : Record.RawRecord) :
     else
       match plaintext.contentType with
       | .applicationData =>
-          unless state.handshakeBuffered.isEmpty do
+          unless state.handshakeBuffer.isEmpty do
             throw .interleavedHandshake
-          pure (state, plaintext.fragment, ByteArray.empty)
+          if plaintext.fragment.isEmpty && state.consecutiveEmptyRecords ≥ maxConsecutiveEmptyRecords then
+            throw (.unexpectedRecord state.phase .applicationData)
+          pure ({ state with
+            consecutiveEmptyRecords := if plaintext.fragment.isEmpty then state.consecutiveEmptyRecords + 1 else 0
+            consecutiveKeyUpdates := if plaintext.fragment.isEmpty then state.consecutiveKeyUpdates else 0
+          }, plaintext.fragment, ByteArray.empty)
       | .handshake =>
           if plaintext.fragment.isEmpty then
             throw (.unexpectedRecord state.phase .handshake)
           let state := {
-            state with handshakeBuffered := state.handshakeBuffered ++ plaintext.fragment
+            state with handshakeBuffer := state.handshakeBuffer.push plaintext.fragment
           }
           let (state, wireBytes) ← processHandshakeBuffer state
           pure (state, ByteArray.empty, wireBytes)
       | .alert =>
-          unless state.handshakeBuffered.isEmpty do
+          unless state.handshakeBuffer.isEmpty || Record.isFatalAlert plaintext.fragment do
             throw .interleavedHandshake
           let (state, wireBytes) ← processAlert state plaintext.fragment false
           pure (state, ByteArray.empty, wireBytes)
@@ -1324,12 +1406,12 @@ private def processProtectedRecord (state : State) (record : Record.RawRecord) :
         if plaintext.fragment.isEmpty then
           throw (.unexpectedRecord state.phase .handshake)
         let state := {
-          state with handshakeBuffered := state.handshakeBuffered ++ plaintext.fragment
+          state with handshakeBuffer := state.handshakeBuffer.push plaintext.fragment
         }
         let (state, wireBytes) ← processHandshakeBuffer state
         pure (state, ByteArray.empty, wireBytes)
     | .alert =>
-        unless state.handshakeBuffered.isEmpty do
+        unless state.handshakeBuffer.isEmpty || Record.isFatalAlert plaintext.fragment do
           throw .interleavedHandshake
         let (state, wireBytes) ← processAlert state plaintext.fragment true
         pure (state, ByteArray.empty, wireBytes)
@@ -1345,11 +1427,11 @@ private def processRecord (state : State) (record : Record.RawRecord) :
           let (state, wireBytes) ← feedPlaintextHandshake state record.fragment
           pure (state, ByteArray.empty, wireBytes)
       | .changeCipherSpec =>
-          unless validCompatibilityChangeCipherSpec record.fragment do
+          unless validCompatibilityChangeCipherSpec record.fragment && state.compatibilityCCS < maxCompatibilityCCS do
             throw .invalidCompatibilityChangeCipherSpec
-          pure (state, ByteArray.empty, ByteArray.empty)
+          pure ({ state with compatibilityCCS := state.compatibilityCCS + 1 }, ByteArray.empty, ByteArray.empty)
       | .alert =>
-          unless state.handshakeBuffered.isEmpty do
+          unless state.handshakeBuffer.isEmpty || Record.isFatalAlert record.fragment do
             throw .interleavedHandshake
           let (state, wireBytes) ← processAlert state record.fragment true
           pure (state, ByteArray.empty, wireBytes)
@@ -1361,9 +1443,9 @@ private def processRecord (state : State) (record : Record.RawRecord) :
   | .waitingServerFinished =>
       match record.contentType with
       | .changeCipherSpec =>
-          unless validCompatibilityChangeCipherSpec record.fragment do
+          unless validCompatibilityChangeCipherSpec record.fragment && state.compatibilityCCS < maxCompatibilityCCS do
             throw .invalidCompatibilityChangeCipherSpec
-          pure (state, ByteArray.empty, ByteArray.empty)
+          pure ({ state with compatibilityCCS := state.compatibilityCCS + 1 }, ByteArray.empty, ByteArray.empty)
       | .applicationData => processProtectedRecord state record
       | contentType => throw (.unexpectedRecord state.phase contentType)
   | .connected =>
@@ -1384,7 +1466,9 @@ private def processRecords (state : State) (records : List Record.RawRecord)
       .ok { state, wireBytes, plaintext }
     else
       match processRecord state record with
-      | .error error => .error { state, error, wireBytes }
+      | .error error =>
+        let failed := if error matches .peerAlert .. then state.terminate else state
+        .error { state := failed, error, wireBytes }
       | .ok (next, cleartext, outbound) =>
           processRecords next rest (plaintext ++ cleartext) (wireBytes ++ outbound)
 
@@ -1393,7 +1477,8 @@ earlier protocol failure takes precedence, and after close_notify the rest
 of the input is ignored (RFC 9846 §6.1). -/
 def feedWithFailure (initial : State) (chunk : ByteArray) :
     Except Failure Output :=
-  if initial.peerClosed then
+  if initial.fatalClosed then .error { state := initial, error := .connectionClosed }
+  else if initial.peerClosed then
     .ok { state := initial }
   else
     let (decoder, records, trailingError) := initial.decoder.feedIncremental chunk
@@ -1446,6 +1531,7 @@ private def sealChunks (keys : Record.TrafficKeys) (plaintext : ByteArray)
 
 /-- Protect application bytes, splitting them at TLS's 2^14-byte limit. -/
 def sealApplication (state : State) (plaintext : ByteArray) : Except Error Output := do
+  if state.fatalClosed then throw .connectionClosed
   unless state.phase == .connected do
     throw (.notConnected state.phase)
   if state.localClosed then
@@ -1456,13 +1542,15 @@ def sealApplication (state : State) (plaintext : ByteArray) : Except Error Outpu
     let writeKeys ← requireWriteKeys state
     let (writeKeys, records) ← sealChunks writeKeys plaintext 0 #[]
     let wireBytes := concatByteArrays records
-    pure { state := { state with writeKeys? := some writeKeys }, wireBytes }
+    pure { state := { state with writeKeys? := some writeKeys
+                                 consecutiveKeyUpdates := 0, consecutiveEmptyRecords := 0 }, wireBytes }
 
 /--
 Send `close_notify` under the current application keys.  Repeated calls are a
 no-op and return the same state with empty `wireBytes`.
 -/
 def closeNotify (state : State) : Except Error Output := do
+  if state.fatalClosed then throw .connectionClosed
   unless state.phase == .connected do
     throw (.notConnected state.phase)
   let (state, wireBytes) ← emitCloseNotify state
@@ -1480,6 +1568,7 @@ Until the peer sends any valid KeyUpdate, a second request for a response
 is rejected without changing the state. Local-only updates remain available. -/
 def requestKeyUpdate (state : State) (requestPeerUpdate : Bool := false) :
     Except Error Output := do
+  if state.fatalClosed then throw .connectionClosed
   unless state.phase == .connected do throw (.notConnected state.phase)
   if state.localClosed then throw .connectionClosed
   if requestPeerUpdate && state.peerKeyUpdatePending then

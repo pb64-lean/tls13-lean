@@ -34,7 +34,7 @@ def ServerExchange (state : Server.State) (hello : Handshake.ClientHello)
   Server.keyExchange state hello group = .ok (publicShare, sharedSecret)
 
 noncomputable def serverAlpn (state : Server.State) (hello : Handshake.ClientHello) : Option String :=
-  Server.selectAlpn state.alpnProtocols hello.alpnProtocols
+  Server.selectAlpn state.alpnProtocols hello.alpnProtocolBytes
 
 def ServerRequest (state : Server.State) (bytes : ByteArray) : Prop :=
   Server.certificateRequestFlight state = .ok bytes

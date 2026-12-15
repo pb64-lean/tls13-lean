@@ -44,6 +44,13 @@ namespace ContentType
 
 end ContentType
 
+/-- A well-formed fatal alert takes priority even in the middle of a
+fragmented handshake. The two closure descriptions can only be informational
+when the peer has not explicitly marked them fatal. -/
+def isFatalAlert (fragment : ByteArray) : Bool :=
+  fragment.size == 2 &&
+    (fragment[0]! == 2 || (fragment[1]! != 0 && fragment[1]! != 90))
+
 /-- TLS 1.3 uses TLS 1.2's version number in every record-layer header. -/
 @[expose] def legacyRecordVersion : UInt16 := 0x0303
 
@@ -208,6 +215,16 @@ needed. An HRR cookie can exceed the per-record limit on its own. -/
 def encodePlaintextHandshake (bytes : ByteArray) : Except Error ByteArray :=
   encodeHandshakeFrom bytes 0
 
+/-- Only the first record of the initial ClientHello uses the compatibility
+version. Continuations and any post-HRR ClientHello use the normal version. -/
+def encodeInitialClientHello (bytes : ByteArray) : Except Error ByteArray := do
+  let first : RawRecord := {
+    contentType := .handshake
+    legacyVersion := legacyClientHelloRecordVersion
+    fragment := bytes.extract 0 maxPlaintextLength }
+  if bytes.size ≤ maxPlaintextLength then return first.encode
+  return first.encode ++ (← encodeHandshakeFrom bytes maxPlaintextLength)
+
 /-- Incremental record framer state. A successful call retains only an
 incomplete trailing record in `buffered`. -/
 structure Decoder where
@@ -231,41 +248,56 @@ limit applies only to outer `application_data` records. -/
   else
     .ok ()
 
+/-- Read one header and fragment in place. The continuation chooses whether
+to return the new cursor or materialize the remaining bytes. -/
+@[inline, expose] def decodeStepWith {α : Type} (buffered : ByteArray) (offset : Nat)
+    (resume : Nat → α) : Except Error (Option (RawRecord × α)) :=
+  if buffered.size - offset < headerLength then
+    .ok none
+  else
+    match ContentType.ofUInt8? (buffered.get! offset) with
+    | none => .error (.unsupportedContentType (buffered.get! offset))
+    | some contentType =>
+      match checkFragmentLength contentType (getUInt16 buffered (offset + 3)).toNat with
+      | .error e => .error e
+      | .ok () =>
+        if buffered.size - offset < headerLength + (getUInt16 buffered (offset + 3)).toNat then
+          .ok none
+        else
+          -- Preserve the received legacy_record_version for exact AEAD header
+          -- handling. Only TLSCiphertext requires 0x0303 when opened.
+          .ok (some (
+            { contentType
+              legacyVersion := getUInt16 buffered (offset + 1)
+              fragment := buffered.extract (offset + headerLength)
+                (offset + (headerLength + (getUInt16 buffered (offset + 3)).toNat)) },
+            resume (offset + (headerLength + (getUInt16 buffered (offset + 3)).toNat))))
+
+/-- Read one record without copying the unconsumed suffix. -/
+@[expose] def decodeStepAt (buffered : ByteArray) (offset : Nat) :
+    Except Error (Option (RawRecord × Nat)) :=
+  decodeStepWith buffered offset id
+
+theorem decodeStepAt_progress {buffered : ByteArray} {offset next : Nat}
+    {record : RawRecord} (h : decodeStepAt buffered offset = .ok (some (record, next))) :
+    buffered.size - next < buffered.size - offset := by
+  unfold decodeStepAt decodeStepWith at h
+  repeat' first | split at h | cases h
+  simp only [headerLength, id] at *
+  omega
+
 /-- Frame one record out of `buffered`. `some` carries the record and the
 unconsumed remainder; `none` means the buffer holds no complete record yet. -/
 @[expose] def decodeStep (buffered : ByteArray) :
     Except Error (Option (RawRecord × ByteArray)) :=
-  if buffered.size < headerLength then
-    .ok none
-  else
-    match ContentType.ofUInt8? (buffered.get! 0) with
-    | none => .error (.unsupportedContentType (buffered.get! 0))
-    | some contentType =>
-      match checkFragmentLength contentType (getUInt16 buffered 3).toNat with
-      | .error e => .error e
-      | .ok () =>
-        if buffered.size < headerLength + (getUInt16 buffered 3).toNat then
-          .ok none
-        else
-          -- RFC 8446 §5.1 deprecates TLSPlaintext.legacy_record_version and
-          -- requires receivers to ignore it. Preserve it in RawRecord for
-          -- exact AEAD header handling; `open` enforces 0x0303 on
-          -- TLSCiphertext.
-          .ok (some (
-            { contentType
-              legacyVersion := getUInt16 buffered 1
-              fragment :=
-                buffered.extract headerLength
-                  (headerLength + (getUInt16 buffered 3).toNat) },
-            buffered.extract (headerLength + (getUInt16 buffered 3).toNat)
-              buffered.size))
+  decodeStepWith buffered 0 (fun next => buffered.extract next buffered.size)
 
 /-- A successful `decodeStep` strictly shrinks the buffer: it consumes the
 five-byte header plus the fragment. -/
 theorem decodeStep_size_lt {buffered rest : ByteArray} {record : RawRecord}
     (h : decodeStep buffered = .ok (some (record, rest))) :
     rest.size < buffered.size := by
-  unfold decodeStep at h
+  simp only [decodeStep, decodeStepWith, Nat.zero_add, Nat.sub_zero] at h
   split at h
   · simp at h
   · split at h
@@ -279,17 +311,21 @@ theorem decodeStep_size_lt {buffered rest : ByteArray} {record : RawRecord}
           simp only [headerLength] at *
           omega
 
--- The named scrutinee hypothesis is consumed by `decreasing_by`, which the
--- unused-variable linter does not see.
+/- Keep a single input buffer for the entire pass. Copy the trailing bytes
+once, only when the first incomplete or malformed record is encountered. -/
 set_option linter.unusedVariables false in
+private def decodePrefixAt (buffered : ByteArray) (offset : Nat) (records : Array RawRecord) :
+    Decoder × Array RawRecord × Option Error :=
+  match h : decodeStepAt buffered offset with
+  | .error e => (⟨buffered.extract offset buffered.size⟩, records, some e)
+  | .ok none => (⟨buffered.extract offset buffered.size⟩, records, none)
+  | .ok (some (record, next)) => decodePrefixAt buffered next (records.push record)
+  termination_by buffered.size - offset
+  decreasing_by exact decodeStepAt_progress h
+
 private def decodePrefix (buffered : ByteArray) (records : Array RawRecord) :
     Decoder × Array RawRecord × Option Error :=
-  match h : decodeStep buffered with
-  | .error e => ({ buffered }, records, some e)
-  | .ok none => ({ buffered }, records, none)
-  | .ok (some (record, rest)) => decodePrefix rest (records.push record)
-  termination_by buffered.size
-  decreasing_by exact decodeStep_size_lt h
+  decodePrefixAt buffered 0 records
 
 /-- Return every complete record preceding the first incomplete or malformed
 header. The decoder retains that suffix. A framing error is terminal and must
@@ -406,10 +442,9 @@ def advance (keys : TrafficKeys) : Except Error TrafficKeys :=
     .ok { keys with seq := keys.seq + 1 }
   else .error .sequenceExhausted
 
-/-- `count` zero bytes. Structural recursion so proofs can compute with it. -/
-@[expose] def zeroBytes : Nat → ByteArray
-  | 0 => ByteArray.empty
-  | count + 1 => (zeroBytes count).push 0
+/-- Allocate the entire zero padding without recursion on the stack. -/
+@[expose] def zeroBytes (count : Nat) : ByteArray :=
+  ByteArray.mk (Array.replicate count 0)
 
 /-- The encoded TLSInnerPlaintext: content, inner content type, zero padding
 (RFC 8446 §5.2). -/

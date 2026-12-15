@@ -92,9 +92,8 @@ def atEnd (r : Reader) : Bool :=
   r.offset == r.bytes.size
 
 -- The cursor primitives and `readTLV` itself are written as pure `if`/`match`
--- chains (not `do` with `while`, whose `Loop.forIn` is a `partial def`) so the
--- retention and re-decode laws at the end of this file can reason about them
--- by case analysis.
+-- chains so the retention and re-decode laws at the end of this file can
+-- reason about them by case analysis.
 
 /-- Take exactly `count` bytes or report truncation. -/
 def take (r : Reader) (count : Nat) : Except String (ByteArray × Reader) :=

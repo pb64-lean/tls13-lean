@@ -72,8 +72,8 @@ lean_library(
 # signatures.
 #
 # Exact policy: every theorem statement is pinned in //:assurance_types.bzl,
-# and this library's own trust surface is pinned to nothing — no unsafe, no
-# partial, no opaque, no `@[implemented_by]`, no `@[extern]` anywhere under
+# and this library permits only total, safe, transparent definitions.
+# Neither `@[implemented_by]` nor `@[extern]` may appear anywhere under
 # `TLS13`, so native code appearing outside the FFI package fails the build.
 # The imported `HaclStar` modules are declared unaudited here because
 # //HaclStar:haclstar_assurance owns that prefix and pins its extern boundary.

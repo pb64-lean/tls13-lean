@@ -113,7 +113,8 @@ private def finishResume (initial : Client.Output) (hello : Handshake.Message)
     "resumed first flight retained ephemeral or signing secrets"
   let (_,records) ← result (({} : Record.Decoder).feed flight.wireBytes)
   check ((records.toList.filter (·.contentType == .changeCipherSpec)).length ==
-    (if transcriptBeforeHello.isEmpty then 1 else 0)) "CCS depended on session ID or repeated after HRR"
+    (if transcriptBeforeHello.isEmpty && !initial.state.legacySessionId.isEmpty then 1 else 0))
+    "resumed CCS was missing, unsolicited, or repeated after HRR"
   let shMessage ← first flight
   let sh ← result (Handshake.parseServerHello shMessage)
   let selected ← need (sh.extensions.toList.find? (·.extensionType == 41))
@@ -186,7 +187,7 @@ private def finishResume (initial : Client.Output) (hello : Handshake.Message)
   for index in [:cfWire.size] do
     let next ← result (Server.feed current (cfWire.extract index (index+1)))
     check (next.wireBytes.isEmpty && next.plaintext.isEmpty) "client Finished generated duplicate ticket/data"
-    if index+1 < cfWire.size then check (!next.state.connected) "partial client Finished established readiness"
+    if index+1 < cfWire.size then check (!next.state.connected) "incomplete client Finished established readiness"
     current := next.state
   check (current.connected && current.expectedClientFinished?.isNone && current.transcript.isEmpty)
     "resumed completion retained handshake state or did not connect"
@@ -211,13 +212,13 @@ private def matrix (certificate : ByteArray) : IO Unit := do
           let mut state := start
           if retry then
             -- The unverified CH1 binder may be wrong; only CH2 is authenticated.
-            let ch1 ← makeHello base group false ["ignored first identity".toUTF8] [bytes 1 0]
+            let ch1 ← makeHello base group false ["ignored first identity".toUTF8] [bytes suite.hash.length 0]
             let hrr ← result (Server.feed start (← wire ch1))
             check (hrr.state.phase == .waitingSecondClientHello && hrr.state.ticketConfig.isSome)
               "retry authenticated CH1 binder or discarded ticket snapshot"
             let (_, retryRecords) ← result (({} : Record.Decoder).feed hrr.wireBytes)
-            check ((retryRecords.toList.filter (·.contentType == .changeCipherSpec)).length == 1)
-              "HRR omitted compatibility CCS for an empty session ID"
+            check ((retryRecords.toList.filter (·.contentType == .changeCipherSpec)).length == if sid == 0 then 0 else 1)
+              "HRR sent compatibility CCS outside legacy session-ID mode"
             let messageHash ← result (Handshake.frame 254 (suite.hash.digest ch1.encoded))
             beforeHello := messageHash.encoded ++ (← first hrr).encoded
             check (beforeHello == hrr.state.transcript) "retry transcript did not bind original complete CH1"
@@ -232,8 +233,8 @@ private def matrix (certificate : ByteArray) : IO Unit := do
       check (!flight.state.resumed && !flight.state.connected && (← need flight.state.writeKeys?).seq == 1)
         "fresh first-flight ticket changed authentication mode or epoch"
       let (_, freshRecords) ← result (({} : Record.Decoder).feed flight.wireBytes)
-      check ((freshRecords.toList.filter (·.contentType == .changeCipherSpec)).length == 1)
-        "fresh certificate flight omitted compatibility CCS"
+      check ((freshRecords.toList.filter (·.contentType == .changeCipherSpec)).length == if sid == 0 then 0 else 1)
+        "fresh certificate flight emitted the wrong number of compatibility CCS records"
       let completed ← result (Client.feed initial.state flight.wireBytes)
       let ready ← result (Server.feed flight.state completed.wireBytes)
       check (completed.state.connected && ready.state.connected) "fresh ticket disrupted certificate handshake"
@@ -249,6 +250,7 @@ private def selectionCases (certificate : ByteArray) : IO Unit := do
   let base ← helloOf initial
   let config := server certificate suite
   let start := Server.start config
+  let go := Server.start {config with compatProfile := .go124}
   let good ← boundHello base .x25519 true suite (session suite).secret .empty
   let parsed ← result (Handshake.parseClientHello good)
   let offered ← result (SessionTicket.parseOffer parsed)
@@ -259,7 +261,7 @@ private def selectionCases (certificate : ByteArray) : IO Unit := do
   for oldSuite in CipherSuite.all do
     let candidate := Server.start {config with ticketConfig := some (ticketConfig oldSuite)}
     let ch ← if oldSuite.hash == suite.hash then pure good
-      else makeHello base .x25519 true ["ticket".toUTF8] [bytes 1 0] (signatures := true)
+      else makeHello base .x25519 true ["ticket".toUTF8] [bytes 32 0] (signatures := true)
     check ((← result (Server.feed candidate (← wire ch))).state.resumed == (oldSuite.hash == suite.hash))
       "resumption used exact cipher equality or accepted mismatched hash"
   for ignored in [0,4,5] do
@@ -274,36 +276,50 @@ private def selectionCases (certificate : ByteArray) : IO Unit := do
       | .error (.missingRequiredExtension 13) => pure ()
       | _ => throw (IO.userError "sixth identity was used instead of certificate fallback")
   let badFirst ← makeHello base .x25519 true ["ticket".toUTF8,"ticket".toUTF8]
-    [bytes 1 0,offered.binders[0]!]
+    [bytes 32 0,offered.binders[0]!]
   match Server.feed start (← wire badFirst) with
   | .error .pskBinderMismatch => pure ()
   | _ => throw (IO.userError "eligible bad binder did not abort immediately")
   for modes in [none,some .empty,some (ByteArray.mk #[0])] do
     let mismatch ← makeHello base .x25519 true ["ticket".toUTF8] [bytes 1 0,bytes 2 0] modes true
-    let fallback ← result (Server.feed start (← wire mismatch))
+    let .error rejected := Server.feed start (← wire mismatch)
+      | throw (IO.userError "strict PSK modes/count policy bypassed by non-DHE offer")
+    check (rejected.fatalAlertDescription? == some (if modes.isNone then 109 else
+      if modes == some .empty then 50 else 47)) "wrong strict PSK modes/count alert"
+    let fallback ← result (Server.feed go (← wire mismatch))
     check (!fallback.state.resumed)
       "non-DHE modes did not bypass binder-count semantic checks"
     check ((← need fallback.state.writeKeys?).seq == 0 && fallback.state.ticketConfig.isNone)
       "non-DHE modes emitted a ticket or retained the ticket capability"
   let mismatch ← makeHello base .x25519 true ["ticket".toUTF8] [bytes 1 0,bytes 2 0]
   match Server.feed start (← wire mismatch) with
-  | .error (.illegalParameter _) => pure ()
+  | .error error@(.illegalParameter _) =>
+    check (error.fatalAlertDescription? == some 47) "wrong PSK identity/binder count alert"
   | _ => throw (IO.userError "DHE binder-count mismatch did not reject")
   let disabled := Server.start {config with ticketConfig := none}
   let mismatch ← makeHello base .x25519 true ["ticket".toUTF8] [bytes 1 0,bytes 2 0] (signatures := true)
-  let fallback ← result (Server.feed disabled (← wire mismatch))
+  let .error (.illegalParameter _) := Server.feed disabled (← wire mismatch)
+    | throw (IO.userError "disabled tickets bypassed strict binder count validation")
+  let fallback ← result (Server.feed {disabled with compatProfile := .go124} (← wire mismatch))
   check (!fallback.state.resumed)
     "disabled tickets still checked binder count"
   check ((← need fallback.state.writeKeys?).seq == 0)
     "disabled tickets consumed an application write sequence"
   for width in [1,31,33,255] do
     let bad ← makeHello base .x25519 true ["ticket".toUTF8] [bytes width 0]
-    match Server.feed start (← wire bad) with
+    let .error rejected := Server.feed start (← wire bad)
+      | throw (IO.userError "malformed binder accepted")
+    check (rejected.fatalAlertDescription? == some (if width < 32 then 50 else 51))
+      "strict PSK binder width/verification alert"
+    match Server.feed go (← wire bad) with
     | .error .pskBinderMismatch => pure ()
     | _ => throw (IO.userError "nonempty malformed binder was rejected at wrong stage")
   for early in [.empty,bytes 1 0] do
     let ch ← makeHello base .x25519 true [] [] (signatures := true) (extras := [⟨42,early⟩])
-    match Server.feedWithFailure start (← wire ch) with
+    if early.isEmpty then
+      let flight ← result (Server.feed start (← wire ch))
+      check (flight.state.phase == .waitingClientFinished) "strict early_data refusal interrupted handshake"
+    match Server.feedWithFailure go (← wire ch) with
     | .error failed =>
       check (failed.error.fatalAlertDescription? == some (if early.isEmpty then 110 else 10))
         "early-data syntax/admission error precedence changed"
@@ -333,8 +349,8 @@ private def signingFailureCCS (certificate : ByteArray) : IO Unit := do
     let state := {Server.start (server certificate suite) with compatibilityCcsSent := sent}
     let failed ← result (Server.buildSigningFailurePrefix state hello .ed25519 false keys sh ee.encoded)
     let (_, records) ← result (({} : Record.Decoder).feed failed.wireBytes)
-    check ((records.toList.filter (·.contentType == .changeCipherSpec)).length == if sent then 0 else 1)
-      "signing-failure prefix omitted or repeated compatibility CCS"
+    check (!records.any (·.contentType == .changeCipherSpec))
+      "signing-failure prefix sent CCS with empty session ID"
 
 /-- This peer retains the exact test ClientHello transcript while the existing
 client authenticates the actual certificate, server Finished and application
@@ -357,6 +373,42 @@ private def finishFull (initial : Client.Output) (flight : Server.Output) : IO U
     (← need reply.state.writeKeys?).seq == 2 && (← need received.state.readKeys?).seq == 2)
     "legacy full response did not follow the ticket application sequence"
 
+/-- A declining server can receive already-sent 0-RTT ciphertext. Such bytes
+must neither enter the transcript nor advance the handshake read sequence. -/
+private def declineEarlyData (certificate : ByteArray) : IO Unit := do
+  let suite := CipherSuite.chacha20Poly1305Sha256
+  let initial ← result (Client.start (client suite))
+  let base ← helloOf initial
+  let earlyKeys ← result (Record.deriveTrafficKeys (bytes 32 0x80) suite)
+  let (_, early) ← result (Record.seal earlyKeys .applicationData "discard me".toUTF8)
+  let (_, large) ← result (Record.seal earlyKeys .applicationData (bytes Record.maxPlaintextLength 1))
+  for retry in [false, true] do
+    let ch1 ← makeHello base .x25519 (!retry) [] [] (signatures := true)
+      (extras := [⟨Handshake.earlyDataExtension, .empty⟩])
+    let firstFlight ← result (Server.feed (Server.start (server certificate suite)) (← wire ch1))
+    let skipped ← result (Server.feed firstFlight.state early)
+    check (skipped.wireBytes.isEmpty && skipped.plaintext.isEmpty &&
+      skipped.state.readKeys? == firstFlight.state.readKeys? &&
+      skipped.state.rejectedEarlyDataBudget + early.size == Server.maxRejectedEarlyDataBytes)
+      "rejected early data changed the handshake sequence or escaped the discard budget"
+    check (!(Server.feed skipped.state (large ++ large ++ large ++ large)).isOk)
+      "rejected early data was discarded without a wire-byte limit"
+    check (!(Server.feed skipped.state (early.set! 2 1)).isOk)
+      "early-data refusal ignored an invalid ciphertext record version"
+    let (flight, transcript) ← if retry then do
+        let ch2 ← makeHello base .x25519 true [] [] (signatures := true)
+        let finalFlight ← result (Server.feed skipped.state (← wire ch2))
+        check (!(Server.feed finalFlight.state early).isOk)
+          "early data accepted after ClientHello2"
+        pure (finalFlight, skipped.state.transcript ++ ch2.encoded)
+      else do
+        let (_, warning) ← result (Record.seal (← need skipped.state.readKeys?) .alert (ByteArray.mk #[1,90]))
+        let warned ← result (Server.feed skipped.state warning)
+        check (!(Server.feed warned.state early).isOk)
+          "early data accepted after an authenticated handshake-epoch record"
+        pure ({firstFlight with state := skipped.state}, ch1.encoded)
+    finishFull {initial with state := {initial.state with transcript}} flight
+
 private def legacyVersions (certificate : ByteArray) : IO Unit := do
   for suite in CipherSuite.all do
     let initial ← result (Client.start (client suite))
@@ -365,7 +417,7 @@ private def legacyVersions (certificate : ByteArray) : IO Unit := do
       let base := {original with legacyVersion := legacy}
       for retry in [false,true] do
         for resumed in [false,true] do
-          let mut state := Server.start (server certificate suite)
+          let mut state := Server.start {server certificate suite with compatProfile := .go124}
           let mut beforeHello := ByteArray.empty
           let mut normalizedFirst := ByteArray.empty
           if retry then
@@ -527,23 +579,27 @@ private def requestedCertificates (certificate : ByteArray) : IO Unit := do
       let (nextClientKeys, authenticationWire) ← result (Record.seal clientKeys .handshake authentication)
       let authenticated ← result (Server.feed before authenticationWire)
       check (!authenticated.state.connected && authenticated.state.peerIdentity.isNone &&
-        authenticated.state.pendingRequestedTicket.isNone && authenticated.state.requestedCertificateVerified &&
-        (← need authenticated.state.writeKeys?).seq == 1)
-        "optional certificate possession published identity early or retained ticket ownership"
-      let (_, ticketRecords) ← result (({} : Record.Decoder).feed authenticated.wireBytes)
-      check (ticketRecords.size == 1) "client certificate admission did not emit exactly one deferred NST"
-      let (afterTicketKeys, ticketPlain) ← result (Record.open (← need before.writeKeys?) (← need ticketRecords[0]?))
+        authenticated.state.pendingRequestedTicket.isSome && authenticated.state.requestedCertificateVerified &&
+        (← need authenticated.state.writeKeys?).seq == 0 && authenticated.wireBytes.isEmpty)
+        "optional certificate possession published an identity or sealed a ticket before Finished"
+      let (_, finishedWire) ← result (Record.seal nextClientKeys .handshake finished.encoded)
+      let connected ← result (Server.feed authenticated.state finishedWire)
+      check (connected.state.connected && connected.state.peerIdentity == some identity &&
+        connected.state.pendingPeerIdentity.isNone && connected.state.pendingPeerLeaf.isNone &&
+        connected.state.pendingRequestedTicket.isNone && (← need connected.state.writeKeys?).seq == 1)
+        "actual Finished did not publish exactly the requested peer metadata and ticket"
+      let (_, together) ← result (Record.seal clientKeys .handshake (authentication ++ finished.encoded))
+      let coalesced ← result (Server.feed before together)
+      check (coalesced.state.connected && coalesced.wireBytes == connected.wireBytes)
+        "coalescing valid client authentication with Finished changed the ticket"
+      let (_, ticketRecords) ← result (({} : Record.Decoder).feed connected.wireBytes)
+      check (ticketRecords.size == 1) "client Finished did not emit exactly one deferred NST"
+      let (_, ticketPlain) ← result (Record.open (← need before.writeKeys?) (← need ticketRecords[0]?))
       let ticket ← result (Handshake.parseNewSessionTicket (← result (Handshake.decode ticketPlain.fragment)))
       let expectedSession ← need (SessionTicket.issueSession {tickets with timeNanoseconds := later} suite
         pending.master (before.transcript ++ authentication) expected)
       check (ticket.ticket == saved expectedSession && expectedSession.createdAt == 201)
         "deferred ticket used ClientHello time or the transcript before client authentication"
-      let (_, finishedWire) ← result (Record.seal nextClientKeys .handshake finished.encoded)
-      let connected ← result (Server.feed authenticated.state finishedWire)
-      check (connected.state.connected && connected.state.peerIdentity == some identity &&
-        connected.state.pendingPeerIdentity.isNone && connected.state.pendingPeerLeaf.isNone &&
-        connected.wireBytes.isEmpty)
-        "actual Finished did not publish exactly the requested peer metadata"
       let badFinished ← result (Handshake.encodeFinished (expected.set! 0 (expected[0]! ^^^ 1)) suite.hash)
       let unexpected ← result (Handshake.encodeKeyUpdate .updateNotRequested)
       let emptyFinished ← result (Handshake.frame Handshake.finishedType .empty)
@@ -553,8 +609,9 @@ private def requestedCertificates (certificate : ByteArray) : IO Unit := do
         match Server.feedWithFailure authenticated.state malformedWire with
         | .error failed =>
           check (failed.error.fatalAlertDescription? == some 51 && failed.wireBytes.isEmpty &&
-            (← need failed.state.writeKeys?).seq == 1 && failed.state.peerIdentity.isNone)
-            "wrong-size Finished after NST did not fail authentication in the existing epoch"
+            (← need failed.state.writeKeys?).seq == 0 && failed.state.peerIdentity.isNone &&
+            failed.state.pendingRequestedTicket.isNone && failed.state.pendingPeerIdentity.isNone)
+            "wrong-size Finished emitted a ticket or retained pending identity material"
         | .ok _ => throw (IO.userError "wrong-size Finished accepted")
       for (following, alertCode) in [(badFinished,51),(emptyFinished,51),(shortFinished,51),(unexpected,10)] do
         let (_, coalesced) ← result (Record.seal clientKeys .handshake (authentication ++ following.encoded))
@@ -563,14 +620,14 @@ private def requestedCertificates (certificate : ByteArray) : IO Unit := do
         | .error failed =>
           check (failed.error.fatalAlertDescription? == some alertCode && !failed.state.connected &&
             failed.state.peerIdentity.isNone && failed.state.pendingRequestedTicket.isNone &&
-            failed.state.clientHandshakeSecret?.isNone && (← need failed.state.writeKeys?).seq == 1 &&
-            failed.wireBytes == authenticated.wireBytes)
-            "coalesced client failure erased NST, exposed identity or rolled back its write nonce"
+            failed.state.clientHandshakeSecret?.isNone && (← need failed.state.writeKeys?).seq == 0 &&
+            failed.wireBytes.isEmpty && failed.state.pendingPeerIdentity.isNone)
+            "coalesced client failure emitted a ticket, exposed identity or consumed a nonce"
           let alert ← result (Server.sealFailureAlert failed.state failed.error)
           let (_, records) ← result (({} : Record.Decoder).feed alert.wireBytes)
-          let (_, plaintext) ← result (Record.open afterTicketKeys (← need records[0]?))
+          let (_, plaintext) ← result (Record.open (← need before.writeKeys?) (← need records[0]?))
           check (plaintext.fragment == ByteArray.mk #[2,alertCode])
-            "fatal alert after deferred NST used the wrong application nonce"
+            "fatal alert after failed Finished did not use the first application nonce"
 
 private def requestedTicketClock (certificate : ByteArray) : IO Unit := do
   let suite := CipherSuite.aes128GcmSha256
@@ -597,7 +654,7 @@ private def requestedTicketClock (certificate : ByteArray) : IO Unit := do
   let initial ← result (Client.start (client suite))
   let base ← helloOf initial
   let good ← boundHello base .x25519 true suite issued.secret .empty
-  let bad ← makeHello base .x25519 true ["ticket".toUTF8] [bytes 1 0] (signatures := true)
+  let bad ← makeHello base .x25519 true ["ticket".toUTF8] [bytes 32 0] (signatures := true)
   for requested in [false,true] do
     let zero := Server.start {server certificate suite with
       requestClientCertificate := requested
@@ -614,6 +671,24 @@ private def requestedTicketClock (certificate : ByteArray) : IO Unit := do
         check (flight.state.pendingPeerIdentity == some identity && flight.state.peerIdentity.isNone &&
           flight.state.requestedCertificateReceived && flight.state.requestedCertificateVerified)
           "resumed request-only identity was lost, requested afresh or published before Finished"
+        check (flight.state.pendingRequestedTicket.isSome && (← need flight.state.writeKeys?).seq == 0)
+          "identity-bearing resumption ticket renewed before Finished"
+        let expected ← need flight.state.expectedClientFinished?
+        let read ← need flight.state.readKeys?
+        let incorrect ← result (Handshake.encodeFinished (expected.set! 0 (expected[0]! ^^^ 1)) suite.hash)
+        let (_, badWire) ← result (Record.seal read .handshake incorrect.encoded)
+        let .error failed := Server.feedWithFailure flight.state badWire
+          | throw (IO.userError "invalid resumed Finished accepted")
+        check (failed.wireBytes.isEmpty && failed.state.pendingRequestedTicket.isNone &&
+          failed.state.pendingPeerIdentity.isNone && (← need failed.state.writeKeys?).seq == 0)
+          "invalid resumed Finished renewed a ticket or retained pending identity material"
+        let finished ← result (Handshake.encodeFinished expected suite.hash)
+        let (_, finishedWire) ← result (Record.seal read .handshake finished.encoded)
+        let connected ← result (Server.feed flight.state finishedWire)
+        check (connected.state.connected && connected.state.peerIdentity == some identity &&
+          connected.state.pendingRequestedTicket.isNone && !connected.wireBytes.isEmpty &&
+          (← need connected.state.writeKeys?).seq == 1)
+          "verified resumed Finished failed to issue the deferred identity ticket"
 
 
 private def cachedTicket : Client.ResumptionTicket := {
@@ -752,6 +827,7 @@ public def main (args : List String) : IO Unit := do
   matrix certificate
   selectionCases certificate
   signingFailureCCS certificate
+  declineEarlyData certificate
   legacyVersions certificate
   requestedCertificates certificate
   requestedTicketClock certificate

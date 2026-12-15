@@ -46,6 +46,15 @@ Prior-seal evidence connects that source to a successful `Record.seal` call with
 the exact plaintext fragment and wire bytes. `Tls.Authentication.Sending` refines
 application writes to consecutive seal calls and their original plaintext slices.
 
+For X25519MLKEM768, both directional calls check a 32-byte ML-KEM output
+followed by a 32-byte X25519 output. `Agreement.hybrid_pq_robustness`
+identifies the actual calls in a paired handshake and proves that equality
+of the combined secrets is equivalent to equality of each pair of outputs.
+`Tls.Hybrid.combiner_robustness` takes any predictor given a public view
+and one component. On each success, slicing its prediction recovers the
+other component. The conditional unpredictability of that other component
+and secrecy preservation by HKDF remain separate assumptions.
+
 For a resumed handshake, `Session.client_run_authenticated` gives
 `ResumedClientDelivery` evidence for the selected PSK, fresh key exchange,
 Finished and read keys. The current policy checks the cached certificates.

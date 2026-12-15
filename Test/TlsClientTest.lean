@@ -21,6 +21,52 @@ private def config : Client.Config := {
   x25519Private := ⟨Array.replicate 32 0x22⟩
 }
 
+private def header (ty : UInt8) (size : Nat) : ByteArray :=
+  ⟨#[ty, (size / 65536).toUInt8, (size / 256).toUInt8, size.toUInt8]⟩
+
+private def handshakeBudgets : IO Unit := do
+  let cases : List (Client.Phase × UInt8 × Nat) := [
+    (.waitingServerHello, Handshake.serverHelloType, 65536),
+    (.waitingRetryServerHello, Handshake.serverHelloType, 65536),
+    (.waitingEncryptedExtensions, Handshake.encryptedExtensionsType, 65536),
+    (.waitingCertificate, Handshake.certificateRequestType, 65536),
+    (.waitingCertificate, Handshake.certificateType, 1048576),
+    (.waitingCertificateVerify, Handshake.certificateVerifyType, 65536),
+    (.waitingServerFinished, Handshake.finishedType, 64),
+    (.connected, Handshake.newSessionTicketType, 65536),
+    (.connected, Handshake.keyUpdateType, 1)]
+  for (phase, ty, limit) in cases do
+    discard <| result (Client.checkHandshakeMessageBound phase (header ty limit))
+    for size in [limit + 1, 0xffffff] do
+      let .error (.handshakeTooLarge actual bound) :=
+          Client.checkHandshakeMessageBound phase (header ty size)
+        | throw (IO.userError s!"accepted oversized handshake {ty} of {size} bytes")
+      check (actual == size && bound == limit) "incorrect client handshake limit"
+  let started ← result (Client.start config)
+  check (started.wireBytes.extract 0 3 == ByteArray.mk #[22,3,1]) "CH1 record version"
+  -- Split an almost 16 MiB announcement across two plaintext records.
+  let split ← result (Client.feed started.state
+    (← result (Record.encodePlaintext .handshake ⟨#[2,255,255]⟩)))
+  let .error failure := Client.feedWithFailure split.state
+      (← result (Record.encodePlaintext .handshake ⟨#[255]⟩))
+    | throw (IO.userError "retained a 24-bit ServerHello announcement")
+  let .handshakeTooLarge 16777215 65536 := failure.error
+    | throw (IO.userError s!"wrong ServerHello size error {failure.error}")
+  check (failure.state.handshakeBuffered.size == 3) "retained rejected header"
+  -- One authenticated record completes EE and starts the next message.
+  let keys ← result (Record.deriveTrafficKeys ⟨Array.replicate 32 1⟩)
+  let state := {started.state with phase := Client.Phase.waitingEncryptedExtensions, readKeys? := some keys}
+  let ee ← result (Handshake.encodeEncryptedExtensions none)
+  let (_, wire) ← result (Record.«seal» keys .handshake
+    (ee.encoded ++ header Handshake.certificateType 1048577))
+  let .error (.handshakeTooLarge 1048577 1048576) := Client.feed state wire
+    | throw (IO.userError "coalesced Certificate bypassed the body budget")
+  -- Invalid DER would give bad_certificate if it were reached before the count check.
+  let chain ← result (Handshake.encodeCertificate (Array.replicate 17 (ByteArray.mk #[0xff])))
+  let (_, wire) ← result (Record.«seal» keys .handshake (ee.encoded ++ chain.encoded))
+  let .error (.handshakeCodec _) := Client.feed state wire
+    | throw (IO.userError "17-entry chain reached DER decoding")
+
 private def alertDescriptions : IO Unit := do
   let cases : List (Record.Error × UInt8) := [
     (.authenticationFailed, 20), (.ciphertextTooShort 16, 20),
@@ -381,6 +427,7 @@ def main (args : List String) : IO Unit := do
     hostname := "localhost", trustStore := store
     now := cert.tbsCertificate.validity.notBefore.unixSeconds + 1
   }
+  handshakeBudgets
   alertDescriptions
   plaintextAlert
   retryFailures

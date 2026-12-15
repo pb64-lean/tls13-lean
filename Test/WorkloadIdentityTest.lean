@@ -324,7 +324,7 @@ def main : IO Unit := do
     (offered == parsedRequest.signatureAlgorithms ++ #[0x0401, 0x0501, 0x0601])
   rejected "duplicate CertificateRequest" (Client.processHandshakeBuffer { hello.state with
     phase := .waitingCertificate, certificateRequested := true
-    handshakeBuffered := requestMessage.encoded })
+    handshakeBuffer := {front := requestMessage.encoded} })
   let clientContent ← get (TLS13.X509.Signature.clientCertificateVerifyContent (bytes 5))
   let serverContent ← get (TLS13.X509.Signature.serverCertificateVerifyContent (bytes 5))
   check "role-separated CertificateVerify" (clientContent != serverContent)

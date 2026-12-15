@@ -230,7 +230,7 @@ private def retryHandshake (clientConfig : Client.Config) (serverConfig : Server
         (Server.sendHelloRetryRequest {server with suite} firstMsg ch1 selected)
       pure ({state, wireBytes} : Server.Output)
     | _ => serverResult (Server.feed server first.wireBytes)
-  let hrrMsg ← retryMessage label retry.wireBytes false true
+  let hrrMsg ← retryMessage label retry.wireBytes false (!ch1.legacySessionId.isEmpty)
   let hrr ← handshakeResult (Handshake.parseHelloRetryRequest hrrMsg)
   expectEq s!"{label} requested group" hrr.selectedGroup request
   expectEq s!"{label} cookie" hrr.cookie cookie
@@ -281,7 +281,7 @@ private def retryHandshake (clientConfig : Client.Config) (serverConfig : Server
   retryAgreement label client flight.state connected.state
 
 /-- Exercise both sides of cookie admission using the actual fragmented CH2.
-An impossible echo must fail before the server writes even a partial retry. -/
+An impossible echo must fail before the server writes any retry bytes. -/
 private def retryCookieBoundary (client : Client.Config) (server : Server.Config)
     (requested : Option Handshake.NamedGroup) (maximum : Nat) : IO Unit := do
   let label := s!"cookie limit {maximum}, requested {repr requested}"
@@ -372,7 +372,10 @@ private def peekTests (client : Client.Config) (server : Server.Config)
   expectInterleaved "peek accepted extra ClientHello bytes"
     (Server.peekClientHello (← frame (encoded.push 0)))
   let fatal ← recordResult (Record.encodePlaintext .alert (ByteArray.mk #[2, 40]))
-  expectInterleaved "peek accepted interleaved alert" (Server.peekClientHello (first ++ fatal))
+  let .error (.peerAlert 2 40) := Server.peekClientHello (first ++ fatal)
+    | throw (IO.userError "peek masked a fatal alert after a ClientHello fragment")
+  let warning ← recordResult (Record.encodePlaintext .alert (ByteArray.mk #[1, 90]))
+  expectInterleaved "peek accepted interleaved warning" (Server.peekClientHello (first ++ warning))
   let .error (.peerAlert 2 40) := Server.peekClientHello fatal
     | throw (IO.userError "peek did not propagate the peer alert")
   let short ← recordResult (Record.encodePlaintext .alert (ByteArray.mk #[2]))
@@ -381,7 +384,7 @@ private def peekTests (client : Client.Config) (server : Server.Config)
   let .error (.handshakeTooLarge 65537 65536) := Server.peekClientHello large
     | throw (IO.userError "peek accepted oversized ClientHello header")
   let malformed ← frame (ByteArray.mk #[Handshake.clientHelloType, 0, 0, 0])
-  let .error (.invalidClientHelloEncoding _) := Server.peekClientHello malformed
+  let .error (.handshakeCodec _) := Server.peekClientHello malformed
     | throw (IO.userError "peek failed to validate malformed ClientHello")
 
 /-- Only an authenticated peer KeyUpdate permits another update_requested.
@@ -436,6 +439,25 @@ private def serverFraming (client : Client.State) (server : Server.State) : IO U
   let alert ← serverResult (Server.sealFailureAlert failure.state failure.error)
   let .error (.peerAlert 2 10) := Client.feed request.state (failure.wireBytes ++ alert.wireBytes)
     | throw (IO.userError "client could not authenticate committed response and fatal alert")
+
+open TLS13.X509 in
+/-- Make a self-signed fixture large enough to fragment one CertificateEntry
+across two records. The extra noncritical extension is an opaque OCTET STRING. -/
+private def largeCertificate (der seed : ByteArray) : IO ByteArray := do
+  let tlv := fun tag (bytes : ByteArray) => DER.encodeHeader tag bytes.size ++ bytes
+  let seq := tlv DER.Tag.sequence
+  let top ← x509Result (DER.decode der)
+  let (tbs, cursor) ← x509Result top.reader.readTLV
+  let (algorithm, _) ← x509Result cursor.readTLV
+  let fields ← x509Result (DER.decodeAll tbs.contents)
+  let some explicit := fields.back? | throw (IO.userError "missing certificate extensions")
+  let extensions ← x509Result (DER.decode explicit.contents)
+  let extra := seq (ByteArray.mk #[6, 3, 0x2a, 3, 4] ++
+    tlv DER.Tag.octetString (tlv DER.Tag.octetString (fill 16384 0xa5)))
+  let updated := tlv explicit.tag (seq (extensions.contents ++ extra))
+  let body := seq (tbs.contents.extract 0 (tbs.contents.size - explicit.encoded.size) ++ updated)
+  let signature := HaclStar.Signature.ed25519Sign seed body
+  pure (seq (body ++ algorithm.encoded ++ tlv DER.Tag.bitString (ByteArray.mk #[0] ++ signature)))
 
 def main : IO Unit := do
   let pem ← IO.FS.readFile (← resolveFixture "Test/Fixtures/Tls/server_cert.pem")
@@ -934,7 +956,7 @@ def main : IO Unit := do
     serverConfig with
     serverRandom := fill 32 0x35
     x25519Private := fill 32 0x45
-    certificateChain := Array.replicate 50 certificateDer
+    certificateChain := #[← largeCertificate certificateDer signingKey]
   }
   let largeClientStart ← clientResult (Client.start {
     clientConfig with
@@ -955,7 +977,7 @@ def main : IO Unit := do
   expect "client did not reassemble the fragmented certificate flight"
     largeClientDone.state.connected
   expectEq "client did not retain every certificate entry"
-    largeClientDone.state.peerCertificates.size 50
+    largeClientDone.state.peerCertificates.size 1
   let largeServerDone ← serverResult
     (Server.feed largeServerFlight.state largeClientDone.wireBytes)
   expect "server did not finish after a fragmented certificate flight"

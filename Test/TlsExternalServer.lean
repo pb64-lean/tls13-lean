@@ -37,7 +37,7 @@ private def feed (client : TCP.Socket.Client) (state : Server.State)
   match Server.feedWithFailure state chunk with
   | .error failure =>
       match failure.error with
-      | .peerAlert _ _ | .clientFlightFailed _ (.peerAlert _ _) =>
+      | .peerAlert _ _ =>
           -- Discard all pending records on a peer alert (RFC 9846 §6.2).
           pure ()
       | _ =>

@@ -1,4 +1,5 @@
 import Tls.Client
+import Tls.Hybrid
 import Tls.Server
 import HaclStar.Hex
 
@@ -151,11 +152,16 @@ private def selectedFailure (state : Server.State) (initial : Client.Output)
   | .error error => throw (IO.userError s!"unexpected selected-share failure: {error}")
   | .ok _ => throw (IO.userError "malformed selected share fell through or succeeded")
 
+private def invalidShareOrder (state : Server.State) (hello : Client.Output) : IO Unit := do
+  let .error (.illegalParameter _) := Server.feed state hello.wireBytes
+    | throw (IO.userError "expected strict rejection of non-unique or unordered shares")
+
 private def selectionCases (certificate : ByteArray) : IO Unit := do
   let suite := CipherSuite.chacha20Poly1305Sha256
   let state := Server.start (serverConfig certificate suite)
   let original ← result (Client.start (clientConfig suite))
   let hello ← clientHello original
+  let compat := {state with compatProfile := .go124}
   let reverseIds := ids.reverse
   let mut reversed : List (UInt16 × ByteArray) := []
   for group in groups do reversed := (group.toUInt16, ← offered hello group) :: reversed
@@ -170,10 +176,11 @@ private def selectionCases (certificate : ByteArray) : IO Unit := do
     let point ← offered hello group
     let badShape := bytes 1 4
     let badPoint := if group == .x25519 then bytes 32 0 else (bytes point.size 0).set! 0 4
-    -- Selected input is the first occurrence, even when a later duplicate is valid.
+    -- Only the compatibility profile selects the first duplicate.
     let badFirst ← modifyHello original [group.toUInt16]
       [(group.toUInt16,badShape),(group.toUInt16,point)]
-    selectedFailure state badFirst group true
+    invalidShareOrder state badFirst
+    selectedFailure compat badFirst group true
     let offCurve ← modifyHello original [group.toUInt16] [(group.toUInt16,badPoint)]
     selectedFailure state offCurve group false
     let goodFirst ← modifyHello original [group.toUInt16]
@@ -181,7 +188,8 @@ private def selectionCases (certificate : ByteArray) : IO Unit := do
     let duplicate ← clientHello goodFirst
     check (duplicate.keyShareGroupIds == #[group.toUInt16,group.toUInt16] && duplicate.keyShares.size == 2)
       "duplicate shares were dropped during parsing"
-    finish goodFirst (← result (Server.feed state goodFirst.wireBytes)) group
+    invalidShareOrder state goodFirst
+    finish goodFirst (← result (Server.feed compat goodFirst.wireBytes)) group
 
   let p521 ← offered hello .secp521r1
   let ignored ← modifyHello original [Handshake.secp521r1Group]
@@ -189,7 +197,8 @@ private def selectionCases (certificate : ByteArray) : IO Unit := do
   let ignoredHello ← clientHello ignored
   check (ignoredHello.keyShareGroupIds == #[0x7a7a,Handshake.x25519Group,Handshake.secp521r1Group])
     "unknown or unsupported share was not preserved"
-  finish ignored (← result (Server.feed state ignored.wireBytes)) .secp521r1
+  invalidShareOrder state ignored
+  finish ignored (← result (Server.feed compat ignored.wireBytes)) .secp521r1
   -- Availability is independent of the peer's order and advertised groups.
   let limited := { state with p256Private := none, p384Private := none }
   let noShares ← modifyHello original reverseIds []
@@ -225,7 +234,7 @@ private def retryCases (certificate : ByteArray) : IO Unit := do
       let retry ← result (Handshake.parseHelloRetryRequest retryMessage)
       check (retry.selectedGroup == some group && retry.cipherSuite == suite.code) "wrong retry group/cipher"
       let second ← modifyHello original [group.toUInt16] [(group.toUInt16,point)]
-      retryFailure retried.state (← modifyHello original [group.toUInt16]
+      invalidShareOrder retried.state (← modifyHello original [group.toUInt16]
         [(group.toUInt16,point),(group.toUInt16,point)])
       retryFailure retried.state (← modifyHello original ids [(group.toUInt16,point)])
       retryFailure retried.state (← modifyHello original [group.toUInt16]
@@ -303,10 +312,13 @@ private def hybridCases (certificate : ByteArray) : IO Unit := do
     selectedFailure state (← modifyHello original groupIds [(group.toUInt16,noncanonical)]) group false
     let bothBad := noncanonical.extract 0 1184 ++ bytes 32 0
     selectedFailure state (← modifyHello original groupIds [(group.toUInt16,bothBad)]) group false
+    let compat := {state with compatProfile := .go124}
     let goodFirst ← modifyHello original groupIds [(group.toUInt16,share),(group.toUInt16,bytes 1 0)]
-    finish goodFirst (← result (Server.feed state goodFirst.wireBytes)) group
-    selectedFailure state (← modifyHello original groupIds
-      [(group.toUInt16,bytes 1 0),(group.toUInt16,share)]) group true
+    invalidShareOrder state goodFirst
+    finish goodFirst (← result (Server.feed compat goodFirst.wireBytes)) group
+    let badFirst ← modifyHello original groupIds [(group.toUInt16,bytes 1 0),(group.toUInt16,share)]
+    invalidShareOrder state badFirst
+    selectedFailure compat badFirst group true
 
     let flight ← result (Server.feed state original.wireBytes)
     let serverHello ← result (Handshake.parseServerHello (← firstMessage flight.wireBytes))
@@ -329,6 +341,25 @@ private def hybridCases (certificate : ByteArray) : IO Unit := do
       check (!output.state.connected && output.plaintext.isEmpty)
         "tampered hybrid ciphertext authenticated application traffic"
 
+/-- Model substitutions exercise the combiner guards independently of the
+native wrappers, including opposite errors that keep the total width at 64. -/
+private def hybridWidths : IO Unit := do
+  for (kemSize, xSize) in [(32, 32), (31, 33), (33, 31), (31, 32), (32, 33)] do
+    let kem := bytes kemSize 0x91
+    let x := bytes xSize 0x62
+    let model : HaclStar.Model := { HaclStar.Model.native with
+      x25519 := fun _ _ => some x
+      x25519Base := fun _ => bytes 32 1
+      mlkemEncapsulate := fun _ _ => some ⟨bytes 1088 2, kem⟩
+      mlkemDecapsulate := fun _ _ => some kem }
+    let enc := Hybrid.encapsulate model .empty .empty (bytes 1216 0)
+    let dec := Hybrid.decapsulate model .empty .empty (bytes 1120 0)
+    if kemSize == 32 && xSize == 32 then
+      check (enc.map Prod.snd == some (kem ++ x) && dec == some (kem ++ x))
+        "hybrid combiner reordered or truncated a secret"
+    else
+      check (enc.isNone && dec.isNone) "hybrid combiner accepted invalid component widths"
+
 def main (args : List String) : IO Unit := do
   let [certificatePath] := args | throw (IO.userError "expected Ed25519 certificate fixture")
   let chain ← result (TLS13.X509.PEM.decodeCertificates (← IO.FS.readFile certificatePath))
@@ -337,5 +368,6 @@ def main (args : List String) : IO Unit := do
   handshakeMatrix certificate
   selectionCases certificate
   retryCases certificate
+  hybridWidths
   hybridCases certificate
   IO.println "classical and hybrid/three-cipher exchange, selection, malformed inputs, retry binding and ephemeral clearing passed"

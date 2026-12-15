@@ -67,6 +67,7 @@ ClientHello. Keep ticket keys separate for unrelated virtual hosts. The runtime
 samples each ticket nonce and age mask itself. -/
 structure ServerAcceptConfig where
   identity : Identity
+  compatProfile : CompatProfile := .strict
   alpnProtocols : List String := []
   cipherSuites : List CipherSuite := CipherSuite.all
   hasAesGcmHardware : Bool := false
@@ -144,9 +145,7 @@ private def nowNanos : IO Int := do
 
 private def Transport.receive (transport : Transport) : IO ByteArray := do
   let limit := Record.headerLength + Record.maxCiphertextLength
-  let some chunk ← transport.recv limit.toUInt64
-    | throw (IO.userError "TLS unexpectedEOF before close_notify")
-  if chunk.isEmpty then throw (IO.userError "TLS unexpectedEOF before close_notify")
+  let chunk := (← transport.recv limit.toUInt64).getD .empty
   if chunk.size > limit then throw (IO.userError "TLS transport exceeded receive bound")
   return chunk
 
@@ -178,7 +177,7 @@ private def failClient (failure : Client.Failure) (queued : ByteArray := .empty)
 private def failServer (failure : Server.Failure) (queued : ByteArray := .empty) : Failure :=
   let cause := IO.userError s!"TLS server: {failure.error}"
   match failure.error with
-  | .peerAlert _ _ | .clientFlightFailed _ (.peerAlert _ _) | .peerClosedDuringHandshake =>
+  | .peerAlert _ _ | .peerClosedDuringHandshake =>
     .fatal cause
   | error =>
     let result := if error.fatalAlertDescription?.isSome then
@@ -201,6 +200,9 @@ private def Session.feed (session : Session r) (chunk : ByteArray) (now : Int)
     (queued : ByteArray := .empty) : Except Failure (Buffered r) :=
   match session with
   | .client state tickets => do
+    if chunk.isEmpty then
+      Client.receiveEOF state |>.mapError fun error => .fatal (IO.userError s!"TLS client: {error}")
+      return {session := .client state tickets, wireBytes := queued}
     let state := if state.phase == .waitingServerHello then state.withTicketTime now else state
     let out ← (Client.feedWithFailure state chunk).mapError (failClient · queued)
     if out.state.connected && out.state.verifiedPeerChain?.isNone then
@@ -212,6 +214,9 @@ private def Session.feed (session : Session r) (chunk : ByteArray) (now : Int)
       session := .client {out.state with receivedTickets := #[]} retained
       wireBytes := queued ++ out.wireBytes, plaintext := out.plaintext }
   | .server state => do
+    if chunk.isEmpty then
+      Server.receiveEOF state |>.mapError fun _ => .fatal (IO.userError "TLS server: unexpectedEOF before close_notify")
+      return {session := .server state, wireBytes := queued}
     let state := match state.phase, state.ticketConfig, refresh with
       | .waitingSecondClientHello, some config, some make =>
         {state with ticketConfig := some {make now with allowWeakRSA := config.allowWeakRSA}}
@@ -443,12 +448,14 @@ def connect (transport : Transport) (peerAuth : Client.PeerAuthPolicy)
     transport.abort
     throw error
 
-/-- Before routing there are no keys. Use the same plaintext failure rules
-as the engine, including its pre-negotiation alert record version. -/
+/-- Before routing there is no selected compatibility profile. Use strict
+plaintext alerts with record version 0x0303 and the decoder's description. -/
 private def rejectHello (transport : Transport) (error : Server.Error) : IO α :=
   (failServer {
     error
-    state := {phase := .waitingClientHello, serverRandom := .empty, x25519Private := .empty} }).report transport
+    state := {
+      phase := .waitingClientHello, compatProfile := .strict
+      serverRandom := .empty, x25519Private := .empty} }).report transport
 
 /-- Incremental framing avoids reparsing the entire prefix on each short TCP
 read. Bound both the message and record overhead before invoking user code.
@@ -458,8 +465,10 @@ private def readHello (transport : Transport) : IO (Handshake.ClientHello × Byt
   let mut decoder : Record.Decoder := {}
   let mut header := ByteArray.empty
   let mut size := 0
+  let mut warnings := 0
   repeat
     let chunk ← transport.receive
+    if chunk.isEmpty then throw (IO.userError "TLS unexpectedEOF before ClientHello")
     wire := wire ++ chunk
     if wire.size > 131072 then
       return ← rejectHello transport (.handshakeTooLarge wire.size 131072)
@@ -468,7 +477,10 @@ private def readHello (transport : Transport) : IO (Handshake.ClientHello × Byt
     let mut ready := error.isSome
     for record in records do
       if size == 0 && record.contentType == .alert && record.fragment.size == 2 &&
-          record.fragment[1]? == some 90 then continue
+          !Record.isFatalAlert record.fragment && record.fragment[1]? == some 90 then
+        warnings := warnings + 1
+        if warnings > Server.maxUserCanceledAlerts then return ← rejectHello transport .controlRecordLimit
+        continue
       if record.contentType != .handshake || record.fragment.isEmpty then
         ready := true
         break
@@ -504,6 +516,7 @@ def accept (transport : Transport)
       return fun now => SessionTicket.authenticatedConfig ring nonce ageAdd now
     let now ← nowNanos
     let state := Server.start {
+      compatProfile := selected.compatProfile
       certificateChain := selected.identity.certificateChain
       signingKey := selected.identity.signingKey
       signingEntropy := ← signingEntropy selected.identity.signingKey

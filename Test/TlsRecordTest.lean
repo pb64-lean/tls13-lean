@@ -66,8 +66,65 @@ private def usageLimits : IO Unit := do
     | .error .sequenceExhausted, .error .sequenceExhausted => pure ()
     | _, _ => throw (IO.userError "suite record limit not enforced")
 
+/-- Small reference decoder using one standalone step per suffix. -/
+private def referencePrefix (bytes : ByteArray) :
+    Record.Decoder × Array Record.RawRecord × Option Record.Error := Id.run do
+  let mut rest := bytes
+  let mut records := #[]
+  for _ in [:bytes.size / Record.headerLength + 1] do
+    match Record.decodeStep rest with
+    | .error e => return (⟨rest⟩, records, some e)
+    | .ok none => break
+    | .ok (some (record, next)) =>
+      records := records.push record
+      rest := next
+  return (⟨rest⟩, records, none)
+
+private def incrementalFraming : IO Unit := do
+  let input := Record.encodeRawRecords #[
+    { contentType := .handshake, legacyVersion := 0x301, fragment := repeated 31 0x47 },
+    { contentType := .alert, fragment := ⟨#[1, 90]⟩ },
+    { contentType := .handshake },
+    { contentType := .applicationData, fragment := repeated 17 0x11 }]
+  for tail in #[ByteArray.empty, ByteArray.mk #[22, 3, 3], ByteArray.mk #[22, 3, 3, 0, 3, 1],
+      ByteArray.mk #[0, 3, 3, 0, 0, 14], ByteArray.mk #[22, 3, 3, 64, 1],
+      ByteArray.mk #[23, 3, 3, 0, 16]] do
+    let bytes := input ++ tail
+    let expected := referencePrefix bytes
+    for splitAt in [:bytes.size + 1] do
+      let first := bytes.extract 0 splitAt
+      let (d, rs, err) := Record.Decoder.feedIncremental {} first
+      check "first chunk diverged from record reference" ((d, rs, err) == referencePrefix first)
+      if err.isNone then
+        let (d', rs', err') := d.feedIncremental (bytes.extract splitAt bytes.size)
+        check "cursor lost bytes across chunks" ((d', rs ++ rs', err') == expected)
+  -- Coalesced minimum-size records stress both cursor progress and tail recursion.
+  let record : Record.RawRecord := { contentType := .handshake }
+  let batch := Array.replicate 65536 record
+  let suffix := ByteArray.mk #[22, 3, 3, 0]
+  let (d, rs, err) := Record.Decoder.feedIncremental {} (Record.encodeRawRecords batch ++ suffix)
+  check "large coalesced batch" (err.isNone && rs == batch && d.buffered == suffix)
+
+private def initialVersion : IO Unit := do
+  let bytes := repeated (Record.maxPlaintextLength + 1) 0xaa
+  let wire ← unwrap "frame ClientHello" (Record.encodeInitialClientHello bytes)
+  let (d, records) ← unwrap "read ClientHello" (Record.Decoder.feed {} wire)
+  let #[first, second] := records | throw (IO.userError "wrong ClientHello record count")
+  check "ClientHello compatibility version or fragmentation"
+    (d.buffered.isEmpty && first.legacyVersion == 0x0301 && second.legacyVersion == 0x0303 &&
+      first.fragment ++ second.fragment == bytes)
+
 def main : IO Unit := do
   usageLimits
+  incrementalFraming
+  initialVersion
+  check "bulk zero padding" (Record.zeroBytes 16384 == repeated 16384 0)
+  let (_, padded) ← unwrap "full-length padding"
+    (Record.seal keys .applicationData .empty Record.maxPlaintextLength)
+  let (_, records) ← unwrap "decode full-length padding" (Record.Decoder.feed {} padded)
+  let #[record] := records | throw (IO.userError "missing fully padded record")
+  let (_, clear) ← unwrap "open full-length padding" (Record.open keys record)
+  check "full-length padding changed" (clear.paddingLength == 16384 && clear.fragment.isEmpty)
   check "TLSInnerPlaintext maximum is not 2^14 + 1"
     (Record.maxInnerPlaintextLength == (1 <<< 14) + 1)
 

@@ -79,6 +79,7 @@ theorem client_application {state : Client.State} {plaintext : ByteArray} {out :
     (called : Client.sealApplication state plaintext = .ok out) :
     Nonempty (ApplicationWrite plaintext state.writeKeys? out.state.writeKeys? out.wireBytes) := by
   unfold Client.sealApplication at called
+  obtain ⟨_, called⟩ := Client.if_throw_ok called
   simp only [pure_bind] at called
   split at called
   · split at called

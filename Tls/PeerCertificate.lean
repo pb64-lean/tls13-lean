@@ -40,18 +40,12 @@ inductive AdmissionError where
 
 def maxCertificateBody : Nat := 262144
 
-/-- Leaf CertificateEntry extensions follow the receiving contract: unknown
-extensions are ignored, repeated OCSP replaces the previous value, and repeated
-SCT lists append. Nonleaf entries receive framing checks only. -/
-def decodeLeafExtensions (bytes : ByteArray) (identity : Identity) : Except String Identity := do
+private def readLeafMetadata (extensions : Array Handshake.Extension)
+    (identity : Identity) : Except String Identity := do
   let mut identity := identity
-  let mut cursor : Handshake.Reader := {bytes}
-  for _ in [:bytes.size] do
-    if cursor.atEnd then break
-    let (kind, rest) ← cursor.readUInt16
-    let (data, rest) ← rest.readVector16
-    cursor := rest
-    let reader : Handshake.Reader := {bytes := data}
+  for ext in extensions do
+    let kind := ext.extensionType
+    let reader : Handshake.Reader := {bytes := ext.data}
     if kind == 5 then
       let (statusType, reader) ← reader.readUInt8
       let (response, reader) ← reader.readVector24
@@ -70,35 +64,42 @@ def decodeLeafExtensions (bytes : ByteArray) (identity : Identity) : Except Stri
         identity := {identity with signedCertificateTimestamps := identity.signedCertificateTimestamps.push sct}
         entries := next
       entries.requireEnd "SCT list"
-  cursor.requireEnd "CertificateEntry extensions"
   pure identity
 
-/-- Shared TLS 1.3 and session-ticket certificate_list codec. This deliberately
-bypasses the generic extension parser, whose duplicate-extension prohibition
-is inappropriate for CertificateEntry. -/
-def decodeListTLS13 (bytes : ByteArray) : Except String Identity := do
-  let (list, rest) ← ({bytes} : Handshake.Reader).readVector24
-  rest.requireEnd "certificate list"
+/-- Request-only OCSP/SCT metadata. The extension parser enforces
+uniqueness for all types, including those whose payload is ignored. -/
+def decodeLeafExtensions (bytes : ByteArray) (identity : Identity) : Except String Identity := do
+  readLeafMetadata (← Handshake.parseExtensions bytes) identity
+
+private def parseField {α : Type} (result : Except String α) : Except Handshake.CertificateError α :=
+  result.mapError Handshake.CertificateError.malformed
+
+/-- The request-only CertificateRequest solicits OCSP and SCT. Check every
+entry against that offer in strict mode. Stored ticket metadata and the Go
+profile retain the original permissive handling of other extensions. -/
+private def decodeList (bytes : ByteArray) (strict : Bool) :
+    Except Handshake.CertificateError Identity := do
+  let (list, rest) ← parseField ({bytes} : Handshake.Reader).readVector24
+  parseField (rest.requireEnd "certificate list")
   let mut cursor : Handshake.Reader := {bytes := list}
   let mut identity : Identity := {}
   for _ in [:list.size] do
     if cursor.atEnd then break
-    let (certificate, next) ← cursor.readVector24
-    let (extensions, next) ← next.readVector16
+    let (certificate, next) ← parseField cursor.readVector24
+    let (bytes, next) ← parseField next.readVector16
+    let extensions ← parseField (Handshake.parseExtensions bytes)
+    if strict then
+      if let some ext := extensions.find? (fun e => e.extensionType != 5 && e.extensionType != 18) then
+        throw (Handshake.certificateEntryError ext.extensionType)
     if identity.certificates.isEmpty then
-      identity ← decodeLeafExtensions extensions identity
-    else
-      let mut fields : Handshake.Reader := {bytes := extensions}
-      for _ in [:extensions.size] do
-        if fields.atEnd then break
-        let (_, next) ← fields.readUInt16
-        let (_, next) ← next.readVector16
-        fields := next
-      fields.requireEnd "nonleaf CertificateEntry extensions"
+      identity ← parseField (readLeafMetadata extensions identity)
     identity := {identity with certificates := identity.certificates.push certificate}
     cursor := next
-  cursor.requireEnd "certificate entries"
+  parseField (cursor.requireEnd "certificate entries")
   pure identity
+
+def decodeListTLS13 (bytes : ByteArray) : Except String Identity :=
+  (decodeList bytes false).mapError Handshake.CertificateError.render
 
 private def encodeListUnchecked (identity : Identity) : Except String ByteArray := do
   let mut leafExtensions := ByteArray.empty
@@ -131,15 +132,20 @@ def encodeListTLS13 (identity : Identity) : Except String ByteArray :=
       if recovered == identity then .ok bytes else .error "certificate identity did not roundtrip"
     | .error error => .error error
 
-private def decodeBodyTLS13 (body : ByteArray) : Except String Identity := do
-  let (context, reader) ← ({bytes := body} : Handshake.Reader).readVector8
-  unless context.isEmpty do throw "nonempty Certificate request context"
-  decodeListTLS13 (body.extract reader.offset body.size)
+private def decodeBodyTLS13 (body : ByteArray) (profile : CompatProfile) :
+    Except Handshake.CertificateError Identity := do
+  let (context, reader) ← parseField ({bytes := body} : Handshake.Reader).readVector8
+  unless context.isEmpty do throw (.malformed "nonempty Certificate request context")
+  decodeList (body.extract reader.offset body.size) (profile == .strict)
+
+def decodeRequestedTLS13 (message : Handshake.Message) (profile : CompatProfile) :
+    Except Handshake.CertificateError Identity :=
+  if message.msgType != Handshake.certificateType then .error (.malformed "expected Certificate")
+  else if message.body.size > maxCertificateBody then .error (.malformed "Certificate body exceeds limit")
+  else decodeBodyTLS13 message.body profile
 
 def decodeTLS13 (message : Handshake.Message) : Except String Identity :=
-  if message.msgType != Handshake.certificateType then .error "expected Certificate"
-  else if message.body.size > maxCertificateBody then .error "Certificate body exceeds limit"
-  else decodeBodyTLS13 message.body
+  (decodeRequestedTLS13 message .go124).mapError Handshake.CertificateError.render
 
 private def decodeBodyTLS12 (body : ByteArray) : Except String Identity := do
   let (list, reader) ← ({bytes := body} : Handshake.Reader).readVector24
@@ -168,14 +174,22 @@ theorem decodeTLS12_bound {message : Handshake.Message} {identity : Identity}
     · cases accepted
     · omega
 
-theorem decodeTLS13_bound {message : Handshake.Message} {identity : Identity}
-    (accepted : decodeTLS13 message = .ok identity) : message.body.size ≤ maxCertificateBody := by
-  unfold decodeTLS13 at accepted
+theorem decodeRequestedTLS13_bound {message : Handshake.Message} {identity : Identity}
+    {profile : CompatProfile} (accepted : decodeRequestedTLS13 message profile = .ok identity) :
+    message.body.size ≤ maxCertificateBody := by
+  unfold decodeRequestedTLS13 at accepted
   split at accepted
   · cases accepted
   · split at accepted
     · cases accepted
     · omega
+
+theorem decodeTLS13_bound {message : Handshake.Message} {identity : Identity}
+    (accepted : decodeTLS13 message = .ok identity) : message.body.size ≤ maxCertificateBody := by
+  unfold decodeTLS13 at accepted
+  cases h : decodeRequestedTLS13 message .go124 with
+  | error e => rw [h] at accepted; cases accepted
+  | ok _ => exact decodeRequestedTLS13_bound h
 
 /-- Receiving CertificateVerify permits an empty vector syntactically. Its
 scheme is checked before the actual verifier rejects an empty signature. -/
@@ -221,7 +235,7 @@ theorem parseForAdmission_source {bytes : ByteArray} {maximum : Nat}
 
 /-- Every DER is parsed and every RSA modulus checked before leaf-family
 admission. RequestClientCert imposes no PKIX, time or EKU policy. -/
-def admit (identity : Identity) (maxRSABits : Nat := TLS13.X509.RSA.maxRSABits) :
+def admitIdentity (identity : Identity) (maxRSABits : Nat := TLS13.X509.RSA.maxRSABits) :
     Except AdmissionError Parsed := do
   let mut certificates := #[]
   for bytes in identity.certificates do
@@ -233,37 +247,53 @@ def admit (identity : Identity) (maxRSABits : Nat := TLS13.X509.RSA.maxRSABits) 
       throw .unsupportedCertificate
   pure {identity, certificates, leaf}
 
-/-- Parse every DER in a requested ticket and retain the unexpired leaf
-for the current connection's key policy check. -/
-private def restorableLeaf? (identity : Identity) (requested : Bool) (now : Int) :
-    Option TLS13.X509.Certificate :=
+/-- Parse every DER in a requested ticket. Both validity endpoints are
+inclusive. Keep the parsed chain for the current connection's RSA policy. -/
+private def restorableChain? (identity : Identity) (requested : Bool) (now : Int) :
+    Option (TLS13.X509.Certificate × Array TLS13.X509.Certificate) :=
   if !requested then none
   else match identity.certificates.mapM TLS13.X509.Certificate.decodePeer with
     | .error _ => none
     | .ok certificates => match certificates[0]? with
       | none => none
       | some leaf =>
-        if now ≤ leaf.tbsCertificate.validity.notAfter.unixSeconds * 1000000000 then some leaf else none
+        if leaf.tbsCertificate.validity.notBefore.unixSeconds * 1000000000 ≤ now ∧
+            now ≤ leaf.tbsCertificate.validity.notAfter.unixSeconds * 1000000000 then
+          some (leaf, certificates)
+        else none
 
-/-- Request mode, parsing and expiry conditions shared by all RSA policies. -/
 def restorable (identity : Identity) (requested : Bool) (now : Int) : Bool :=
-  identity.certificates.isEmpty || (restorableLeaf? identity requested now).isSome
+  identity.certificates.isEmpty || (restorableChain? identity requested now).isSome
 
-/-- A ticket replaces fresh proof of possession. Reapply the same RSA key
-checks as CertificateVerify to the previously authenticated leaf. -/
-def restorableWithRSA (identity : Identity) (requested : Bool) (now : Int)
-    (allowWeakRSA : Bool) : Bool :=
-  identity.certificates.isEmpty || (restorableLeaf? identity requested now).any fun leaf =>
+/-- Recheck current receiving limits, even when the provider authenticated a
+ticket originally issued under a more permissive policy. -/
+def restorableWithPolicy (identity : Identity) (requested : Bool) (now : Int)
+    (allowWeakRSA : Bool) (maximumPeerRSABits : Nat)
+    (profile : CompatProfile := .strict) : Bool :=
+  identity.certificates.isEmpty || (restorableChain? identity requested now).any fun (leaf, certs) =>
+    certs.all (rsaWithinLimit maximumPeerRSABits) &&
     match leaf.tbsCertificate.subjectPublicKeyInfo.key with
     | .rsa key => TLS13.X509.RSA.validPeerKey key allowWeakRSA
+    | .p224 _ => profile == .go124
+    | .unsupported => false
     | _ => true
+
+def restorableWithRSA (identity : Identity) (requested : Bool) (now : Int)
+    (allowWeakRSA : Bool) : Bool :=
+  restorableWithPolicy identity requested now allowWeakRSA TLS13.X509.RSA.maxRSABits
+
+theorem restorableWithPolicy_restorable {identity : Identity} {requested allowWeakRSA : Bool}
+    {now : Int} {maximum : Nat} {profile : CompatProfile}
+    (accepted : restorableWithPolicy identity requested now allowWeakRSA maximum profile = true) :
+    restorable identity requested now = true := by
+  unfold restorableWithPolicy at accepted
+  unfold restorable
+  cases h : restorableChain? identity requested now <;> simp_all
 
 theorem restorableWithRSA_restorable {identity : Identity} {requested allowWeakRSA : Bool} {now : Int}
     (accepted : restorableWithRSA identity requested now allowWeakRSA = true) :
-    restorable identity requested now = true := by
-  unfold restorableWithRSA at accepted
-  unfold restorable
-  cases h : restorableLeaf? identity requested now <;> simp_all
+    restorable identity requested now = true :=
+  restorableWithPolicy_restorable accepted
 
 theorem restorable_empty {identity : Identity} (requested : Bool) (now : Int)
     (empty : identity.certificates.isEmpty = true) : restorable identity requested now = true := by
@@ -275,8 +305,9 @@ theorem restorable_source {identity : Identity} {now : Int}
     ∃ certificates leaf,
       identity.certificates.mapM TLS13.X509.Certificate.decodePeer = .ok certificates ∧
       certificates[0]? = some leaf ∧
+      leaf.tbsCertificate.validity.notBefore.unixSeconds * 1000000000 ≤ now ∧
       now ≤ leaf.tbsCertificate.validity.notAfter.unixSeconds * 1000000000 := by
-  simp only [restorable, nonempty, Bool.false_or, restorableLeaf?, Bool.not_true,
+  simp only [restorable, nonempty, Bool.false_or, restorableChain?, Bool.not_true,
     Bool.false_eq_true, ite_false] at accepted
   split at accepted
   · cases accepted
@@ -361,16 +392,16 @@ private def verifyEC (curve : HaclStar.ECDSA.Curve) (hash : Hash)
     | .ok (r,s) => HaclStar.ECDSA.verifyHandshakeDigest curve point prepared r s
     | .error _ => false
 
-/-- `prepared` is the selected digest, except Ed25519 receives the original
-signed content. Receiving ECDSA dispatches by key family, independently of the
-scheme's named curve. Existing server scheme selection is unchanged. -/
+/-- TLS 1.3 binds ECDSA hash schemes to exact curves. Go compatibility
+admits independent digest and curve choices, including legacy P-224. -/
 def verifyPrepared (scheme : Scheme) (key : TLS13.X509.PublicKey)
-    (prepared signature : ByteArray) (allowWeakRSA : Bool := false) : Bool :=
+    (prepared signature : ByteArray) (allowWeakRSA : Bool := false)
+    (profile : CompatProfile := .strict) : Bool :=
   match scheme, key with
-  | .ecdsa hash, .p224 point => verifyEC .p224 hash point prepared signature
-  | .ecdsa hash, .p256 point => verifyEC .p256 hash point prepared signature
-  | .ecdsa hash, .p384 point => verifyEC .p384 hash point prepared signature
-  | .ecdsa hash, .p521 point => verifyEC .p521 hash point prepared signature
+  | .ecdsa hash, .p224 point => profile == .go124 && verifyEC .p224 hash point prepared signature
+  | .ecdsa hash, .p256 point => (profile == .go124 || hash == .sha256) && verifyEC .p256 hash point prepared signature
+  | .ecdsa hash, .p384 point => (profile == .go124 || hash == .sha384) && verifyEC .p384 hash point prepared signature
+  | .ecdsa hash, .p521 point => (profile == .go124 || hash == .sha512) && verifyEC .p521 hash point prepared signature
   | .rsaPKCS1 hash, .rsa key => TLS13.X509.RSA.verifyPeerPKCS1 key hash prepared signature allowWeakRSA
   | .rsaPSS hash, .rsa key => TLS13.X509.RSA.verifyPeerPSS key hash prepared signature allowWeakRSA
   | .ed25519, .ed25519 key => HaclStar.Signature.ed25519 key prepared signature

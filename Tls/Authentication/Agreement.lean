@@ -220,7 +220,8 @@ private theorem signed_flight {config : Client.Config} {view : Client.State}
       simp only [ByteArray.append_assoc] at transcript
       have same := (canonical_prefix_unique framed framedHello transcript).1
       have ty : message.msgType = Handshake.clientHelloType := by
-        unfold Handshake.parseClientHello at parsed
+        replace parsed := Handshake.detailed_of_parseClientHello parsed
+        unfold Handshake.parseClientHelloDetailed at parsed
         split at parsed
         · exact eq_of_beq (by assumption)
         · cases parsed
@@ -378,7 +379,7 @@ theorem server_exchange_inputs {call : Signing.ServerCall}
           · rename_i output called
             have same := Except.ok.inj checked
             have source := Hybrid.encapsulate_source called
-            obtain ⟨width, x, kem, exchanged, encapsulated, publicEq, sharedEq⟩ := source
+            obtain ⟨_, _, kem, _, _, publicEq, _⟩ := source
             refine ⟨clientPublic, selected, ?_, ?_⟩
             · simp only [PeerEphemeralPublic, serverPrivate, group, HaclStar.Model.native]
               exact ⟨kem.ciphertext, (congrArg Prod.fst same).symm.trans publicEq⟩
@@ -574,6 +575,39 @@ theorem Pairing.hybrid_kem_inputs {config : Client.Config} {view : Client.State}
   rw [peerEq] at encapsulated
   rw [paired.serverPublic] at decapsulated
   exact ⟨seed, keys, coins, configured, generated, retained, supplied, offered, encapsulated, decapsulated⟩
+
+/-- For the production hybrid exchange, agreement is equivalent to agreement
+on *both* primitive outputs. The witnesses are the actual directional calls.
+Their exact widths also let `Hybrid.combiner_robustness` reduce a prediction
+of the full secret to one of either still-hidden contribution. -/
+theorem hybrid_pq_robustness {config : Client.Config} {view : Client.State}
+    {client : ClientKeySource config view} {call : Signing.ServerCall}
+    {server : Signing.ServerEmission call} (paired : Pairing client server)
+    (hybrid : call.group = .x25519mlkem768) :
+    ∃ keys coins clientKem clientX serverKem serverX,
+      client.helloBefore.mlkemKeys = some keys ∧ call.before.mlkemEntropy = some coins ∧
+      HaclStar.MLKEM768.decapsulate keys.privateKey (server.publicShare.extract 0 1088) =
+        some clientKem ∧
+      HaclStar.X25519.ecdh client.helloBefore.x25519Private
+        (server.publicShare.extract 1088 server.publicShare.size) = some clientX ∧
+      HaclStar.MLKEM768.encapsulate (paired.clientPublic.extract 0 1184) coins = some serverKem ∧
+      HaclStar.X25519.ecdh call.before.x25519Private
+        (paired.clientPublic.extract 1184 paired.clientPublic.size) = some serverX ∧
+      client.shared = clientKem ++ clientX ∧ clientKem.size = 32 ∧ clientX.size = 32 ∧
+      server.sharedSecret = serverKem.sharedSecret ++ serverX ∧
+      serverKem.sharedSecret.size = 32 ∧ serverX.size = 32 ∧
+      (client.shared = server.sharedSecret ↔
+        clientKem = serverKem.sharedSecret ∧ clientX = serverX) := by
+  obtain ⟨_, keys, coins, _, _, retained, supplied, _, encapsulated, decapsulated⟩ :=
+    paired.hybrid_kem_inputs hybrid
+  obtain ⟨_, cx, ck, cxCall, ckCall, clientEq, ckSize, cxSize⟩ :=
+    Hybrid.decapsulate_source decapsulated
+  obtain ⟨_, sx, sk, sxCall, skCall, _, serverEq, skSize, sxSize⟩ :=
+    Hybrid.encapsulate_source encapsulated
+  refine ⟨keys, coins, ck, cx, sk, sx, retained, supplied, ckCall, cxCall, skCall, sxCall,
+    clientEq, ckSize, cxSize, serverEq, skSize, sxSize, ?_⟩
+  rw [clientEq, serverEq]
+  exact Hybrid.combiner_injective ckSize cxSize skSize sxSize
 
 theorem Pairing.accepted {model : HaclStar.Model} (corresponds : model.Corresponds)
     {config : Client.Config} {view : Client.State} {client : ClientKeySource config view}

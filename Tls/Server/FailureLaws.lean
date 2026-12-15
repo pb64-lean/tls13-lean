@@ -19,7 +19,7 @@ def SigningFailureSource (state : State) (hello : Handshake.ClientHello)
     sealHandshakeFlight initial handshakePrefix 0 ByteArray.empty =
       .ok (flight.writeKeys, protectedBytes) ∧
     Record.encodePlaintext .handshake serverHello.encoded = .ok helloWire ∧
-    (if !state.compatibilityCcsSent then
+    (if !state.compatibilityCcsSent && !hello.legacySessionId.isEmpty then
       Record.encodePlaintext .changeCipherSpec (ByteArray.empty.push 1)
     else .ok ByteArray.empty) = .ok ccsWire ∧
     flight.wireBytes = helloWire ++ ccsWire ++ protectedBytes ∧
@@ -68,12 +68,15 @@ theorem failure_signing_terminal (state : State) (flight : SigningFailurePrefix)
     let failed := failureFromError state (.signingFlightFailed flight) pending
     failed.wireBytes = pending ++ flight.wireBytes ∧
     failed.state.writeKeys? = some flight.writeKeys ∧
-    failed.state.peerClosed = true ∧
+    failed.state.fatalClosed = true ∧
+    failed.state.peerClosed = state.peerClosed ∧
+    receiveEOF failed.state = .error .unexpectedEOF ∧
     failed.state.signingKey = none ∧
     failed.state.signingEntropy.nonce = none ∧
     failed.state.signingEntropy.blind = none ∧
     failed.state.x25519Private = ByteArray.empty ∧ failed.state.p256Private = none ∧
     failed.state.p384Private = none ∧ failed.state.p521Private = none ∧ failed.state.mlkemEntropy = none := by
-  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  refine ⟨rfl, rfl, rfl, rfl, ?_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  simp [receiveEOF, failureFromError]
 
 end Tls.Server

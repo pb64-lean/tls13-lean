@@ -131,7 +131,8 @@ private theorem parsed_body_offers {msg : Message} {hello : ClientHello}
   have hKS : findExtension? extensions.toArray keyShareExtension =
       some { extensionType := keyShareExtension, data := keyData } :=
     findExtension?_of_mem hedist hKSmem
-  unfold parseClientHello at parsed
+  replace parsed := detailed_of_parseClientHello parsed
+  unfold parseClientHelloDetailed at parsed
   rw [hty, if_pos (show (clientHelloType == clientHelloType) = true from rfl)] at parsed
   simp only [r1] at parsed
   simp only [r2, r3] at parsed

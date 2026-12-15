@@ -158,7 +158,7 @@ private def extension (kind : UInt16) (body : ByteArray) : Except String ByteArr
   return u16 kind ++ (← Handshake.encodeVector16 body)
 
 private def rawHello (suite : CipherSuite) (algorithms : Option (List UInt16))
-    (share : Option ByteArray) : Except String Handshake.Message := do
+    (share : Option ByteArray) (offerGroups : Bool := true) : Except String Handshake.Message := do
   let versions ← extension Handshake.supportedVersionsExtension
     (← Handshake.encodeVector8 (u16 Handshake.tls13Version))
   let groups ← extension Handshake.supportedGroupsExtension
@@ -176,16 +176,31 @@ private def rawHello (suite : CipherSuite) (algorithms : Option (List UInt16))
     (← Handshake.encodeVector8 ByteArray.empty) ++
     (← Handshake.encodeVector16 (u16 suite.code)) ++
     (← Handshake.encodeVector8 (ByteArray.empty.push 0)) ++
-    (← Handshake.encodeVector16 (versions ++ groups ++ keyShare ++ signatures))
+    (← Handshake.encodeVector16 (versions ++ (if offerGroups then groups ++ keyShare else .empty) ++ signatures))
   Handshake.frame Handshake.clientHelloType body
+
+private def expectMissing (state : Server.State) (wire : ByteArray) (required : UInt16) : IO Unit := do
+  let .error error@(.missingRequiredExtension kind) := Server.feed state wire
+    | throw (IO.userError s!"expected missing extension {required} before group selection")
+  check (kind == required && error.fatalAlertDescription? == some 109)
+    "wrong mandatory ClientHello extension alert"
 
 private def retryCases (certificate : ByteArray) (suite : CipherSuite) : IO Unit := do
   let config := serverConfig certificate suite
+  let strict := Server.start config
+  let compat := Server.start {config with compatProfile := .go124}
   let share := HaclStar.X25519.base (bytes 32 0x22)
+  let missing ← result (rawHello suite (some [0x0403]) none false)
+  let missingWire ← result (Record.encodePlaintext .handshake missing.encoded)
+  expectMissing strict missingWire Handshake.supportedGroupsExtension
+  let .error .noSupportedGroup := Server.feed compat missingWire
+    | throw (IO.userError "Go profile changed selection without groups or key_share")
   for algorithms in [none, some [Handshake.ed25519], some [0x0503], some [0x0403]] do
     let first ← result (rawHello suite algorithms none)
     let firstWire ← result (Record.encodePlaintext .handshake first.encoded)
-    let retry ← result (Server.feed (Server.start config) firstWire)
+    if algorithms.isNone then
+      expectMissing strict firstWire Handshake.signatureAlgorithmsExtension
+    let retry ← result (Server.feed (if algorithms.isNone then compat else strict) firstWire)
     check (retry.state.phase == .waitingSecondClientHello &&
       retry.state.signingEntropy.nonce == config.signingEntropy.nonce && (match retry.state.signingKey with | some (.p256 key) => key == scalar 1 | _ => false))
       "HRR consumed signing material or rejected signature offer too early"
@@ -201,7 +216,8 @@ private def retryCases (certificate : ByteArray) (suite : CipherSuite) : IO Unit
     | _, _ => throw (IO.userError "signature offer/HRR ordering mismatch")
   let invalid ← result (rawHello suite none (some (bytes 32 0)))
   let invalidWire ← result (Record.encodePlaintext .handshake invalid.encoded)
-  match Server.feed (Server.start config) invalidWire with
+  expectMissing strict invalidWire Handshake.signatureAlgorithmsExtension
+  match Server.feed compat invalidWire with
   | .error .keyExchangeFailed => pure ()
   | _ => throw (IO.userError "missing signature extension masked invalid key share")
 

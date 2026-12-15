@@ -20,10 +20,11 @@ abbrev View := State
 
 def view (state : State) : View :=
   { state with
-    decoder := {}, handshakeBuffered := ByteArray.empty,
+    decoder := {}, handshakeBuffer := {},
     readKeys? := none, writeKeys? := none, sendingKeyUpdates := 0, peerKeyUpdatePending := false,
-    localClosed := false, peerClosed := false, pendingRequestedTicket := none,
-    exporterMasterSecret? := none }
+    localClosed := false, peerClosed := false, fatalClosed := false, pendingRequestedTicket := none,
+    consecutiveKeyUpdates := 0, compatibilityCCS := 0, userCanceledAlerts := 0, consecutiveEmptyRecords := 0,
+    rejectedEarlyDataBudget := 0, exporterMasterSecret? := none }
 
 private def authenticationCore (state : State) : State :=
   { state with
@@ -103,8 +104,8 @@ private theorem pure_ok {α : Type} {a b : α}
     (h : (pure a : Except Error α) = .ok b) : a = b := by
   exact Except.ok.inj h
 
-private theorem taken_canonical {buffer rest : ByteArray} {message : Handshake.Message}
-    (h : takeHandshake? buffer = .ok (some (message, rest))) :
+private theorem taken_canonical {limit : Nat} {buffer rest : ByteArray} {message : Handshake.Message}
+    (h : takeHandshake? buffer limit = .ok (some (message, rest))) :
     Handshake.frame message.msgType message.body = .ok message := by
   apply Handshake.takeMessage?_canonical (rest := rest)
   exact Server.takeHandshake?_source h
@@ -128,7 +129,6 @@ private theorem clientCertificate_frame {state next : State} {policy : ClientAut
   obtain ⟨_, h⟩ := Server.unless_ok h
   obtain ⟨_, h⟩ := guard_ok h
   obtain ⟨_, _, h⟩ := bind_ok h
-  obtain ⟨_, h⟩ := guard_ok h
   split at h
   · obtain ⟨_, h⟩ := Server.if_throw_ok h
     cases h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
@@ -263,12 +263,6 @@ private theorem prepare_requested_history {state next : State}
     simp only [enabled] at called
     cases called; exact .refl _
 
-private theorem finish_requested_history {state next : State} {wire : ByteArray}
-    (called : finishRequestedTicket state = .ok (next, wire)) : History state next := by
-  rcases finishRequestedTicket_source called with ⟨rfl, _⟩ | ⟨_, _, _, _, _, _, _, _, rfl⟩
-  · exact .refl _
-  · exact History.single (.unchanged rfl rfl)
-
 private theorem emitCloseNotify_view {state next : State} {wire : ByteArray}
     (h : emitCloseNotify state = .ok (next, wire)) : view next = view state := by
   unfold emitCloseNotify at h
@@ -291,7 +285,8 @@ private theorem processAlert_view {state next : State} {fragment wire : ByteArra
     · cases h
     · cases h; rfl
   · split at h
-    · cases h; rfl
+    · have h := Server.guard_lt_ok h
+      cases h; rfl
     · cases h
 
 private theorem processAlert_read {state next : State} {fragment wire : ByteArray}
@@ -306,7 +301,8 @@ private theorem processAlert_read {state next : State} {fragment wire : ByteArra
     · cases h
     · cases h; rfl
   · split at h
-    · cases h; rfl
+    · have h := Server.guard_lt_ok h
+      cases h; rfl
     · cases h
 
 private theorem sendKeyUpdateResponse_view {state next : State} {wire : ByteArray}
@@ -354,13 +350,15 @@ private theorem processHandshakeBuffer_history {state next : State} {wire : Byte
     · rename_i phase
       obtain ⟨_, h⟩ := Server.unless_ok h
       obtain ⟨_, h⟩ := Server.unless_ok h
-      obtain ⟨finished, hfinished, h⟩ := bind_ok h
-      cases h
-      exact (History.single (.finished phase hfinished (taken_canonical htake))).prepend_view rfl rfl
+      obtain ⟨_, hfinished, ⟨rfl, _⟩ | ⟨_, _, _, _, _, _, _, _, rfl⟩⟩ :=
+        finishRequestedTicket_source h
+      · exact (History.single (.finished phase hfinished (taken_canonical htake))).prepend_view rfl rfl
+      · exact ((History.single (.finished phase hfinished (taken_canonical htake))).prepend_view
+          rfl rfl).tail (.unchanged rfl rfl)
     · rename_i phase
       split at h
       · obtain ⟨_, h⟩ := Server.unless_ok h
-        exact (History.single (.keyUpdate (before := { state with handshakeBuffered := rest })
+        exact (History.single (.keyUpdate (before := { state with handshakeBuffer := {front := rest} })
           phase h)).prepend_view rfl rfl
       · cases h
 
@@ -385,19 +383,17 @@ private theorem processProtectedRecord_history {state next : State}
   · split at h
     · obtain ⟨_, h⟩ := Server.unless_ok h
       obtain ⟨_, h⟩ := Server.unless_ok h
-      cases h; exact started
+      obtain ⟨_, h⟩ := Server.if_throw_ok h
+      cases h; exact started.tail (.unchanged rfl rfl)
     · obtain ⟨_, h⟩ := Server.if_throw_ok h
       obtain ⟨_, _, h⟩ := bind_ok h
       obtain ⟨requested, hrequested, h⟩ := bind_ok h
-      obtain ⟨⟨ticketed, ticketWire⟩, hticket, h⟩ := bind_ok h
       obtain ⟨prepared, hprepared, h⟩ := bind_ok h
       obtain ⟨pair, hhandshake, h⟩ := bind_ok h
       obtain ⟨finished, wire⟩ := pair
-      have hhandshake := Server.processHandshakeAfterTicket_ok hhandshake
       cases h
       exact started.trans (((prepare_requested_history hrequested).trans
-        ((finish_requested_history hticket).trans ((prepare_history hprepared).trans
-        (processHandshakeBuffer_history hhandshake)))).prepend_view rfl rfl)
+        ((prepare_history hprepared).trans (processHandshakeBuffer_history hhandshake))).prepend_view rfl rfl)
     · obtain ⟨_, h⟩ := Server.unless_ok h
       obtain ⟨pair, halert, h⟩ := bind_ok h
       obtain ⟨afterAlert, wire⟩ := pair
@@ -417,7 +413,9 @@ private theorem feedPlaintextClientHello_history {state next : State}
 private theorem processRecord_history {state next : State}
     {record : Record.RawRecord} {plaintext wire : ByteArray}
     (h : processRecord state record = .ok (next, plaintext, wire)) : History state next := by
-  unfold processRecord at h
+  rcases Server.processRecord_source h with h | ⟨outer, phase, _, rfl, rfl, rfl⟩
+  case inr => exact History.single (.unchanged rfl rfl)
+  unfold processRegularRecord at h
   split at h <;> split at h
   all_goals first
     | exact processProtectedRecord_history h
@@ -434,8 +432,9 @@ private theorem processRecord_history {state next : State}
           exact History.single (.unchanged (processAlert_view hp).symm
             (processAlert_read hp).symm))
        | (obtain ⟨_, h⟩ := Server.unless_ok h
+          have h := Server.guard_lt_ok h
           cases h
-          exact .refl _))
+          exact History.single (.unchanged rfl rfl)))
 
 private theorem processRecords_history {records : List Record.RawRecord} :
     ∀ {state : State} {plaintext wire : ByteArray} {out : Output},
@@ -483,28 +482,17 @@ private theorem closeNotify_view {state : State} {out : Output}
     (h : closeNotify state = .ok out) : view out.state = view state := by
   unfold closeNotify at h
   obtain ⟨_, h⟩ := Server.unless_ok h
+  obtain ⟨_, h⟩ := Server.if_throw_ok h
   obtain ⟨pair, hp, h⟩ := bind_ok h
   obtain ⟨_, _⟩ := pair
   cases h
   exact emitCloseNotify_view hp
 
-private theorem sealFatalAlert_view {state : State} {description : UInt8} {out : Output}
-    (h : sealFatalAlert state description = .ok out) : view out.state = view state := by
-  unfold sealFatalAlert at h
-  obtain ⟨_, h⟩ := Server.if_throw_ok h
-  split at h
-  · obtain ⟨pair, _, h⟩ := bind_ok h
-    obtain ⟨_, _⟩ := pair
-    cases h; rfl
-  · obtain ⟨_, h⟩ := Server.unless_ok h
-    obtain ⟨_, _, h⟩ := bind_ok h
-    cases h; rfl
-
 theorem step_history {state : State} {op : Op} {out : Output}
-    (h : step state op = .ok out) : History state out.state := by
+    (h : step state op = .ok out) : History state out.state ∨ out.state = state.terminate := by
   cases op with
-  | feed chunk => exact feed_history h
-  | send plaintext => exact History.single (.unchanged (sealApplication_view h).symm
+  | feed chunk => exact .inl (feed_history h)
+  | send plaintext => left; exact History.single (.unchanged (sealApplication_view h).symm
       (by
         unfold step sealApplication at h
         obtain ⟨_, h⟩ := Server.unless_ok h
@@ -515,9 +503,10 @@ theorem step_history {state : State} {op : Op} {out : Output}
           obtain ⟨pair, _, h⟩ := bind_ok h
           obtain ⟨_, _⟩ := pair
           cases h; rfl))
-  | close => exact History.single (.unchanged (closeNotify_view h).symm
+  | close => left; exact History.single (.unchanged (closeNotify_view h).symm
       (by unfold step closeNotify at h
           obtain ⟨_, h⟩ := Server.unless_ok h
+          obtain ⟨_, h⟩ := Server.if_throw_ok h
           obtain ⟨pair, hp, h⟩ := bind_ok h
           obtain ⟨_, _⟩ := pair; cases h
           unfold emitCloseNotify at hp
@@ -531,25 +520,16 @@ theorem step_history {state : State} {op : Op} {out : Output}
       obtain ⟨_, _, _, _, _, _, _, _, _, _, _, eq, _⟩ := requestKeyUpdate_epoch
         (state := state) (peer := peer) h
       rw [eq]
-      exact History.single (.unchanged rfl rfl)
-  | fatalAlert description => exact History.single (.unchanged (sealFatalAlert_view h).symm
-      (by
-        unfold step sealFatalAlert at h
-        obtain ⟨_, h⟩ := Server.if_throw_ok h
-        split at h
-        · obtain ⟨pair, _, h⟩ := bind_ok h
-          obtain ⟨_, _⟩ := pair
-          cases h; rfl
-        · obtain ⟨_, h⟩ := Server.unless_ok h
-          obtain ⟨_, _, h⟩ := bind_ok h
-          cases h; rfl))
+      exact .inl (History.single (.unchanged rfl rfl))
+  | fatalAlert description => exact .inr (sealFatalAlert_terminated h)
 
-/-- Every successful run, including arbitrarily fragmented transport inputs,
-refines to its actual successful authentication calls. -/
+/-- A successful run refines its actual authentication calls and, optionally,
+one final erasure. No call may follow this last transition. -/
 theorem run_history {ops : List Op} : ∀ {state : State} {out : Output},
-    run state ops = .ok out → History state out.state := by
+    run state ops = .ok out →
+    ∃ final, History state final ∧ (out.state = final ∨ out.state = final.terminate) := by
   induction ops with
-  | nil => intro state out h; cases h; exact .refl _
+  | nil => intro state out h; cases h; exact ⟨state, .refl _, .inl rfl⟩
   | cons op ops ih =>
     intro state out h
     unfold run at h
@@ -559,9 +539,13 @@ theorem run_history {ops : List Op} : ∀ {state : State} {out : Output},
       split at h
       · cases h
       · rename_i final hrun
-        have result := (step_history hstep).trans (ih hrun)
         cases h
-        exact result
+        rcases step_history hstep with advance | erased
+        · obtain ⟨last, history, result⟩ := ih hrun
+          exact ⟨last, advance.trans history, result⟩
+        · rw [erased] at hrun
+          obtain ⟨_, rfl⟩ := run_after_terminate hrun
+          exact ⟨_, .refl _, .inr rfl⟩
 
 /-- Certificate processing succeeds either with an explicitly permitted empty
 list, or with the decoded list and an accepted path for its first certificate. -/
@@ -649,12 +633,16 @@ private theorem certificate_result {state next : State} {policy : ClientAuthPoli
   obtain ⟨messageType, h⟩ := Server.unless_ok h
   obtain ⟨byteLimit, h⟩ := guard_ok h
   obtain ⟨entries, parsed, h⟩ := bind_ok h
-  obtain ⟨countLimit, h⟩ := guard_ok h
+  have decodedEntries : Handshake.parseClientCertificateDetailed message
+      (some policy.maximumCertificates) = .ok entries := by
+    cases result : Handshake.parseClientCertificateDetailed message (some policy.maximumCertificates)
+      <;> rw [result] at parsed <;> cases parsed <;> rfl
+  obtain ⟨unbounded, countLimit⟩ := Handshake.parseClientCertificate_of_bounded decodedEntries
   split at h
   · rename_i empty
     obtain ⟨optional, h⟩ := Server.if_throw_ok h
     cases h
-    exact .empty messageType byteLimit (liftHandshake_ok parsed) countLimit empty optional
+    exact .empty messageType byteLimit unbounded countLimit empty optional
   · rename_i nonempty
     split at h
     · rename_i certificates decoded
@@ -662,7 +650,7 @@ private theorem certificate_result {state next : State} {policy : ClientAuthPoli
       split at h
       · rename_i path validated
         cases h
-        exact .chain messageType byteLimit (liftHandshake_ok parsed) countLimit
+        exact .chain messageType byteLimit unbounded countLimit
           (Bool.eq_false_iff.mpr nonempty) decoded scheme validated
       · cases h
     · cases h
@@ -719,7 +707,9 @@ inductive FinishedResult (state : State) (message : Handshake.Message) : State �
         state.clientCertificateReceived = true ∧ state.clientAuthenticationComplete = true) :
       FinishedResult state message
         { state with
-          phase := .connected, handshakeBuffered := ByteArray.empty,
+          phase := .connected, handshakeBuffer := {},
+          x25519Private := .empty, p256Private := none, p384Private := none, p521Private := none,
+          mlkemEntropy := none, signingKey := none, signingEntropy := {}, ticketConfig := none,
           readKeys? := some keys, clientApplicationKeys? := none,
           expectedClientFinished? := none, clientHandshakeSecret? := none,
           clientAuth := none, transcript := ByteArray.empty, pendingClientCertificates := #[],
@@ -1049,6 +1039,22 @@ theorem History.connected_finished {config : Config} {state : State}
     (history : History (start config) state) (connected : state.phase = .connected) :
     FinishedSelection config state := (history_snapshot history).finished connected
 
+/-- Terminal erasure leaves intact the evidence of authentication after
+Finished, including the elected certificate chain. -/
+theorem run_connected_finished {config : Config} {ops : List Op} {out : Output}
+    (executed : run (start config) ops = .ok out) (connected : out.state.phase = .connected) :
+    FinishedSelection config out.state := by
+  obtain ⟨final, history, active | erased⟩ := run_history executed
+  · rw [active] at connected ⊢
+    exact history.connected_finished connected
+  · rw [erased] at connected ⊢
+    obtain ⟨before, after, message, prior, phase, checked, canonical, same⟩ :=
+      history.connected_finished connected
+    refine ⟨before, after, message, prior, phase, checked, canonical, ?_⟩
+    have kept := congrArg (fun s => view (State.terminate s)) same
+    cases acceptClientFinished_checks checked
+    exact kept
+
 theorem History.pending_certificate {config : Config} {state : State}
     (history : History (start config) state) (phase : state.phase = .waitingClientFinished)
     (received : state.clientCertificateReceived = true)
@@ -1117,7 +1123,7 @@ structure Delivery (config : Config) where
   history : History (start config) before
   connected : before.phase = .connected
   available : before.peerClosed = false
-  noInterleaving : before.handshakeBuffered.isEmpty = true
+  noInterleaving : before.handshakeBuffer.isEmpty = true
   selectedKeys : before.readKeys? = some keys
   opened : Record.«open» keys record = .ok (nextKeys, plaintext)
   application : plaintext.contentType = .applicationData
@@ -1207,6 +1213,7 @@ private theorem processProtectedRecord_deliveries {config : Config}
     · rename_i application
       obtain ⟨connected, h⟩ := Server.unless_ok h
       obtain ⟨unfragmented, h⟩ := Server.unless_ok h
+      obtain ⟨_, h⟩ := Server.if_throw_ok h
       have phase : state.phase = .connected := Server.phase_eq_of_beq connected
       have notClosed : state.peerClosed = false := by
         have notClosed : ¬state.peerClosed = true := by
@@ -1223,7 +1230,6 @@ private theorem processProtectedRecord_deliveries {config : Config}
     · obtain ⟨_, h⟩ := Server.if_throw_ok h
       obtain ⟨_, _, h⟩ := bind_ok h
       obtain ⟨_, _, h⟩ := bind_ok h
-      obtain ⟨⟨_, _⟩, _, h⟩ := bind_ok h
       obtain ⟨_, _, h⟩ := bind_ok h
       obtain ⟨⟨_, _⟩, _, h⟩ := bind_ok h
       cases h; exact ⟨[], by simp [*], rfl⟩
@@ -1238,7 +1244,13 @@ private theorem processRecord_deliveries {config : Config}
     (history : History (start config) state) :
     ∃ events : List (Delivery config), events.map Delivery.source = recordDeliverySources state record ∧
       plain = deliveryBytes events := by
-  unfold processRecord at h
+  rcases Server.processRecord_source h with h | ⟨outer, phase, _, rfl, rfl, rfl⟩
+  case inr =>
+    refine ⟨[], ?_, rfl⟩
+    unfold recordDeliverySources
+    simp only [outer, phase, Bool.false_eq_true, ite_false]
+    repeat' first | split | rfl
+  unfold processRegularRecord at h
   split at h <;> split at h
   all_goals first
     | exact processProtectedRecord_deliveries h (by assumption) history
@@ -1247,7 +1259,9 @@ private theorem processRecord_deliveries {config : Config}
     | (obtain ⟨_, h⟩ := Server.unless_ok h
        first
        | (obtain ⟨⟨_, _⟩, _, h⟩ := bind_ok h; cases h; exact ⟨[], by simp [recordDeliverySources, *], rfl⟩)
-       | (obtain ⟨_, h⟩ := Server.unless_ok h; cases h; exact ⟨[], by simp [recordDeliverySources, *], rfl⟩))
+       | (obtain ⟨_, h⟩ := Server.unless_ok h
+          have h := Server.guard_lt_ok h
+          cases h; exact ⟨[], by simp [recordDeliverySources, *], rfl⟩))
 
 private theorem processRecords_deliveries {config : Config} {records : List Record.RawRecord} :
     ∀ {state : State} {plain wire : ByteArray} {out : Output},
@@ -1343,7 +1357,15 @@ private theorem run_deliveries_exact {config : Config} {ops : List Op} : ∀ {st
       · cases h
       · rename_i final calledRest
         obtain ⟨events, hfirst, eventsBytes⟩ := step_deliveries_exact called history
-        obtain ⟨more, hmore, moreBytes⟩ := ih calledRest (history.trans (step_history called))
+        have moreEvents : ∃ more : List (Delivery config),
+            more.map Delivery.source = runDeliverySources intermediate.state rest ∧
+              final.plaintext = deliveryBytes more := by
+          rcases step_history called with advance | erased
+          · exact ih calledRest (history.trans advance)
+          · rw [erased] at calledRest
+            obtain ⟨rfl, rfl⟩ := run_after_terminate calledRest
+            exact ⟨[], rfl, rfl⟩
+        obtain ⟨more, hmore, moreBytes⟩ := moreEvents
         cases h
         exact ⟨events ++ more,
           by simp only [runDeliverySources, replayRun, called, List.map_append, hfirst, hmore],
