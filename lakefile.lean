@@ -1,90 +1,65 @@
 import Lake
 open Lake DSL
 
-/-!
-IDE project model. Bazel remains the authoritative build because it compiles
-and links the HACL* C shim; these libraries let sibling Lean projects resolve
-the protocol and binding declarations in `lake serve`.
--/
-
 package «tls13-lean» where
   leanOptions := #[⟨`experimental.module, true⟩]
+  moreLinkArgs := if System.Platform.isOSX then #[] else #["-pthread"]
 
-lean_lib «HaclStar» where
-  roots := #[
-    `HaclStar.Aead,
-    `HaclStar.AesGcm,
-    `HaclStar.ConstantTime,
-    `HaclStar.Curve25519,
-    `HaclStar.ECDSA,
-    `HaclStar.ECDH,
-    `HaclStar.MLKEM768,
-    `HaclStar.Hex,
-    `HaclStar.Hkdf,
-    `HaclStar.Hmac,
-    `HaclStar.Model,
-    `HaclStar.P256,
-    `HaclStar.Pbkdf2,
-    `HaclStar.RSA,
-    `HaclStar.Sha256,
-    `HaclStar.Signature,
+-- Lake links an extern_lib into executables in this package and its dependents.
+@[default_target]
+extern_lib tls13_native pkg := do
+  let lib := pkg.staticLibDir / nameToStaticLib "tls13_native"
+  let buildScript := pkg.dir / "scripts/build_lake_native.sh"
+  let patch := pkg.dir / "third_party/hacl/sha_ni.patch"
+  -- Keep the shim inputs in sync with HaclStar/BUILD.bazel and the build script.
+  let shimFiles := #[
+    "aes_gcm_shim.c", "hacl_shim.c", "mlkem_shim.c",
+    "nist_ec_curve.h", "nist_ec_params.h", "nist_ec_scalar.h", "nist_ec_shim.c",
+    "pbkdf2_shim.c", "rsa_shim.c", "signature_shim.c"
   ]
+  Job.async do
+    for path in [buildScript, patch] do
+      addTrace (← computeTrace (TextFilePath.mk path))
+    addPureTrace shimFiles "shim files"
+    for file in shimFiles do
+      addTrace (← computeTrace (TextFilePath.mk (pkg.dir / "HaclStar/shim" / file)))
+    addLeanTrace
+    -- Nix and Elan can ship different runtime headers for the same Lean commit.
+    let leanInclude ← getLeanIncludeDir
+    addPureTrace leanInclude.toString "Lean include directory"
+    for file in ["lean/lean.h", "lean/config.h", "lean/version.h"] do
+      addTrace (← computeTrace (TextFilePath.mk (leanInclude / file)))
+    let mimalloc := leanInclude / "lean/mimalloc.h"
+    if ← mimalloc.pathExists then
+      addTrace (← computeTrace (TextFilePath.mk mimalloc))
+    -- Lean's target triple can be empty. Trace the host used by the script.
+    addPureTrace (← captureProc { cmd := "uname", args := #["-sm"] }) "host"
+    for name in ["TLS13_FORCE_SCALAR", "CC", "AR", "MACOSX_DEPLOYMENT_TARGET"] do
+      addPureTrace ((← IO.getEnv name).getD "") name
+    buildFileUnlessUpToDate' lib do
+      proc {
+        cmd := "bash"
+        args := #[buildScript.toString, lib.toString, leanInclude.toString,
+                  (pkg.buildDir / "third_party").toString]
+      }
+    return lib
 
-lean_lib «TLS13» where
-  roots := #[
-    `TLS13.KeySchedule,
-    `TLS13.KeySchedule.Refinement,
-    `TLS13.KeySchedule.Spec,
-    `TLS13.X509,
-    `TLS13.X509.Chain.Laws,
-    `TLS13.X509.Hostname.Laws,
-    `TLS13.X509.RSA.Laws,
-  ]
+@[default_target]
+lean_lib HaclStar where
+  globs := #[`HaclStar.+]
 
-lean_lib «Tls» where
-  roots := #[
-    `Tls.CipherSuite,
-    `Tls.CipherSuite.Laws,
-    `Tls.Signing,
-    `Tls.PeerCertificate,
-    `Tls.PeerTrust.Signature,
-    `Tls.PeerTrust.Names,
-    `Tls.PeerTrust.Policy,
-    `Tls.PeerTrust,
-    `Tls.SessionTicket,
-    `Tls.SessionTicket.Laws,
-    `Tls.Signing.Laws,
-    `Tls.Record,
-    `Tls.Record.Laws,
-    `Tls.Record.Authentication,
-    `Tls.Authentication.Agreement,
-    `Tls.Authentication.Bytes,
-    `Tls.Authentication.Cryptography,
-    `Tls.Authentication.Delivery,
-    `Tls.Authentication.Discipline,
-    `Tls.Authentication.Finished,
-    `Tls.Authentication.Keys,
-    `Tls.Authentication.Peers,
-    `Tls.Authentication.Primitives,
-    `Tls.Authentication.Role,
-    `Tls.Authentication.Sending,
-    `Tls.Authentication.Session,
-    `Tls.Authentication.Signing,
-    `Tls.Handshake,
-    `Tls.Hybrid,
-    `Tls.Identity,
-    `Tls.Client,
-    `Tls.Client.Laws,
-    `Tls.Client.Authentication,
-    `Tls.Client.CertificateLaws,
-    `Tls.Client.HelloLaws,
-    `Tls.Client.StartSource,
-    `Tls.Handshake.ServerHelloLaws,
-    `Tls.Server,
-    `Tls.Server.Laws,
-    `Tls.Server.Authentication,
-    `Tls.Server.FailureLaws,
-    `Tls.Server.KeyExchangeLaws,
-    `Tls.Server.SessionLaws,
-    `Tls.Server.TranscriptLaws,
-  ]
+@[default_target]
+lean_lib TLS13 where
+  globs := #[`TLS13.+]
+
+@[default_target]
+lean_lib Tls where
+  globs := #[`Tls.+]
+
+input_file smokeCert where
+  path := "Test/Fixtures/Tls/server_cert.pem"
+  text := true
+
+lean_exe «tls13-lake-smoke» where
+  root := `Test.LakeSmoke
+  needs := #[smokeCert]

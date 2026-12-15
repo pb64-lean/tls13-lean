@@ -46,8 +46,6 @@ bazel test --define tls13_force_scalar=true //HaclStar:haclstar_assurance //Test
 bazel test //Test:external_interop_test --test_output=streamed
 ```
 
-`lakefile.lean` provides an IDE/LSP project model (`lake build HaclStar TLS13 Tls` / `lake serve`) matching `lean-toolchain` (`4.35.0`).
-
 ### Using from Bazel (`MODULE.bazel`)
 
 ```starlark
@@ -61,6 +59,29 @@ archive_override(
 ```
 
 Depend on `@tls13_lean//Tls:tls` (or `//TLS13:tls13`, `//HaclStar:haclstar`). Downstream native code that also needs HACL\* C primitives can depend on `@tls13_lean//HaclStar:hacl_c` to share a single compiled HACL\* archive without symbol duplication.
+
+---
+
+## Optional Lake Native Build
+
+With Lean **4.35.0** on Linux or macOS (`x86_64` or `arm64`), run these commands from the repository root. The build uses Bash, a C compiler and archiver (`CC` and `AR`, defaulting to `cc` and `ar`), `tar`, `patch`, `curl` and either `sha256sum` or `shasum`.
+
+```sh
+lake build
+lake exe tls13-lake-smoke
+TLS13_FORCE_SCALAR=1 lake build
+TLS13_FORCE_SCALAR=1 lake exe tls13-lake-smoke
+```
+
+`lake build` builds all three Lean libraries and `.lake/build/lib/libtls13_native.a`. Lake links the archive automatically into executables here and in downstream packages. For example, a sibling project can add `require «tls13-lean» from "../tls13-lean"` to its `lakefile.lean`.
+
+The smoke test exercises the primitives and runs in-memory TLS 1.3 handshakes with X25519 and X25519MLKEM768 across all three cipher suites. It checks bidirectional application data, RFC 8446 §7.5 exporter agreement and `close_notify`. Setting `TLS13_FORCE_SCALAR=1` selects portable SHA-256 and BearSSL AES-GCM. Changing or unsetting it triggers a native rebuild without `lake clean`.
+
+The [build script](scripts/build_lake_native.sh) verifies the same four SHA-256 pins as [`MODULE.bazel`](MODULE.bazel) before extracting HACL\*/Vale, BearSSL, Fiat-Crypto and mlkem-native. It applies the same [SHA-NI patch](third_party/hacl/sha_ni.patch) and compiles the same C and platform-specific assembly sources.
+
+To share downloads or build offline, set `TLS13_LAKE_ARCHIVE_CACHE` to a directory containing the archives. Lake looks there first, then in `.lake/build/third_party/archives`. It accepts the URL basename or the archive's top-level directory name plus `.tar.gz`. Missing files download to the configured cache or the local directory by default. A hash mismatch stops the build.
+
+Lake uses the host toolchain. **Bazel remains authoritative for hermetic builds and the three [exact assurance audits](#exact-assurance-audits)** covering 393 theorems.
 
 ---
 
