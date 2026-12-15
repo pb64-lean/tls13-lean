@@ -33,12 +33,12 @@ bytes to `feed` and writes the returned `wireBytes`.
 
 The three TLS 1.3 suites use ChaCha20-Poly1305/SHA-256, AES-128-GCM/SHA-256,
 and AES-256-GCM/SHA-384. The server selects a mutual suite using the configured
-hardware capability and the first recognized client cipher preference. An enabled
-mutual X25519MLKEM768 group takes precedence, including when it requires a retry.
+hardware capability and the first recognized client cipher preference. By default
+a mutual X25519MLKEM768 group takes precedence, even if it requires a retry.
 Classical group preference is X25519, P-256, P-384, P-521, preferring an existing mutual
-share before requesting a missing one. A missing selected share causes
-one HelloRetryRequest with the RFC 8446 synthetic
-message_hash transcript. Server certificate authentication uses Ed25519,
+share before requesting a missing one. A configured cookie forces a single retry,
+requesting a fresh share only when there is no mutual share. Both forms of retry
+use the RFC 8446 synthetic message_hash transcript. Server certificate authentication uses Ed25519,
 NIST ECDSA or RSA; client authentication uses Ed25519 and is optional or required
 by policy. Anonymous PSK-DHE resumption and first-flight tickets use a supplied
 authenticated ticket capability. ALPN is negotiated and the selected
@@ -91,6 +91,9 @@ structure Config where
   the x86_64 Vale backend. ARM64 uses portable BearSSL even if
   `HaclStar.AesGcm.hardwareFeatures` reports AES and PMULL. -/
   hasAesGcmHardware : Bool := false
+  /-- Optional nonempty challenge. The echo and any requested share must fit
+  in the second ClientHello's 65,536-byte body limit. -/
+  retryCookie : Option ByteArray := none
   deriving Inhabited
 
 inductive Phase where
@@ -325,6 +328,8 @@ structure State where
   groupSelected : Option Handshake.NamedGroup := none
   -- HelloRetryRequest state. `transcript` is message_hash(CH1) || HRR while
   -- waiting for CH2, and is cleared once the final server flight is built.
+  retryCookie : Option ByteArray := none
+  expectedCookie? : Option ByteArray := none
   retryGroup? : Option Handshake.NamedGroup := none
   /-- The first ClientHello, exactly as parsed. The second one is compared
   against it field by field (`checkRetryClientHello`); by
@@ -432,11 +437,14 @@ private theorem liftHandshake_ok {α : Type} {result : Except String α}
   | error e => simp [Except.mapError] at h
   | ok b => simpa [Except.mapError] using h
 
+private abbrev maxHandshakeBodySize : Nat := 65536
+
 /-- Reject an oversized announced handshake before retaining its body. -/
 def checkHandshakeMessageBound (negotiated : Bool) (buffer : ByteArray) : Except Error Unit := do
   if buffer.size ≥ 4 then
     let length := buffer[1]!.toNat * 65536 + buffer[2]!.toNat * 256 + buffer[3]!.toNat
-    let maximum := if negotiated && buffer[0]! == Handshake.certificateType then 262144 else 65536
+    let maximum := if negotiated && buffer[0]! == Handshake.certificateType then
+      262144 else maxHandshakeBodySize
     if length > maximum then throw (.handshakeTooLarge length maximum)
 
 def checkRequestedMessageBound (buffer : ByteArray) : Except Error Unit :=
@@ -537,6 +545,7 @@ def start (config : Config) : State :=
     ticketConfig := config.ticketConfig.map fun tickets => {tickets with allowWeakRSA := config.allowWeakRSA}
     cipherSuites := config.cipherSuites
     hasAesGcmHardware := config.hasAesGcmHardware
+    retryCookie := config.retryCookie
   }
 
 def clientShare? (hello : Handshake.ClientHello) (group : Handshake.NamedGroup) :
@@ -566,6 +575,25 @@ def selectGroup (state : State) (hello : Handshake.ClientHello) :
     | some group => pure group
     | none => throw .noSupportedGroup
 
+/-- If a cookie challenge is configured, reuse the best available mutual
+share. Only request a group change if the two peers have no share in common. -/
+def selectInitialGroup (state : State) (hello : Handshake.ClientHello) :
+    Except Error Handshake.NamedGroup :=
+  if state.retryCookie.isSome then
+    match (mutualGroups state hello).find? (fun group => (clientShare? hello group).isSome) with
+    | some group => .ok group
+    | none => selectGroup state hello
+  else selectGroup state hello
+
+/-- Client key_exchange widths used both for retry admission and for the
+selected share. The hybrid client sends its encapsulation key here. -/
+private def clientKeyShareSize : Handshake.NamedGroup → Nat
+  | .x25519 => 32
+  | .secp256r1 => 65
+  | .secp384r1 => 97
+  | .secp521r1 => 133
+  | .x25519mlkem768 => 1216
+
 /-- Compute the ECDHE result for an already negotiated group. Returns
 `(serverPublicValue, sharedSecret)`. -/
 private def keyExchange (state : State) (hello : Handshake.ClientHello)
@@ -574,7 +602,7 @@ private def keyExchange (state : State) (hello : Handshake.ClientHello)
     | throw (.invalidClientKeyShare group "missing requested key share")
   match group with
   | .x25519 =>
-      unless clientPublic.size == 32 do
+      unless clientPublic.size == clientKeyShareSize .x25519 do
         throw (.invalidClientKeyShare group
           s!"X25519 public value must be 32 bytes, got {clientPublic.size}")
       let some shared := HaclStar.X25519.ecdh state.x25519Private clientPublic
@@ -583,7 +611,7 @@ private def keyExchange (state : State) (hello : Handshake.ClientHello)
   | .secp256r1 =>
       let some p256Private := state.p256Private
         | throw (.internalState "P-256 was selected without a configured ephemeral")
-      unless clientPublic.size == 65 && clientPublic.get! 0 == 4 do
+      unless clientPublic.size == clientKeyShareSize .secp256r1 && clientPublic.get! 0 == 4 do
         throw (.invalidClientKeyShare group
           "P-256 public value must be a 65-byte uncompressed point")
       let some serverPublic := HaclStar.P256.publicKey p256Private
@@ -594,7 +622,7 @@ private def keyExchange (state : State) (hello : Handshake.ClientHello)
   | .secp384r1 =>
       let some privateKey := state.p384Private
         | throw (.internalState "P-384 was selected without a configured ephemeral")
-      unless clientPublic.size == 97 && clientPublic.get! 0 == 4 do
+      unless clientPublic.size == clientKeyShareSize .secp384r1 && clientPublic.get! 0 == 4 do
         throw (.invalidClientKeyShare group "P-384 public value must be a 97-byte uncompressed point")
       let some serverPublic := HaclStar.ECDSA.publicKey .p384 privateKey
         | throw (.internalState "server P-384 ephemeral produced no public key")
@@ -604,7 +632,7 @@ private def keyExchange (state : State) (hello : Handshake.ClientHello)
   | .secp521r1 =>
       let some privateKey := state.p521Private
         | throw (.internalState "P-521 was selected without a configured ephemeral")
-      unless clientPublic.size == 133 && clientPublic.get! 0 == 4 do
+      unless clientPublic.size == clientKeyShareSize .secp521r1 && clientPublic.get! 0 == 4 do
         throw (.invalidClientKeyShare group "P-521 public value must be a 133-byte uncompressed point")
       let some serverPublic := HaclStar.ECDSA.publicKey .p521 privateKey
         | throw (.internalState "server P-521 ephemeral produced no public key")
@@ -614,7 +642,7 @@ private def keyExchange (state : State) (hello : Handshake.ClientHello)
   | .x25519mlkem768 =>
       let some coins := state.mlkemEntropy
         | throw (.internalState "hybrid group selected without encapsulation entropy")
-      unless clientPublic.size == 1216 do
+      unless clientPublic.size == clientKeyShareSize .x25519mlkem768 do
         throw (.invalidClientKeyShare group "X25519MLKEM768 client key share must be 1216 bytes")
       let some exchanged := Hybrid.encapsulate .native state.x25519Private coins clientPublic
         | throw .keyExchangeFailed
@@ -654,14 +682,14 @@ private def retryStableExtensions (hello : Handshake.ClientHello) :
     ⟨11, payload 11 1⟩,
     ⟨18, flag (find 18).isSome⟩,
     ⟨35, flag (find 35).isSome ++ data 35⟩,
-    ⟨44, payload 44 2⟩,
     ⟨45, payload 45 1⟩,
     ⟨50, payload 50 2⟩,
     ⟨65281, flag renegotiation ++ payload 65281 1⟩]
 
 /-- RFC 8446 §4.1.2: everything a second ClientHello must repeat unchanged after
 a HelloRetryRequest, plus retry-specific requirements: early_data must be gone,
-the cookie is unchanged, and key_share must carry exactly the requested group.
+the cookie must echo the challenge, and key_share is unchanged unless the server
+requested exactly one new group.
 PSK identities and binders are deliberately not compared: the pinned server
 authenticates the second offer against the synthetic retry transcript.
 
@@ -671,7 +699,8 @@ strong as comparing the two messages byte for byte:
 the body it came from, and `checkRetryClientHello_body_eq` below turns this
 check plus an unchanged extension list into byte equality of the two bodies. -/
 def checkRetryClientHello (first second : Handshake.ClientHello)
-    (group : Handshake.NamedGroup) (hash : TLS13.KeySchedule.Hash := .sha256) :
+    (group : Option Handshake.NamedGroup) (hash : TLS13.KeySchedule.Hash := .sha256)
+    (cookie : Option ByteArray := none) :
     Except Error Unit := do
   unless second.legacyVersion == first.legacyVersion do
     throw (.invalidRetryClientHello "legacy_version changed")
@@ -696,13 +725,24 @@ def checkRetryClientHello (first second : Handshake.ClientHello)
   if second.extensions.any
       (fun extension => extension.extensionType == Handshake.earlyDataExtension) then
     throw (.invalidRetryClientHello "early_data was not removed")
-  unless second.supportedGroups.contains group do
-    throw (.invalidRetryClientHello "requested group was removed from supported_groups")
-  unless second.keyShareGroupIds == #[group.toUInt16] do
-    throw (.invalidRetryClientHello
-      "key_share must contain exactly the single group requested by HelloRetryRequest")
-  unless (clientShare? second group).isSome do
-    throw (.invalidRetryClientHello "requested key share is still absent")
+  if cookie.isSome && second.cookie.isNone then
+    throw (.missingRequiredExtension Handshake.cookieExtension)
+  unless second.cookie == cookie do
+    throw (.invalidRetryClientHello "cookie does not match HelloRetryRequest")
+  match group with
+  | some requested =>
+    unless second.supportedGroups.contains requested do
+      throw (.invalidRetryClientHello "requested group was removed from supported_groups")
+    unless second.keyShareGroupIds == #[requested.toUInt16] do
+      throw (.invalidRetryClientHello
+        "key_share must contain exactly the single group requested by HelloRetryRequest")
+    unless (clientShare? second requested).isSome do
+      throw (.invalidRetryClientHello "requested key share is still absent")
+  | none =>
+    -- Compare the raw extension to cover unknown groups and GREASE values too.
+    let keyShare := fun (e : Handshake.Extension) => e.extensionType == Handshake.keyShareExtension
+    unless second.extensions.find? keyShare == first.extensions.find? keyShare do
+      throw (.invalidRetryClientHello "key_share changed after a cookie-only HelloRetryRequest")
 
 private def checkConfig (state : State) : Except Error Unit := do
   unless state.serverRandom.size == 32 do
@@ -953,6 +993,8 @@ def completeCertificateFlight (state : State) (hello : Handshake.ClientHello)
     peerServerName := hello.serverName
     cipherSuiteSelected := some state.suite.code
     groupSelected := some group
+    retryCookie := none
+    expectedCookie? := none
     retryGroup? := none
     retryHello? := none
     compatibilityCcsSent := state.compatibilityCcsSent || sendCompatibilityCcs
@@ -1040,6 +1082,8 @@ def completeResumedClientHello (state : State) (hello : Handshake.ClientHello)
     peerServerName := hello.serverName
     cipherSuiteSelected := some suite.code
     groupSelected := some group
+    retryCookie := none
+    expectedCookie? := none
     retryGroup? := none
     retryHello? := none
     compatibilityCcsSent := state.compatibilityCcsSent || sendCompatibilityCcs},
@@ -1072,16 +1116,44 @@ def completeSelectedClientHello (state : State) (hello : Handshake.ClientHello)
   | none => completeCertificateFlight state hello group transcriptPrefix serverPublic sharedSecret
   | some selection => completeResumedClientHello state hello group transcriptPrefix serverPublic sharedSecret selection
 
+/-- The selected group is included in HRR only if CH1 lacked its share. -/
+def retryGroup? (hello : Handshake.ClientHello) (group : Handshake.NamedGroup) :
+    Option Handshake.NamedGroup :=
+  if (clientShare? hello group).isSome then none else some group
+
+/-- Budget the echo against the same body limit as the reassembler. A group
+request replaces the entire raw key_share (including any unknown entries)
+with one entry. Both extensions have a four-byte header and a two-byte vector
+length. The entry itself adds a group and a two-byte key_exchange length. -/
+private def checkRetryCookie (message : Handshake.Message) (hello : Handshake.ClientHello)
+    (requested : Option Handshake.NamedGroup) (cookie? : Option ByteArray) :
+    Except Error Unit := do
+  if let some cookie := cookie? then
+    if cookie.isEmpty then
+      throw (.invalidConfig "HelloRetryRequest cookie must not be empty")
+    let bodySize := match requested with
+      | none => message.body.size
+      | some group =>
+        let original := hello.extensions.find? (·.extensionType == Handshake.keyShareExtension)
+        let originalSize := (original.map (fun e => 4 + e.data.size)).getD 0
+        message.body.size - originalSize + 6 + 4 + clientKeyShareSize group
+    let maximum := maxHandshakeBodySize - (bodySize + 6)
+    if cookie.size > maximum then
+      throw (.invalidConfig
+        s!"HelloRetryRequest cookie too large for second ClientHello (maximum {maximum} bytes)")
+
 /-- Emit one RFC 8446 HelloRetryRequest and replace CH1 in the transcript with
 its synthetic message_hash. No handshake keys exist at this point. -/
 def sendHelloRetryRequest (state : State) (message : Handshake.Message)
     (hello : Handshake.ClientHello) (group : Handshake.NamedGroup) :
     Except Error (State × ByteArray) := do
+  let requested := retryGroup? hello group
+  checkRetryCookie message hello requested state.retryCookie
   let retry ← liftHandshake
-    (Handshake.encodeHelloRetryRequest hello.legacySessionId group state.suite.code)
-  let messageHash ← liftHandshake
-    (Handshake.frame Handshake.messageHashType (state.suite.hash.digest message.encoded))
-  let retryWire ← liftRecord (Record.encodePlaintext .handshake retry.encoded)
+    (Handshake.encodeHelloRetryRequest hello.legacySessionId requested
+      state.suite.code state.retryCookie)
+  let messageHash ← liftHandshake (Handshake.checkedMessageHash state.suite.hash message.encoded)
+  let retryWire ← liftRecord (Record.encodePlaintextHandshake retry.encoded)
   let sendCompatibilityCcs := !state.compatibilityCcsSent
   let ccsWire ←
     if sendCompatibilityCcs then
@@ -1092,8 +1164,10 @@ def sendHelloRetryRequest (state : State) (message : Handshake.Message)
     state with
     phase := .waitingSecondClientHello
     handshakeBuffered := ByteArray.empty
-    transcript := messageHash.encoded ++ retry.encoded
-    retryGroup? := some group
+    transcript := messageHash ++ retry.encoded
+    retryCookie := none
+    expectedCookie? := state.retryCookie
+    retryGroup? := requested
     retryHello? := some hello
     cipherSuiteSelected := some state.suite.code
     groupSelected := some group
@@ -1142,17 +1216,17 @@ private def acceptClientHello (state : State) (message : Handshake.Message) :
       let some suite := CipherSuite.select state.hasAesGcmHardware state.cipherSuites hello.cipherSuites
         | throw .noSupportedCipherSuite
       let state := { state with suite }
-      let group ← selectGroup state hello
-      if (clientShare? hello group).isSome then
+      let group ← selectInitialGroup state hello
+      if state.retryCookie.isNone && (clientShare? hello group).isSome then
         completeSelectedClientHello state hello group message.encoded
       else
         sendHelloRetryRequest state message hello group
   | .waitingSecondClientHello =>
-      let some group := state.retryGroup?
-        | throw (.internalState "retry phase has no requested group")
+      let some group := state.groupSelected
+        | throw (.internalState "retry phase has no selected group")
       let some first := state.retryHello?
         | throw (.internalState "retry phase has no first ClientHello")
-      checkRetryClientHello first hello group state.suite.hash
+      checkRetryClientHello first hello state.retryGroup? state.suite.hash state.expectedCookie?
       completeSelectedClientHello state hello group (state.transcript ++ message.encoded)
   | phase =>
       throw (.internalState s!"acceptClientHello called while waiting for {phase.render}")

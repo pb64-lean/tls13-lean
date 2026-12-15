@@ -3,7 +3,7 @@
 [![CI](https://github.com/pb64-lean/tls13-lean/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/pb64-lean/tls13-lean/actions/workflows/ci.yml)
 [![Assurance](https://github.com/pb64-lean/tls13-lean/actions/workflows/assurance.yml/badge.svg?branch=main)](https://github.com/pb64-lean/tls13-lean/actions/workflows/assurance.yml)
 
-A sans-I/O **TLS 1.3 (RFC 9846)** implementation in **Lean 4** — record layer, handshake codecs, client and server state machines, key schedule, and X.509/PKIX validation — backed by **self-contained C/ASM primitives** and **393 kernel-checked theorems** enforced by three exact Bazel assurance targets (`bazel test //...`).
+A sans-I/O **TLS 1.3 (RFC 9846)** implementation in **Lean 4** — record layer, handshake codecs, client and server state machines, key schedule, and X.509/PKIX validation — backed by **self-contained C/ASM primitives** and **402 kernel-checked theorems** enforced by three exact Bazel assurance targets (`bazel test //...`).
 
 > **Own the protocol logic, borrow the primitives.** All TLS state transitions, wire codecs, key-schedule derivations, padding/PSS/DER validation, and X.509 path verification are pure Lean. The `HaclStar` FFI package isolates native code and uses only caller-supplied entropy.
 
@@ -16,16 +16,16 @@ The TLS implementation and its cryptographic primitives link no OpenSSL. The Lea
 | Area | Supported |
 | --- | --- |
 | **Cipher suites** | `TLS_AES_128_GCM_SHA256` (`0x1301`), `TLS_AES_256_GCM_SHA384` (`0x1302`), `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`) |
-| **Key exchange** | `X25519`, `secp256r1` (P-256), `secp384r1` (P-384), `secp521r1` (P-521), post-quantum hybrid `X25519MLKEM768`, server `HelloRetryRequest` with synthetic `message_hash` |
+| **Key exchange** | `X25519`, `secp256r1` (P-256), `secp384r1` (P-384), `secp521r1` (P-521), post-quantum hybrid `X25519MLKEM768`, client and server `HelloRetryRequest` with SHA-256 or SHA-384 `message_hash` |
 | **Handshake signatures** | `Ed25519`, `ECDSA` (P-256/SHA-256, P-384/SHA-384, P-521/SHA-512), `RSA-PSS` (`rsa_pss_rsae_sha{256,384,512}` signing & verification; `rsa_pss_pss_sha256` verification) |
-| **Extensions & lifecycle** | `server_name` (SNI), `supported_versions`, `supported_groups`, `key_share`, `signature_algorithms`, `ALPN`, GREASE tolerance, `KeyUpdate` (with RFC 9846 `2^48 - 1` send-epoch cap), directional `close_notify` |
+| **Extensions & lifecycle** | `server_name` (SNI), `supported_versions`, `supported_groups`, `key_share`, `cookie`, `signature_algorithms`, `ALPN`, GREASE tolerance, `KeyUpdate` (with RFC 9846 `2^48 - 1` send-epoch cap), directional `close_notify` |
 | **Resumption** | Server-side PSK-DHE resumption and `NewSessionTicket` via caller-supplied ticket codec (`Tls.SessionTicket`) |
 | **Client auth & mTLS** | Strict workload-identity mTLS ([docs/workload-identity.md](docs/workload-identity.md)), plus opt-in request-only client-certificate possession mode (`CertificateRequest` / `CertificateVerify`) |
 | **X.509 & PKIX** | Strict DER + RFC 7468 PEM, exact TBS byte retention, strict RFC 5280 chain + hostname + RFC 5929 `tls-server-end-point` channel binding, plus `Tls.PeerTrust` (bounded multi-path search, policy graphs, DNS/IP/URI/email name constraints, P-224/P-256/P-384/P-521/Ed25519/RSA verification) |
 
 RSA signing and signature verification default to **2048–8192 bits**. Where available, `allowWeakRSA := true` relaxes only the minimum for legacy compatibility. The strict X.509 verifier and the client's server CertificateVerify check retain the minimum.
 
-**Out of scope:** 0-RTT early data, client-side `HelloRetryRequest`, client-side PSK resumption, post-handshake client authentication, server-side TLS exporters (the client has the RFC 8446 §7.5 exporter, `Tls.Client.exportKeyingMaterial`), CRL/OCSP revocation, and TLS 1.2 protocol state machines (though `HaclStar.ECDSA.signHandshakeDigest` / `verifyHandshakeDigest` expose bounded SHA-1/SHA-2 digest primitives for downstream TLS 1.2 callers).
+**Out of scope:** 0-RTT early data, client-side PSK resumption, post-handshake client authentication, server-side TLS exporters (the client has the RFC 8446 §7.5 exporter, `Tls.Client.exportKeyingMaterial`), CRL/OCSP revocation, and TLS 1.2 protocol state machines (though `HaclStar.ECDSA.signHandshakeDigest` / `verifyHandshakeDigest` expose bounded SHA-1/SHA-2 digest primitives for downstream TLS 1.2 callers).
 
 *(RFC 9846 obsoletes RFC 8446; compatibility identifiers such as `rfc8446` and `masterSecret` remain where they name unchanged wire labels or RFC 8448 vectors.)*
 
@@ -81,7 +81,7 @@ The [build script](scripts/build_lake_native.sh) verifies the same four SHA-256 
 
 To share downloads or build offline, set `TLS13_LAKE_ARCHIVE_CACHE` to a directory containing the archives. Lake looks there first, then in `.lake/build/third_party/archives`. It accepts the URL basename or the archive's top-level directory name plus `.tar.gz`. Missing files download to the configured cache or the local directory by default. A hash mismatch stops the build.
 
-Lake uses the host toolchain. **Bazel remains authoritative for hermetic builds and the three [exact assurance audits](#exact-assurance-audits)** covering 393 theorems.
+Lake uses the host toolchain. **Bazel remains authoritative for hermetic builds and the three [exact assurance audits](#exact-assurance-audits)** covering 402 theorems.
 
 ---
 
@@ -146,6 +146,14 @@ The native code targets **Linux and macOS on both `x86_64` and `arm64`**. The sh
 
 Used in sibling repositories including `lean-object-store`, `pg-lean`, `grpc-lean`, `http2-lean`, and `ws-lean`.
 
+### HelloRetryRequest
+
+`Tls.Client.start` advertises all configured groups and sends all their shares by default. Set `initialKeyShareGroups := some #[.x25519]` to send only X25519 while keeping the other configured groups available for retry. The array must be a unique subsequence of the configured groups in wire order (X25519MLKEM768, X25519, P-256, P-384, P-521). Use `some #[]` to send an empty key-share vector. These settings control which public shares go on the wire. The client still derives and validates the configured keys at startup.
+
+`Tls.Server.Config.retryCookie := some bytes` requests a cookie echo even when a usable share is present. In that case the client repeats its original shares byte for byte. If no mutual share is present, the server requests both the cookie and one new share. With the default `none`, the server requests a new share only when its group selection requires one. The cookie must be nonempty. Before sending a retry, the server checks that the echo and any replacement key share fit within the 65,536-byte ClientHello body limit. Oversized cookies return `invalidConfig`. The server keeps the expected bytes until it validates the second ClientHello.
+
+Write the `wireBytes` returned by each `feed` in order. After a retry these include the second ClientHello, preceded by a single compatibility ChangeCipherSpec when the client uses a nonempty legacy session ID. Both peers fragment large retry messages across records. The client rejects a second retry, a request for a share it already sent, or a final ServerHello that changes the retry's suite or requested group.
+
 ---
 
 ## Verification & Proof Assurance
@@ -155,7 +163,7 @@ Two distinct layers are machine-checked, and their boundary is enforced mechanic
 1. **Lean protocol & X.509 laws (checked by Lean's kernel in this repo):** Proofs are stated directly over the executable definitions — not a separate abstract model — covering:
    - **Key schedule:** `TLS13.KeySchedule.Spec` encodes RFC 8446 §7.1's derivation tree as data; `Refinement` proves the executable SHA-256 and SHA-384 schedules compute that exact tree for any abstract HKDF, plus byte-exact `HkdfLabel` encoding (`hkdfLabel_bytes`), linked directly into both engines.
    - **DER & X.509:** Strict DER single-TLV framing canonicity (`Reader.readTLV_canonical`, `decode_canonical`), exact-slice retention (`Certificate.decode_tbs_encoded`), issuer verification over retained TBS bytes (`Chain.checkIssuer_verifies`), RFC 9846 leaf KeyUsage policy, RSA-PSS guards, and `PeerTrust` / `PeerPolicies` / `PeerURI` / `PeerIP` invariants.
-   - **Record & Handshake codecs:** Byte conservation, fragmentation independence, `open`/`seal` inversion parametric over the AEAD, non-wrapping sequence progression, ClientHello canonicity (`parseClientHello_canonical`), HelloRetryRequest retry equality (`checkRetryClientHello_body_eq`), and finite write-trace `(key, nonce)` distinctness. `run_nonce_nodup` requires distinct AEAD keys in the deterministic `runWriteEpochs` list. `run_nonce_trace_spec` also ties each key and IV to its scheduled traffic secret. The server’s `feedWithFailure_write_error` accounts for the full output retained on failure, including a terminal signing or ticket flight.
+   - **Record & Handshake codecs:** Byte conservation, fragmentation independence, `open`/`seal` inversion parametric over the AEAD, non-wrapping sequence progression, ClientHello canonicity (`parseClientHello_canonical`), retry transcript construction (`acceptHelloRetryRequest_messageHash`), exact cookie and key-share checks (`checkRetryClientHello_cookie`), retry equality (`checkRetryClientHello_body_eq`), and finite write-trace `(key, nonce)` distinctness. `run_nonce_nodup` requires distinct AEAD keys in the deterministic `runWriteEpochs` list. `run_nonce_trace_spec` also ties each key and IV to its scheduled traffic secret. The server’s `feedWithFailure_write_error` accounts for the full output retained on failure, including a terminal signing or ticket flight.
    - **State machines & Authentication:** Phase-indexed `State.WellFormed` invariants, `Finished`-gated transition to `connected`, plaintext delivery only while `connected`, orderly half-close / KeyUpdate laws, session-ticket & client-certificate laws, and conditional peer-authentication / application-origin theorems in `//Tls:authentication` (see [AUTHENTICATION.md](AUTHENTICATION.md)).
 2. **Native C/ASM primitives (external verification + empirical KATs):** The build relies on upstream F\*/Vale, Coq, and CBMC proofs within the scopes described above. NIST, RFC, OpenSSL, and Go test vectors exercise the primitives through the `HaclStar/shim/*.c` adapters. **If a theorem and a known-answer test ever disagree, the test wins and the specification is wrong.**
 
@@ -167,7 +175,7 @@ Two distinct layers are machine-checked, and their boundary is enforced mechanic
 | --- | ---: | ---: | ---: | --- |
 | `//HaclStar:haclstar_assurance` | 33 | 33 | 32 | Pins every FFI symbol, `HaclStar.Model.native_corresponds`, input/output guard theorems, and exact native target inventory |
 | `//TLS13:tls13_assurance` | 63 | 0 | 0 | Key schedule & exporter refinement, DER canonicity, X.509 chain/hostname/RSA/P-224, `PeerPolicies`, `PeerURI`, `PeerIP` |
-| `//Tls:tls_assurance` | 297 | 0 | 0 | Record layer, cipher suites, signing, KEX/hybrid, session tickets, client certs, `PeerTrust`, state machines, exporter, authentication |
+| `//Tls:tls_assurance` | 306 | 0 | 0 | Record layer, cipher suites, signing, KEX/hybrid, session tickets, client certs, `PeerTrust`, state machines, exporter, authentication |
 
 Every audited constant closes over **at most** the three standard Lean axioms (`propext`, `Classical.choice`, `Quot.sound`) — no `sorryAx`, no `native_decide`, no `bv_decide`/LRAT axioms, and **zero production `@[extern]` declarations outside `HaclStar`**.
 

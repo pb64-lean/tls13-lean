@@ -41,6 +41,7 @@ private theorem retry_phase {state next : State} {message : Handshake.Message}
   obtain ⟨_, _, called⟩ := bind_ok called
   obtain ⟨_, _, called⟩ := bind_ok called
   obtain ⟨_, _, called⟩ := bind_ok called
+  obtain ⟨_, _, called⟩ := bind_ok called
   split at called
   · obtain ⟨_, _, called⟩ := bind_ok called
     cases called; rfl

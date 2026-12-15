@@ -62,6 +62,10 @@ private theorem requireWriteKeys_ok {state : State} {keys : Record.TrafficKeys}
   | none => rw [hw] at h; cases h
   | some k => rw [hw] at h; cases h; rfl
 
+private theorem Phase.awaitingHello_cases {p : Phase} (h : p.awaitingHello = true) :
+    p = .waitingServerHello ∨ p = .waitingRetryServerHello := by
+  cases p <;> cases h <;> decide
+
 private theorem phase_eq_of_beq {p q : Phase} (h : (p == q) = true) : p = q := by
   cases p <;> cases q <;> first | rfl | exact absurd h (by decide)
 
@@ -78,7 +82,7 @@ private theorem sealFatalAlert_ok {state : State} {description : UInt8}
       state := { state with writeKeys? := keys, exporterMasterSecret? := none, localClosed := true }
       wireBytes := wire
     } ∧ ((keys = state.writeKeys? ∧ state.writeKeys? = none ∧
-      state.phase = .waitingServerHello ∧
+      state.phase.awaitingHello = true ∧
       Record.encodePlaintext .alert (ByteArray.mk #[2, description]) = .ok wire) ∨
       ∃ before after, state.writeKeys? = some before ∧ keys = some after ∧
       Record.«seal» before .alert (ByteArray.mk #[2, description]) = .ok (after, wire)) := by
@@ -97,7 +101,7 @@ private theorem sealFatalAlert_ok {state : State} {description : UInt8}
         obtain ⟨wire, hs, h⟩ := except_bind_ok_inv h
         cases h
         exact ⟨state.writeKeys?, wire, rfl,
-          .inl ⟨rfl, hk, phase_eq_of_beq hphase, liftRecord_ok hs⟩⟩
+          .inl ⟨rfl, hk, hphase, liftRecord_ok hs⟩⟩
       · cases h
 
 theorem sealFatalAlert_write {state : State} {description : UInt8}
@@ -421,6 +425,7 @@ private theorem processHandshakeBuffer_write {state next : State} {wire : ByteAr
     simp only [pure_bind] at h
     split at h
     · cases h
+    · cases h
     · obtain ⟨_, h⟩ := unless_ok h
       obtain ⟨_, _, h⟩ := except_bind_ok_inv h
       obtain ⟨alpn, _, h⟩ := except_bind_ok_inv h
@@ -479,20 +484,192 @@ private theorem processHandshakeBuffer_write {state next : State} {wire : ByteAr
       | exact hbuf
 
 
-private theorem feedPlaintextHandshake_write {state next : State}
-    {fragment : ByteArray}
-    (h : feedPlaintextHandshake state fragment = .ok next) :
-    WriteEffect state next .empty := by
+/-- All inputs and wire fragments of one successful retry. The updated state
+retains the original key material, credentials and negotiation parameters. -/
+private structure RetryResult (state next : State) (message : Handshake.Message)
+    (wire : ByteArray) where
+  hrr : Handshake.HelloRetryRequest
+  offer : Handshake.ClientHelloConfig
+  suite : CipherSuite
+  ch2 : Handshake.Message
+  synthetic : ByteArray
+  ccs : ByteArray
+  helloWire : ByteArray
+  initial : state.phase = .waitingServerHello
+  idle : state.writeKeys? = none ∧ state.readKeys? = none
+  parsed : Handshake.parseHelloRetryRequest message = .ok hrr
+  suiteSelected : CipherSuite.ofCode? hrr.cipherSuite = some suite
+  retained : state.initialHello? = some offer
+  checked : Handshake.checkedMessageHash suite.hash state.transcript = .ok synthetic
+  encoded : Handshake.encodeClientHello { offer with
+      offeredKeyShareGroups := some ((hrr.selectedGroup.map (fun g => #[g])).getD state.offeredKeyShareGroups)
+      cookie := hrr.cookie } = .ok ch2
+  framed : Record.encodePlaintextHandshake ch2.encoded = .ok helloWire
+  compatibility : ccs = .empty ∨ Record.encodePlaintext .changeCipherSpec (ByteArray.mk #[1]) = .ok ccs
+  emitted : wire = ccs ++ helloWire
+  updated : next = { state with
+    phase := .waitingRetryServerHello
+    handshakeBuffered := ByteArray.empty
+    transcript := synthetic ++ message.encoded ++ ch2.encoded
+    offeredKeyShareGroups := (hrr.selectedGroup.map (fun g => #[g])).getD state.offeredKeyShareGroups
+    hrrCipherSuite? := some suite
+    hrrSelectedGroup? := hrr.selectedGroup }
+
+private theorem liftServerHandshake_ok {α : Type} {phase : Phase}
+    {result : Except Handshake.ServerHandshakeError α} {value : α}
+    (h : liftServerHandshake phase result = .ok value) : result = .ok value := by
+  cases result <;> cases h
+  rfl
+
+private theorem retryResult {state next : State} {message : Handshake.Message} {wire : ByteArray}
+    (h : acceptHelloRetryRequest state message = .ok (next, wire)) :
+    Nonempty (RetryResult state next message wire) := by
+  unfold acceptHelloRetryRequest at h
+  simp only [pure_bind] at h
+  obtain ⟨phase, h⟩ := unless_ok h
+  obtain ⟨idle, h⟩ := unless_ok h
+  simp only [Bool.and_eq_true, Option.isNone_iff_eq_none] at idle
+  obtain ⟨hrr, parsed, h⟩ := except_bind_ok_inv h
+  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+  split at h
+  next suite suiteSelected =>
+    split at h
+    next offer retained =>
+      obtain ⟨synthetic, checked, h⟩ := except_bind_ok_inv h
+      obtain ⟨ch2, encoded, h⟩ := except_bind_ok_inv h
+      obtain ⟨helloWire, framed, h⟩ := except_bind_ok_inv h
+      split at h
+      · cases h
+        exact ⟨⟨hrr, offer, suite, ch2, synthetic, .empty, helloWire, phase_eq_of_beq phase,
+          idle, Handshake.parseHelloRetryRequest_of_detailed (liftServerHandshake_ok parsed),
+          suiteSelected, retained, liftHandshake_ok checked,
+          liftHandshake_ok encoded, liftRecord_ok framed, .inl rfl, rfl, rfl⟩⟩
+      · obtain ⟨ccs, compatibility, h⟩ := except_bind_ok_inv h
+        cases h
+        exact ⟨⟨hrr, offer, suite, ch2, synthetic, ccs, helloWire, phase_eq_of_beq phase,
+          idle, Handshake.parseHelloRetryRequest_of_detailed (liftServerHandshake_ok parsed),
+          suiteSelected, retained, liftHandshake_ok checked,
+          liftHandshake_ok encoded, liftRecord_ok framed, .inr (liftRecord_ok compatibility), rfl, rfl⟩⟩
+    next => cases h
+  next => cases h
+
+/-- The synthetic prefix uses the hash of the suite selected in the HRR.
+CH2 is the actual encoding of the original offer with just the requested
+share substitution (if any) and cookie. -/
+theorem acceptHelloRetryRequest_messageHash {state next : State}
+    {message : Handshake.Message} {wire : ByteArray}
+    (h : acceptHelloRetryRequest state message = .ok (next, wire)) :
+    ∃ hrr suite offer ch2,
+      Handshake.parseHelloRetryRequest message = .ok hrr ∧
+      CipherSuite.ofCode? hrr.cipherSuite = some suite ∧
+      state.initialHello? = some offer ∧
+      Handshake.encodeClientHello { offer with
+        offeredKeyShareGroups := some ((hrr.selectedGroup.map (fun g => #[g])).getD state.offeredKeyShareGroups)
+        cookie := hrr.cookie } = .ok ch2 ∧
+      next.transcript = Handshake.messageHash suite.hash state.transcript ++ hrr.encoded ++ ch2.encoded ∧
+      next.phase = .waitingRetryServerHello ∧ next.hrrCipherSuite? = some suite ∧
+      next.hrrSelectedGroup? = hrr.selectedGroup := by
+  obtain ⟨step⟩ := retryResult h
+  refine ⟨_, _, _, _, step.parsed, step.suiteSelected, step.retained, step.encoded, ?_⟩
+  simp only [step.updated, (Handshake.checkedMessageHash_ok step.checked).1,
+    Handshake.parseHelloRetryRequest_encoded step.parsed, and_self]
+
+/-- Even a malformed second request with the HRR sentinel is rejected at
+dispatch, before any retry parsing or key installation. -/
+theorem secondHelloRetryRequest_rejected {state : State} {message : Handshake.Message}
+    (waiting : state.phase = .waitingRetryServerHello)
+    (retry : Handshake.isHelloRetryRequest message = true) :
+    acceptPlaintextHello state message =
+      .error (.unexpectedHandshake .waitingRetryServerHello Handshake.serverHelloType) := by
+  unfold acceptPlaintextHello
+  rw [ite_eq_left retry]
+  unfold acceptHelloRetryRequest
+  rw [waiting]
+  rfl
+
+/-- The final ServerHello matches the HRR suite and any requested group,
+and its key share is one of the shares actually sent in CH2. -/
+theorem acceptServerHello_after_hrr_continuity {state next : State}
+    {message : Handshake.Message} (waiting : state.phase = .waitingRetryServerHello)
+    (h : acceptServerHello state message = .ok next) :
+    ∃ hello, Handshake.parseServerHello message = .ok hello ∧
+      CipherSuite.ofCode? hello.cipherSuite = some next.suite ∧
+      state.hrrCipherSuite? = some next.suite ∧
+      (∀ g, state.hrrSelectedGroup? = some g → hello.selectedGroup = g) ∧
+      state.offeredKeyShareGroups.contains hello.selectedGroup = true ∧
+      next.hrrCipherSuite? = state.hrrCipherSuite? ∧ next.hrrSelectedGroup? = state.hrrSelectedGroup? := by
+  unfold acceptServerHello at h
+  simp only [pure_bind] at h
+  obtain ⟨_, h⟩ := unless_ok h
+  obtain ⟨hello, parsed, h⟩ := except_bind_ok_inv h
+  obtain ⟨_, checks, h⟩ := except_bind_ok_inv h
+  unfold checkServerHello at checks
+  simp only [pure_bind, waiting, show (Phase.waitingRetryServerHello == .waitingRetryServerHello)
+    = true from rfl, ↓reduceIte] at checks
+  obtain ⟨_, checks⟩ := unless_ok checks
+  obtain ⟨_, checks⟩ := unless_ok checks
+  split at checks
+  case isFalse => cases checks
+  rename_i suiteEq
+  split at checks
+  case isFalse => cases checks
+  rename_i groupEq
+  split at checks
+  case isFalse => cases checks
+  rename_i offered
+  split at h
+  next suite selected =>
+    obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+    obtain ⟨_, h⟩ := unless_ok h
+    obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+    obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+    cases h
+    refine ⟨hello, Handshake.parseServerHello_of_detailed (liftServerHandshake_ok parsed),
+      selected, suiteEq.trans selected, ?_, offered, rfl, rfl⟩
+    intro g hg
+    rcases groupEq with absent | same
+    · rw [absent] at hg; cases hg
+    · exact Option.some.inj (same.symm.trans hg)
+  next => cases h
+
+private theorem feedPlaintextHandshake_cases {state next : State} {fragment wire : ByteArray}
+    (h : feedPlaintextHandshake state fragment = .ok (next, wire)) :
+    (next = { state with handshakeBuffered := state.handshakeBuffered ++ fragment } ∧ wire = .empty) ∨
+    ∃ message, Handshake.frame message.msgType message.body = .ok message ∧
+      (acceptHelloRetryRequest state message = .ok (next, wire) ∨
+        (acceptServerHello state message = .ok next ∧ wire = .empty)) := by
   unfold feedPlaintextHandshake at h
   simp only [pure_bind] at h
   obtain ⟨_, h⟩ := if_throw_ok h
-  obtain ⟨framed, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨_, taken, h⟩ := except_bind_ok_inv h
   split at h
-  · split at h
-    · have hw := acceptServerHello_write h
-      exact hw
+  · rename_i message rest
+    split at h
+    · refine .inr ⟨message, Handshake.takeMessage?_canonical (liftHandshake_ok taken), ?_⟩
+      unfold acceptPlaintextHello at h
+      split at h
+      · exact .inl h
+      · obtain ⟨_, accepted, h⟩ := except_bind_ok_inv h
+        cases h
+        exact .inr ⟨accepted, rfl⟩
     · cases h
-  · cases h; exact Record.Extends.refl _
+  · cases h; exact .inl ⟨rfl, rfl⟩
+
+private theorem feedPlaintextHandshake_write {state next : State}
+    {fragment wire : ByteArray}
+    (h : feedPlaintextHandshake state fragment = .ok (next, wire)) :
+    WriteEffect state next wire := by
+  rcases feedPlaintextHandshake_cases h with ⟨rfl, rfl⟩ | ⟨_, _, retry | ⟨hello, rfl⟩⟩
+  · exact Record.Extends.refl _
+  · obtain ⟨step⟩ := retryResult retry
+    simp only [step.updated, step.emitted]
+    change Record.Extends state.writeKeys? state.writeKeys? _
+    rw [step.idle.1]
+    apply Record.Extends.trans _ (Record.encodePlaintextHandshake_write step.framed)
+    rcases step.compatibility with empty | sent
+    · rw [empty]; exact .refl _
+    · exact .plain (.of_ccs sent)
+  · exact acceptServerHello_write hello
 
 private theorem processProtectedRecord_write {state next : State}
     {record : Record.RawRecord} {plain wire : ByteArray}
@@ -550,7 +727,7 @@ private theorem processRecord_write {state next : State}
       | (obtain ⟨_, h⟩ := unless_ok h
          cases h
          exact Record.Extends.refl _)
-      | (obtain ⟨stateP, hfp, h⟩ := except_bind_ok_inv h
+      | (obtain ⟨⟨stateP, _⟩, hfp, h⟩ := except_bind_ok_inv h
          cases h
          have hw := feedPlaintextHandshake_write hfp
          exact hw)
@@ -710,35 +887,15 @@ theorem run_write {ops : List Op} : ∀ {state : State} {out : Output},
 
 /-! ## Handshake state invariants -/
 
-/-- Structural invariant of a client connection.
+/-- An established connection holds both application traffic epochs, with the
+handshake secrets and transcript erased. In either plaintext ServerHello phase
+there are no traffic keys, so the client cannot decrypt application data.
+After a retry it also remembers which suite the final ServerHello must use.
 
-**An established connection carries both application traffic epochs and has
-dropped every handshake secret and the handshake transcript.** Before the
-connection is established that clause says nothing, which is exactly right —
-the handshake states are the ones that legitimately hold those secrets.
-
-**A client that has not yet accepted the ServerHello holds neither traffic
-epoch.**
-This is the state-only half of the inbound application-data rule: opening any
-protected record needs a read epoch (`requireReadKeys`), so in
-`waitingServerHello` the engine cannot decrypt anything at all, and *a fortiori*
-cannot hand plaintext to the caller. Only `acceptServerHello` installs the first
-read epoch, and it leaves `waitingServerHello` in the same step. The same holds
-of the *write* epoch, which is what makes `acceptServerHello` the installation
-of the connection's first epoch rather than the replacement of one — exactly
-what `run_nonce_trace_spec` needs to start its structural epoch history at
-`none`.
-The rest of the
-inbound rule is inherently about an *output* rather than a state and stays a
-transition law: `feed_plaintext_connected` / `run_plaintext_connected` below say
-that any feed or run which delivers plaintext delivers it with a `connected`
-state.
-
-`start_wellFormed` establishes both clauses and `feed`, `feedWithFailure`,
-`sealApplication`, `closeNotify`, `sealFatalAlert` and whole `run`s preserve
-them. The complementary facts about *how* the connection becomes established
-(the server Finished was verified, the transcript grew by exactly the message
-consumed) are transition laws below rather than conjuncts here. -/
+Only `acceptServerHello` installs the first write epoch. This anchors the
+schedule trace in `run_nonce_trace_spec` at `none`. The complementary delivery
+laws `feed_plaintext_connected` and `run_plaintext_connected` show that any
+feed or run delivering plaintext ends in the connected phase. -/
 def State.WellFormed (state : State) : Prop :=
   (state.phase = .connected →
     state.writeKeys?.isSome = true ∧ state.readKeys?.isSome = true ∧
@@ -746,8 +903,9 @@ def State.WellFormed (state : State) : Prop :=
       state.clientHandshakeTrafficSecret? = none ∧
       state.serverHandshakeTrafficSecret? = none ∧
       state.transcript = ByteArray.empty) ∧
-  (state.phase = .waitingServerHello →
-    state.readKeys? = none ∧ state.writeKeys? = none)
+  (state.phase.awaitingHello = true →
+    state.readKeys? = none ∧ state.writeKeys? = none) ∧
+  (state.phase = .waitingRetryServerHello → state.hrrCipherSuite?.isSome = true)
 
 /-- The established-connection clause, as a projection. -/
 theorem State.WellFormed.connected {state : State} (h : state.WellFormed)
@@ -761,7 +919,7 @@ theorem State.WellFormed.connected {state : State} (h : state.WellFormed)
 /-- **A client waiting for the ServerHello holds no read epoch**, so it can
 decrypt nothing and therefore deliver nothing. -/
 theorem State.WellFormed.noReadKeys {state : State} (h : state.WellFormed)
-    (hp : state.phase = .waitingServerHello) : state.readKeys? = none := (h.2 hp).1
+    (hp : state.phase = .waitingServerHello) : state.readKeys? = none := (h.2.1 (by rw [hp]; rfl)).1
 
 /-- **A client waiting for the ServerHello holds no write epoch either.** The
 mirror of `noReadKeys`, and what makes the ServerHello the *first* epoch of the
@@ -769,7 +927,7 @@ connection: `acceptServerHello` cannot be replacing one (see
 `run_nonce_trace_spec`, where that is exactly what anchors the schedule
 trace). -/
 theorem State.WellFormed.noWriteKeys {state : State} (h : state.WellFormed)
-    (hp : state.phase = .waitingServerHello) : state.writeKeys? = none := (h.2 hp).2
+    (hp : state.phase = .waitingServerHello) : state.writeKeys? = none := (h.2.1 (by rw [hp]; rfl)).2
 
 /-- Opening a record needs a read epoch, so a successful `requireReadKeys`
 witnesses that the state holds one. -/
@@ -802,7 +960,7 @@ direction — is only ever derived from an existing one, so the second disjunct 
 `hread` / `hwrite` carries the witness that `s` already had one, which is what
 keeps the `waitingServerHello` clause true of `t`. -/
 private theorem wellFormed_transfer {s t : State} (hinv : s.WellFormed)
-    (hphase : t.phase = s.phase)
+    (hphase : t.phase = s.phase) (hsuite : t.hrrCipherSuite? = s.hrrCipherSuite?)
     (hwrite : t.writeKeys? = s.writeKeys? ∨
       (∃ k, t.writeKeys? = some k) ∧ s.writeKeys?.isSome = true)
     (hread : t.readKeys? = s.readKeys? ∨
@@ -811,7 +969,7 @@ private theorem wellFormed_transfer {s t : State} (hinv : s.WellFormed)
     (h2 : t.clientHandshakeTrafficSecret? = s.clientHandshakeTrafficSecret?)
     (h3 : t.serverHandshakeTrafficSecret? = s.serverHandshakeTrafficSecret?)
     (h4 : t.transcript = s.transcript) : t.WellFormed := by
-  refine ⟨fun hc => ?_, fun hp => ⟨?_, ?_⟩⟩
+  refine ⟨fun hc => ?_, fun hp => ⟨?_, ?_⟩, fun hp => ?_⟩
   · obtain ⟨a, b, c, d, e, f⟩ := hinv.1 (hphase ▸ hc)
     refine ⟨?_, ?_, by rw [h1]; exact c, by rw [h2]; exact d,
       by rw [h3]; exact e, by rw [h4]; exact f⟩
@@ -822,17 +980,18 @@ private theorem wellFormed_transfer {s t : State} (hinv : s.WellFormed)
       | inl hr => rw [hr]; exact b
       | inr hr => obtain ⟨⟨k, hk⟩, -⟩ := hr; rw [hk]; rfl
   · cases hread with
-    | inl hr => rw [hr]; exact (hinv.2 (hphase ▸ hp)).1
+    | inl hr => rw [hr]; exact (hinv.2.1 (hphase ▸ hp)).1
     | inr hr =>
         obtain ⟨-, hs⟩ := hr
-        rw [(hinv.2 (hphase ▸ hp)).1] at hs
+        rw [(hinv.2.1 (hphase ▸ hp)).1] at hs
         exact absurd hs (by decide)
   · cases hwrite with
-    | inl hw => rw [hw]; exact (hinv.2 (hphase ▸ hp)).2
+    | inl hw => rw [hw]; exact (hinv.2.1 (hphase ▸ hp)).2
     | inr hw =>
         obtain ⟨-, hs⟩ := hw
-        rw [(hinv.2 (hphase ▸ hp)).2] at hs
+        rw [(hinv.2.1 (hphase ▸ hp)).2] at hs
         exact absurd hs (by decide)
+  · rw [hsuite]; exact hinv.2.2 (hphase ▸ hp)
 
 /-- A fresh client connection is waiting for the ServerHello and holds neither
 traffic epoch. -/
@@ -901,20 +1060,18 @@ theorem start_phase {config : Config} {out : Output}
     (h : start config = .ok out) :
     out.state.phase = .waitingServerHello := (start_phase_readKeys h).1
 
-/-- `start` establishes the invariant: the connection is not yet established, so
-the first clause holds vacuously — and in particular no traffic keys exist
-yet, which is the second clause. -/
+/-- A fresh connection awaits its first hello and has no traffic keys. -/
 theorem start_wellFormed {config : Config} {out : Output}
     (h : start config = .ok out) : out.state.WellFormed := by
-  refine ⟨fun hc => ?_, fun _ => (start_phase_readKeys h).2⟩
-  rw [start_phase h] at hc
-  cases hc
+  refine ⟨fun hc => ?_, fun _ => (start_phase_readKeys h).2, fun hr => ?_⟩
+  · rw [start_phase h] at hc; cases hc
+  · rw [start_phase h] at hr; cases hr
 
 theorem sealFatalAlert_wellFormed {state : State} {description : UInt8}
     {out : Output} (h : sealFatalAlert state description = .ok out)
     (hinv : state.WellFormed) : out.state.WellFormed := by
   obtain ⟨keys, _, rfl, hw⟩ := sealFatalAlert_ok h
-  refine wellFormed_transfer hinv rfl ?_ (.inl rfl) rfl rfl rfl rfl
+  refine wellFormed_transfer hinv rfl rfl ?_ (.inl rfl) rfl rfl rfl rfl
   rcases hw with ⟨rfl, _⟩ | ⟨before, after, hk, rfl, _⟩
   · exact .inl rfl
   · exact .inr ⟨⟨after, rfl⟩, by rw [hk]; rfl⟩
@@ -929,7 +1086,7 @@ private theorem emitCloseNotify_wellFormed {state next : State} {wire : ByteArra
     obtain ⟨sealed, hs, h⟩ := except_bind_ok_inv h
     obtain ⟨sealedKeys, wireBytes⟩ := sealed
     cases h
-    exact wellFormed_transfer hinv rfl (.inr ⟨⟨_, rfl⟩, requireWriteKeys_isSome hk⟩)
+    exact wellFormed_transfer hinv rfl rfl (.inr ⟨⟨_, rfl⟩, requireWriteKeys_isSome hk⟩)
       (.inl rfl) rfl rfl
       rfl rfl
 
@@ -947,7 +1104,7 @@ theorem sealApplication_wellFormed {state : State} {plaintext : ByteArray}
         obtain ⟨sealed, hs, h⟩ := except_bind_ok_inv h
         obtain ⟨nextKeys, records⟩ := sealed
         cases h
-        exact wellFormed_transfer hinv rfl
+        exact wellFormed_transfer hinv rfl rfl
           (.inr ⟨⟨_, rfl⟩, requireWriteKeys_isSome hk⟩) (.inl rfl) rfl rfl rfl rfl
   · cases h
 
@@ -975,7 +1132,7 @@ private theorem processAlert_wellFormed {state next : State} {fragment : ByteArr
   · split at h
     · cases h
     · cases h
-      exact wellFormed_transfer hinv rfl (.inl rfl) (.inl rfl) rfl rfl rfl rfl
+      exact wellFormed_transfer hinv rfl rfl (.inl rfl) (.inl rfl) rfl rfl rfl rfl
   · split at h
     · cases h
       exact hinv
@@ -992,7 +1149,7 @@ private theorem sendKeyUpdateResponse_wellFormed {state next : State}
     obtain ⟨advancedKeys, wireBytes⟩ := sealed
     obtain ⟨updatedKeys, hu, h⟩ := except_bind_ok_inv h
     cases h
-    exact wellFormed_transfer hinv rfl
+    exact wellFormed_transfer hinv rfl rfl
       (.inr ⟨⟨_, rfl⟩, requireWriteKeys_isSome hk⟩)
       (.inl rfl) rfl rfl rfl rfl
   · cases h
@@ -1009,15 +1166,15 @@ private theorem acceptKeyUpdate_wellFormed {state next : State}
   have hsome := requireReadKeys_isSome hrk
   split at h
   · cases h
-    exact wellFormed_transfer hinv rfl (.inl rfl) (.inr ⟨⟨_, rfl⟩, hsome⟩)
+    exact wellFormed_transfer hinv rfl rfl (.inl rfl) (.inr ⟨⟨_, rfl⟩, hsome⟩)
       rfl rfl rfl rfl
   · simp only [] at h
     split at h
     · cases h
-      exact wellFormed_transfer hinv rfl (.inl rfl)
+      exact wellFormed_transfer hinv rfl rfl (.inl rfl)
         (.inr ⟨⟨_, rfl⟩, hsome⟩) rfl rfl rfl rfl
     · exact sendKeyUpdateResponse_wellFormed h
-        (wellFormed_transfer hinv rfl (.inl rfl)
+        (wellFormed_transfer hinv rfl rfl (.inl rfl)
           (.inr ⟨⟨_, rfl⟩, hsome⟩) rfl rfl rfl rfl)
 
 /-- The client consumes its retained KEM private key and the received hybrid
@@ -1053,7 +1210,7 @@ private theorem acceptServerHello_wellFormed {state next : State}
     obtain ⟨writeKeys, hw, h⟩ := except_bind_ok_inv h
     obtain ⟨readKeys, hr, h⟩ := except_bind_ok_inv h
     cases h
-    exact ⟨fun hc => (by cases hc), fun hp => (by cases hp)⟩
+    exact ⟨fun hc => (by cases hc), fun hp => (by cases hp), fun hr => (by cases hr)⟩
   next => cases h
 
 
@@ -1088,7 +1245,7 @@ private theorem completeServerHandshake_wellFormed {state next : State}
       st.transcript = ByteArray.empty → st.WellFormed := by
     intro st hph a b c d e f
     exact ⟨fun _ => ⟨by rw [a]; rfl, by rw [b]; rfl, c, d, e, f⟩,
-      fun hp => absurd (hph.symm.trans hp) (by decide)⟩
+      fun hp => (by rw [hph] at hp; cases hp), fun hr => absurd (hph.symm.trans hr) (by decide)⟩
   split at h
   · cases h
     exact hgoal _ rfl rfl rfl rfl rfl rfl rfl
@@ -1124,19 +1281,15 @@ theorem completeServerHandshake_clears_ephemerals {state next : State}
     cases h; exact ⟨rfl, rfl, rfl, rfl, rfl⟩
 
 private theorem feedPlaintextHandshake_wellFormed {state next : State}
-    {fragment : ByteArray}
-    (h : feedPlaintextHandshake state fragment = .ok next)
+    {fragment wire : ByteArray}
+    (h : feedPlaintextHandshake state fragment = .ok (next, wire))
     (hinv : state.WellFormed) : next.WellFormed := by
-  unfold feedPlaintextHandshake at h
-  simp only [pure_bind] at h
-  obtain ⟨_, h⟩ := if_throw_ok h
-  obtain ⟨framed, _, h⟩ := except_bind_ok_inv h
-  split at h
-  · split at h
-    · exact acceptServerHello_wellFormed h
-    · cases h
-  · cases h
-    exact hinv
+  rcases feedPlaintextHandshake_cases h with ⟨rfl, _⟩ | ⟨_, _, retry | ⟨hello, _⟩⟩
+  · exact hinv
+  · obtain ⟨step⟩ := retryResult retry
+    rw [step.updated]
+    exact ⟨fun hc => (by cases hc), fun _ => ⟨step.idle.2, step.idle.1⟩, fun _ => rfl⟩
+  · exact acceptServerHello_wellFormed hello
 
 private theorem processHandshakeBuffer_wellFormed {state next : State}
     {wire : ByteArray} (h : processHandshakeBuffer state = .ok (next, wire))
@@ -1150,28 +1303,29 @@ private theorem processHandshakeBuffer_wellFormed {state next : State}
     simp only [pure_bind] at h
     split at h
     · cases h
+    · cases h
     · obtain ⟨_, h⟩ := unless_ok h
       obtain ⟨_, _, h⟩ := except_bind_ok_inv h
       obtain ⟨alpn, _, h⟩ := except_bind_ok_inv h
       split at h
       · obtain ⟨_, h⟩ := unless_ok h
-        exact processHandshakeBuffer_wellFormed h ⟨fun hc => (by cases hc), fun hp => (by cases hp)⟩
-      · exact processHandshakeBuffer_wellFormed h ⟨fun hc => (by cases hc), fun hp => (by cases hp)⟩
+        exact processHandshakeBuffer_wellFormed h ⟨fun hc => (by cases hc), fun hp => (by cases hp), fun hr => (by cases hr)⟩
+      · exact processHandshakeBuffer_wellFormed h ⟨fun hc => (by cases hc), fun hp => (by cases hp), fun hr => (by cases hr)⟩
     · split at h
       · obtain ⟨_, h⟩ := if_throw_ok h
         obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-        exact processHandshakeBuffer_wellFormed h ⟨fun hc => (by cases hc), fun hp => (by cases hp)⟩
+        exact processHandshakeBuffer_wellFormed h ⟨fun hc => (by cases hc), fun hp => (by cases hp), fun hr => (by cases hr)⟩
       · obtain ⟨_, h⟩ := unless_ok h
         obtain ⟨_, _, h⟩ := except_bind_ok_inv h
         obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-        exact processHandshakeBuffer_wellFormed h ⟨fun hc => (by cases hc), fun hp => (by cases hp)⟩
+        exact processHandshakeBuffer_wellFormed h ⟨fun hc => (by cases hc), fun hp => (by cases hp), fun hr => (by cases hr)⟩
     · obtain ⟨_, h⟩ := unless_ok h
       obtain ⟨_, _, h⟩ := except_bind_ok_inv h
       split at h
       · obtain ⟨_, _, h⟩ := except_bind_ok_inv h
         obtain ⟨_, h⟩ := unless_ok h
         obtain ⟨_, h⟩ := unless_ok h
-        exact processHandshakeBuffer_wellFormed h ⟨fun hc => (by cases hc), fun hp => (by cases hp)⟩
+        exact processHandshakeBuffer_wellFormed h ⟨fun hc => (by cases hc), fun hp => (by cases hp), fun hr => (by cases hr)⟩
       · cases h
     · obtain ⟨_, h⟩ := unless_ok h
       obtain ⟨_, h⟩ := unless_ok h
@@ -1210,7 +1364,7 @@ private theorem processProtectedRecord_wellFormed {state next : State}
   obtain ⟨opened, _, h⟩ := except_bind_ok_inv h
   obtain ⟨nextReadKeys, plaintext⟩ := opened
   have hinv' : ({ state with readKeys? := some nextReadKeys } : State).WellFormed :=
-    wellFormed_transfer hinv rfl (.inl rfl)
+    wellFormed_transfer hinv rfl rfl (.inl rfl)
       (.inr ⟨⟨_, rfl⟩, requireReadKeys_isSome hrk⟩) rfl rfl rfl rfl
   split at h
   · split at h
@@ -1256,7 +1410,7 @@ private theorem processRecord_wellFormed {state next : State}
       | (obtain ⟨_, h⟩ := unless_ok h
          cases h
          exact hinv)
-      | (obtain ⟨stateP, hfp, h⟩ := except_bind_ok_inv h
+      | (obtain ⟨⟨stateP, _⟩, hfp, h⟩ := except_bind_ok_inv h
          cases h
          exact feedPlaintextHandshake_wellFormed hfp hinv)
       | (obtain ⟨_, h⟩ := unless_ok h
@@ -1455,6 +1609,7 @@ private theorem processHandshakeBuffer_connected {state next : State}
     simp only [pure_bind] at h
     split at h
     · cases h
+    · cases h
     · rename_i hph
       have hph' : state.phase = Phase.waitingEncryptedExtensions := hph
       rw [hc] at hph'; cases hph'
@@ -1555,49 +1710,21 @@ private theorem processRecord_plaintext {state next : State}
     next.phase = .connected := by
   unfold processRecord at h
   simp only [pure_bind] at h
-  split at h
-  · rename_i hph
-    have hph' : state.phase = Phase.waitingServerHello := hph
-    split at h <;>
-      first
-        | (obtain ⟨stateP, _, h⟩ := except_bind_ok_inv h
-           cases h
-           rcases hp with hc | hne
-           · rw [hc] at hph'; cases hph'
-           · exact absurd hne (by decide))
-        | (obtain ⟨_, h⟩ := unless_ok h
-           obtain ⟨pair, _, h⟩ := except_bind_ok_inv h
-           obtain ⟨stateA, wireA⟩ := pair
-           cases h
-           rcases hp with hc | hne
-           · rw [hc] at hph'; cases hph'
-           · exact absurd hne (by decide))
-        | (obtain ⟨_, h⟩ := unless_ok h
-           cases h
-           rcases hp with hc | hne
-           · rw [hc] at hph'; cases hph'
-           · exact absurd hne (by decide))
-        | cases h
-  all_goals
+  split at h <;> rename_i phase <;> split at h <;>
     first
-      | (rename_i hph
-         have hph' : state.phase = Phase.connected := hph
-         split at h <;>
-           first
-             | (have h2 := processProtectedRecord_plaintext h (.inl hph')
-                exact h2)
-             | cases h)
-      | (rename_i hph
-         split at h <;>
-           first
-             | (obtain ⟨_, h⟩ := unless_ok h
-                cases h
-                rcases hp with hc | hne
-                · rw [hc] at hph; cases hph
-                · exact absurd hne (by decide))
-             | (have h2 := processProtectedRecord_plaintext h hp
-                exact h2)
-             | cases h)
+      | exact processProtectedRecord_plaintext h hp
+      | cases h
+      | (have nonempty := hp.resolve_left (by rw [phase]; decide)
+         first
+           | (obtain ⟨⟨_, _⟩, _, h⟩ := except_bind_ok_inv h
+              cases h
+              cases nonempty)
+           | (obtain ⟨_, h⟩ := unless_ok h
+              first
+                | (cases h; cases nonempty)
+                | (obtain ⟨⟨_, _⟩, _, h⟩ := except_bind_ok_inv h
+                   cases h
+                   cases nonempty)))
 
 private theorem append_isEmpty_false {a b : ByteArray}
     (h : (a ++ b).isEmpty = false) : a.isEmpty = false ∨ b.isEmpty = false := by
@@ -2046,7 +2173,7 @@ theorem acceptServerHello_transcript {state next : State}
 installations even if two derived keys happen to have identical bytes. -/
 private def State.writeGeneration (s : State) : Nat × Nat :=
   (match s.phase with
-   | .waitingServerHello => 0
+   | .waitingServerHello | .waitingRetryServerHello => 0
    | .connected => 2
    | _ => 1, s.sendingKeyUpdates)
 
@@ -2251,7 +2378,8 @@ theorem acceptServerHello_keySchedule {H : CipherSuite → Spec.Hkdf}
     obtain ⟨writeKeys, hw, h⟩ := except_bind_ok_inv h
     obtain ⟨readKeys, hr, h⟩ := except_bind_ok_inv h
     cases h
-    refine ⟨hello, shared, liftHandshake_ok parsed, eq_of_beq hsize, fun inp hpsk hecdhe hempty hsh => ?_⟩
+    refine ⟨hello, shared, Handshake.parseServerHello_of_detailed (liftServerHandshake_ok parsed),
+      eq_of_beq hsize, fun inp hpsk hecdhe hempty hsh => ?_⟩
     obtain ⟨h1, h2, h3⟩ := hsEpoch_spec (hi suite) inp shared _ hpsk hecdhe hempty hsh
     refine ⟨congrArg some h1, congrArg some h2, congrArg some h3,
       ⟨writeKeys, rfl, ?_⟩, ⟨readKeys, rfl, ?_⟩⟩
@@ -2589,6 +2717,7 @@ theorem processHandshakeBuffer_keySchedule {H : CipherSuite → Spec.Hkdf} (hi :
     simp only [pure_bind] at h
     split at h
     · cases h
+    · cases h
     · obtain ⟨_, h⟩ := unless_ok h
       obtain ⟨_, _, h⟩ := except_bind_ok_inv h
       obtain ⟨alpn, _, h⟩ := except_bind_ok_inv h
@@ -2924,9 +3053,7 @@ private theorem acceptKeyUpdate_epochs {H : CipherSuite → Spec.Hkdf} (hi : ∀
       exact SpecEffect.of_eq hw rfl rfl
 
 /-- **Accepting the ServerHello installs the connection's first write epoch.**
-The `waitingServerHello` clause of `State.WellFormed` is what makes this an
-installation rather than a replacement: there was no epoch to abandon, so no
-epoch can be revisited here. -/
+In either plaintext phase `State.WellFormed` rules out any prior epoch. -/
 private theorem acceptServerHello_epochs {H : CipherSuite → Spec.Hkdf} (hi : ∀ suite, ImplementsFor suite.hash (H suite))
     {state next : State} {message : Handshake.Message}
     (h : acceptServerHello state message = .ok next) :
@@ -2934,7 +3061,7 @@ private theorem acceptServerHello_epochs {H : CipherSuite → Spec.Hkdf} (hi : �
   unfold acceptServerHello at h
   simp only [pure_bind] at h
   obtain ⟨hph, h⟩ := unless_ok h
-  have phase : state.phase = .waitingServerHello := phase_eq_of_beq hph
+  have phase := Phase.awaitingHello_cases hph
   have hgoal : ∀ (suite : CipherSuite) (parent ctx : ByteArray) (wk : Record.TrafficKeys) (n : State),
       Record.deriveTrafficKeys
           (TLS13.KeySchedule.deriveSecretFor suite.hash parent "c hs traffic" ctx) suite = .ok wk →
@@ -2943,7 +3070,7 @@ private theorem acceptServerHello_epochs {H : CipherSuite → Spec.Hkdf} (hi : �
       WritePath H state n .empty (recordInstalls state n) := by
     intro suite parent ctx wk n hd hwk hn
     have diff : state.writeGeneration ≠ n.writeGeneration := by
-      simp [State.writeGeneration, phase, hn]
+      rcases phase with hp | hp <;> simp [State.writeGeneration, hp, hn]
     rw [recordInstalls, ite_eq_right diff, hwk]
     have trace : Record.Traced state.writeKeys? n.writeKeys? .empty [wk] := by
       rw [hwk]
@@ -2952,7 +3079,7 @@ private theorem acceptServerHello_epochs {H : CipherSuite → Spec.Hkdf} (hi : �
       | some _ => exact .rekey _ _
     refine ⟨trace, fun hinv => ⟨trace, ?_⟩⟩
     intro o ho
-    have hnone := hinv.noWriteKeys phase
+    have hnone := (hinv.2.1 hph).2
     have ho' : o = none := Record.EpochOf.none_inv (by rw [← hnone]; exact ho.1)
     subst ho'
     refine ⟨some ⟨parent, .cHsTraffic, ctx, 0, suite⟩, ⟨?_, fun e he => ?_⟩, ?_⟩
@@ -3077,6 +3204,7 @@ private theorem processHandshakeBuffer_epochs {H : CipherSuite → Spec.Hkdf} (h
     simp only [pure_bind] at h
     split at h
     · cases h
+    · cases h
     · rename_i hph
       have hph' : writeEpochLabel state.phase = Spec.Label.cHsTraffic := by
         rw [show state.phase = Phase.waitingEncryptedExtensions from hph]; rfl
@@ -3142,21 +3270,24 @@ private theorem processHandshakeBuffer_epochs {H : CipherSuite → Spec.Hkdf} (h
   decreasing_by all_goals exact hsize
 
 private theorem feedPlaintextHandshake_epochs {H : CipherSuite → Spec.Hkdf} (hi : ∀ suite, ImplementsFor suite.hash (H suite))
-    {state next : State} {fragment : ByteArray}
-    (h : feedPlaintextHandshake state fragment = .ok next) :
-    WritePath H state next .empty (recordInstalls state next) := by
-  unfold feedPlaintextHandshake at h
-  simp only [pure_bind] at h
-  obtain ⟨_, h⟩ := if_throw_ok h
-  obtain ⟨framed, _, h⟩ := except_bind_ok_inv h
-  split at h
-  · split at h
-    · have hw := acceptServerHello_epochs hi h
-      exact ⟨hw.traced, fun hinv => (hw.spec hinv).of_eq rfl rfl⟩
-    · cases h
-  · cases h
-    apply SpecEffect.path
+    {state next : State} {fragment wire : ByteArray}
+    (h : feedPlaintextHandshake state fragment = .ok (next, wire)) :
+    WritePath H state next wire (recordInstalls state next) := by
+  rcases feedPlaintextHandshake_cases h with ⟨rfl, rfl⟩ | ⟨_, _, retry | ⟨hello, rfl⟩⟩
+  · apply SpecEffect.path
     exact SpecEffect.noInstall rfl rfl rfl
+  · obtain ⟨step⟩ := retryResult retry
+    simp only [step.updated, step.emitted]
+    rw [recordInstalls_same (by simp [State.writeGeneration, step.initial])]
+    apply SpecEffect.path
+    apply SpecEffect.within (by rw [step.initial]; rfl)
+    change Record.WithinEpoch H state.writeKeys? state.writeKeys? _
+    rw [step.idle.1]
+    apply Record.WithinEpoch.trans _ (Record.encodePlaintextHandshake_epochs step.framed)
+    rcases step.compatibility with empty | sent
+    · rw [empty]; exact .refl _
+    · exact .plain (.of_ccs sent)
+  · exact acceptServerHello_epochs hi hello
 
 private theorem processProtectedRecord_epochs {H : CipherSuite → Spec.Hkdf} (hi : ∀ suite, ImplementsFor suite.hash (H suite))
     {state next : State} {record : Record.RawRecord} {plain wire : ByteArray}
@@ -3215,7 +3346,7 @@ private theorem processRecord_epochs {H : CipherSuite → Spec.Hkdf} (hi : ∀ s
       | (obtain ⟨_, h⟩ := unless_ok h
          cases h
          exact (SpecEffect.noInstall rfl rfl rfl).path)
-      | (obtain ⟨stateP, hfp, h⟩ := except_bind_ok_inv h
+      | (obtain ⟨⟨stateP, _⟩, hfp, h⟩ := except_bind_ok_inv h
          cases h
          have hw := feedPlaintextHandshake_epochs hi hfp
          exact hw)
@@ -3570,6 +3701,7 @@ private theorem processHandshakeBuffer_rolled {H : CipherSuite → Spec.Hkdf} (h
     simp only [pure_bind] at h
     split at h
     · cases h
+    · cases h
     · rename_i hph
       have hph' : state.phase = Phase.waitingEncryptedExtensions := hph
       rw [hc] at hph'; cases hph'
@@ -3658,26 +3790,10 @@ private theorem processRecord_rolled {H : CipherSuite → Spec.Hkdf} (hi : ∀ s
     (h : processRecord state record = .ok (next, plain, wire))
     (hc : state.phase = .connected) : RolledEpochs H state next := by
   unfold processRecord at h
-  simp only [pure_bind] at h
+  simp only [hc] at h
   split at h
-  · rename_i hph
-    have hph' : state.phase = Phase.waitingServerHello := hph
-    rw [hc] at hph'; cases hph'
-  · rename_i hph
-    have hph' : state.phase = Phase.waitingEncryptedExtensions := hph
-    rw [hc] at hph'; cases hph'
-  · rename_i hph
-    have hph' : state.phase = Phase.waitingCertificate := hph
-    rw [hc] at hph'; cases hph'
-  · rename_i hph
-    have hph' : state.phase = Phase.waitingCertificateVerify := hph
-    rw [hc] at hph'; cases hph'
-  · rename_i hph
-    have hph' : state.phase = Phase.waitingServerFinished := hph
-    rw [hc] at hph'; cases hph'
-  · split at h
-    · exact processProtectedRecord_rolled hi h hc
-    · cases h
+  · exact processProtectedRecord_rolled hi h hc
+  · cases h
 
 private theorem completeServerHandshake_phase {state next : State}
     {message : Handshake.Message} {wire : ByteArray}
@@ -3735,12 +3851,12 @@ private theorem processAlert_handshakeSecret {state next : State}
       rfl
     · cases h
 
-/-- No transition ever returns to `waitingServerHello`: the phase only moves
+/-- No transition ever returns to a plaintext ServerHello phase: the phase only moves
 forward. -/
 private theorem processHandshakeBuffer_phase_ne {state next : State}
     {wire : ByteArray} (h : processHandshakeBuffer state = .ok (next, wire))
-    (hph : state.phase ≠ .waitingServerHello) :
-    next.phase ≠ .waitingServerHello := by
+    (hph : state.phase.awaitingHello = false) :
+    next.phase.awaitingHello = false := by
   unfold processHandshakeBuffer at h
   split at h
   · cases h
@@ -3750,33 +3866,34 @@ private theorem processHandshakeBuffer_phase_ne {state next : State}
     simp only [pure_bind] at h
     split at h
     · cases h
+    · cases h
     · obtain ⟨_, h⟩ := unless_ok h
       obtain ⟨_, _, h⟩ := except_bind_ok_inv h
       obtain ⟨alpn, _, h⟩ := except_bind_ok_inv h
       split at h
       · obtain ⟨_, h⟩ := unless_ok h
-        exact processHandshakeBuffer_phase_ne h (by intro hc; cases hc)
-      · exact processHandshakeBuffer_phase_ne h (by intro hc; cases hc)
+        exact processHandshakeBuffer_phase_ne h (by rfl)
+      · exact processHandshakeBuffer_phase_ne h (by rfl)
     · split at h
       · obtain ⟨_, h⟩ := if_throw_ok h
         obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-        exact processHandshakeBuffer_phase_ne h (by intro hc; cases hc)
+        exact processHandshakeBuffer_phase_ne h (by rfl)
       · obtain ⟨_, h⟩ := unless_ok h
         obtain ⟨_, _, h⟩ := except_bind_ok_inv h
         obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-        exact processHandshakeBuffer_phase_ne h (by intro hc; cases hc)
+        exact processHandshakeBuffer_phase_ne h (by rfl)
     · obtain ⟨_, h⟩ := unless_ok h
       obtain ⟨_, _, h⟩ := except_bind_ok_inv h
       split at h
       · obtain ⟨_, _, h⟩ := except_bind_ok_inv h
         obtain ⟨_, h⟩ := unless_ok h
         obtain ⟨_, h⟩ := unless_ok h
-        exact processHandshakeBuffer_phase_ne h (by intro hc; cases hc)
+        exact processHandshakeBuffer_phase_ne h (by rfl)
       · cases h
     · obtain ⟨_, h⟩ := unless_ok h
       obtain ⟨_, h⟩ := unless_ok h
       rw [completeServerHandshake_phase h]
-      intro hc; cases hc
+      rfl
     · rename_i hph'
       have hc : state.phase = Phase.connected := hph'
       split at h
@@ -3792,8 +3909,8 @@ private theorem processHandshakeBuffer_phase_ne {state next : State}
               have hbuf : stateK.handshakeBuffered.size <
                   state.handshakeBuffered.size := by
                 rw [acceptKeyUpdate_buffered hacc]; exact hsize
-              have hck : stateK.phase ≠ Phase.waitingServerHello := by
-                rw [acceptKeyUpdate_phase hacc, hc]; intro hx; cases hx
+              have hck : stateK.phase.awaitingHello = false := by
+                rw [acceptKeyUpdate_phase hacc, hc]; rfl
               have h2 := processHandshakeBuffer_phase_ne hnext hck
               cases h
               exact h2
@@ -3807,8 +3924,8 @@ private theorem processHandshakeBuffer_phase_ne {state next : State}
 private theorem processProtectedRecord_phase_ne {state next : State}
     {record : Record.RawRecord} {plain wire : ByteArray}
     (h : processProtectedRecord state record = .ok (next, plain, wire))
-    (hph : state.phase ≠ .waitingServerHello) :
-    next.phase ≠ .waitingServerHello := by
+    (hph : state.phase.awaitingHello = false) :
+    next.phase.awaitingHello = false := by
   unfold processProtectedRecord at h
   simp only [pure_bind] at h
   obtain ⟨readKeys, hrk, h⟩ := except_bind_ok_inv h
@@ -3851,14 +3968,14 @@ private theorem processProtectedRecord_phase_ne {state next : State}
 private theorem processRecord_phase_ne {state next : State}
     {record : Record.RawRecord} {plain wire : ByteArray}
     (h : processRecord state record = .ok (next, plain, wire))
-    (hph : state.phase ≠ .waitingServerHello) :
-    next.phase ≠ .waitingServerHello := by
+    (hph : state.phase.awaitingHello = false) :
+    next.phase.awaitingHello = false := by
   unfold processRecord at h
   simp only [pure_bind] at h
   split at h <;>
     first
       | (rename_i hph'
-         exact absurd (show state.phase = Phase.waitingServerHello from hph') hph)
+         rw [hph'] at hph; exact absurd hph (by decide))
       | (split at h <;>
           first
             | (obtain ⟨_, h⟩ := unless_ok h
@@ -3949,7 +4066,7 @@ private theorem processAlert_suite {state next : State}
       rfl
     · cases h
 
-/-- No transition ever returns to `waitingServerHello`: the phase only moves
+/-- No transition ever returns to a plaintext ServerHello phase: the phase only moves
 forward. -/
 private theorem processHandshakeBuffer_established {H : CipherSuite → Spec.Hkdf} (hi : ∀ suite, ImplementsFor suite.hash (H suite))
     {state next : State} {wire : ByteArray}
@@ -3963,6 +4080,7 @@ private theorem processHandshakeBuffer_established {H : CipherSuite → Spec.Hkd
     have hsize : rest.size < state.handshakeBuffered.size := takeHandshake?_size htake
     simp only [pure_bind] at h
     split at h
+    · cases h
     · cases h
     · obtain ⟨_, h⟩ := unless_ok h
       obtain ⟨_, _, h⟩ := except_bind_ok_inv h
@@ -4077,14 +4195,14 @@ private theorem processProtectedRecord_established {H : CipherSuite → Spec.Hkd
 private theorem processRecord_established {H : CipherSuite → Spec.Hkdf} (hi : ∀ suite, ImplementsFor suite.hash (H suite))
     {state next : State} {record : Record.RawRecord} {plain wire : ByteArray}
     (h : processRecord state record = .ok (next, plain, wire))
-    (hph : state.phase ≠ .waitingServerHello) :
+    (hph : state.phase.awaitingHello = false) :
     (next.handshakeSecret? = state.handshakeSecret? ∧ next.suite = state.suite) ∨ EstablishedEpochs H state next := by
   unfold processRecord at h
   simp only [pure_bind] at h
   split at h <;>
     first
       | (rename_i hph'
-         exact absurd (show state.phase = Phase.waitingServerHello from hph') hph)
+         rw [hph'] at hph; exact absurd hph (by decide))
       | (split at h <;>
           first
             | (obtain ⟨_, h⟩ := unless_ok h
@@ -4126,7 +4244,7 @@ private theorem processRecords_established {H : CipherSuite → Spec.Hkdf} (hi :
     {records : List Record.RawRecord} :
     ∀ {state : State} {plaintext wireBytes : ByteArray} {out : Output},
       processRecords state records plaintext wireBytes = .ok out →
-      state.phase ≠ .waitingServerHello →
+      state.phase.awaitingHello = false →
       (out.state.handshakeSecret? = state.handshakeSecret? ∧ out.state.suite = state.suite) ∨
         EstablishedEpochs H state out.state := by
   induction records with
@@ -4172,14 +4290,13 @@ statement is parametric in the HKDF the HACL\* bindings
 implement, so it constrains the derivation structure and assumes nothing about
 what the primitive computes.
 
-Scope: `hph` excludes a feed that itself accepts the ServerHello, because such a
-feed *replaces* the handshake secret the conclusion is stated against —
-`acceptServerHello_keySchedule` is the law for that step. A feed that carries
-the ServerHello and the encrypted flight in one chunk is therefore not covered
-by this statement; linking the two into one whole-handshake law is left open. -/
+The hypothesis excludes both plaintext phases. A feed accepting ServerHello
+installs the very secret used in this statement. That step is covered by
+`acceptServerHello_keySchedule`, even if the same chunk also contains
+encrypted records. -/
 theorem feed_keySchedule {H : CipherSuite → Spec.Hkdf} (hi : ∀ suite, ImplementsFor suite.hash (H suite)) {state : State}
     {chunk : ByteArray} {out : Output} (h : feed state chunk = .ok out)
-    (hph : state.phase ≠ .waitingServerHello) :
+    (hph : state.phase ≠ .waitingServerHello) (hretry : state.phase ≠ .waitingRetryServerHello) :
     out.state.handshakeSecret? = state.handshakeSecret? ∨
       EstablishedEpochs H state out.state := by
   unfold feed at h
@@ -4187,7 +4304,9 @@ theorem feed_keySchedule {H : CipherSuite → Spec.Hkdf} (hi : ∀ suite, Implem
   · rename_i output hfeed
     cases h
     obtain ⟨_, _, hp⟩ := feedWithFailure_ok hfeed
-    have hw := processRecords_established hi hp hph
+    have installed : state.phase.awaitingHello = false := by
+      cases phase : state.phase <;> first | rfl | exact (hph phase).elim | exact (hretry phase).elim
+    have hw := processRecords_established hi hp installed
     exact hw.imp And.left id
   · cases h
 

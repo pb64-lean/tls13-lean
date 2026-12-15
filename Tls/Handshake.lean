@@ -224,6 +224,39 @@ def frame (msgType : UInt8) (body : ByteArray) : Except String Message := do
   let encoded := (ByteArray.empty.push msgType) ++ (← encodeLength24 body.size) ++ body
   pure { msgType, body, encoded }
 
+private def messageHashBytes (hash : TLS13.KeySchedule.Hash) (digest : ByteArray) : ByteArray :=
+  ByteArray.mk #[messageHashType, 0, 0, hash.length.toUInt8] ++ digest
+
+/-- RFC 8446 §4.4.1 replaces the first ClientHello in the transcript with
+a synthetic handshake message using the hash selected in the retry. -/
+def messageHash (hash : TLS13.KeySchedule.Hash) (transcript : ByteArray) : ByteArray :=
+  messageHashBytes hash (hash.digest transcript)
+
+/-- Check the native digest width before writing its handshake header. -/
+def checkedMessageHash (hash : TLS13.KeySchedule.Hash) (transcript : ByteArray) :
+    Except String ByteArray :=
+  let digest := hash.digest transcript
+  if digest.size == hash.length then .ok (messageHashBytes hash digest)
+  else .error "invalid message_hash digest length"
+
+theorem checkedMessageHash_ok {hash : TLS13.KeySchedule.Hash} {transcript bytes : ByteArray}
+    (h : checkedMessageHash hash transcript = .ok bytes) :
+    bytes = messageHash hash transcript ∧
+    ∃ framed, frame messageHashType (hash.digest transcript) = .ok framed ∧
+      bytes = framed.encoded ∧ framed.msgType = messageHashType ∧
+      framed.body = hash.digest transcript := by
+  unfold checkedMessageHash at h
+  dsimp only at h
+  split at h
+  · rename_i size
+    cases h
+    refine ⟨rfl, ⟨messageHashType, hash.digest transcript, messageHash hash transcript⟩,
+      ?_, rfl, rfl, rfl⟩
+    unfold frame
+    rw [eq_of_beq size]
+    cases hash <;> rfl
+  · cases h
+
 /-- Decode the first complete handshake message and return unconsumed bytes. -/
 def decodeOne (bytes : ByteArray) : Except String (Message × ByteArray) :=
   match ({ bytes } : Reader).readUInt8 with
@@ -475,7 +508,47 @@ private def requireExtension (extensions : Array Extension) (extensionType : UIn
     | throw s!"ServerHello is missing {name}"
   pure ext
 
-/-- Inputs whose values must be freshly generated for each ClientHello. -/
+/-- Whether `subset` occurs as a subsequence of `superset`. Explicit structural
+recursion (not the nested `while` scan it replaces) so the ClientHello laws
+below can evaluate it. -/
+@[expose] def isOrderedSubsetLoop : List UInt16 → List UInt16 → Bool
+  | [], _ => true
+  | _ :: _, [] => false
+  | v :: vs, s :: ss =>
+      if s == v then isOrderedSubsetLoop vs ss else isOrderedSubsetLoop (v :: vs) ss
+
+/-- The key_share groups must occur in supported_groups order. Public because
+the ClientHello inversion law below takes it as a hypothesis. -/
+@[expose] def isOrderedSubset (subset superset : Array UInt16) : Bool :=
+  isOrderedSubsetLoop subset.toList superset.toList
+
+/-- Look up an optional extension and parse its body, defaulting when absent. -/
+private def parseOptionalExtension {α ε : Type} (extensions : Array Extension)
+    (extensionType : UInt16) (dflt : α) (parse : ByteArray → Except ε α) :
+    Except ε α :=
+  match findExtension? extensions extensionType with
+  | none => .ok dflt
+  | some ext => parse ext.data
+
+/-- RFC 8446 §4.2.2 uses an exact, nonempty opaque vector in both HRR and CH2. -/
+private def parseCookie (data : ByteArray) : Except String (Option ByteArray) :=
+  match ({ bytes := data } : Reader).readVector16 with
+  | .error e => .error e
+  | .ok (cookie, r) =>
+    match r.requireEnd "cookie" with
+    | .error e => .error e
+    | .ok () =>
+      if cookie.isEmpty then .error "cookie must not be empty"
+      else .ok (some cookie)
+
+private def cookieExtensionBytes : Option ByteArray → Except String ByteArray
+  | none => .ok ByteArray.empty
+  | some cookie => do
+    if cookie.isEmpty then throw "cookie must not be empty"
+    encodeExtension cookieExtension (← encodeVector16 cookie)
+
+/-- ClientHello inputs. Retry preserves the original random, session ID,
+configured groups and preferences. -/
 structure ClientHelloConfig where
   random : ByteArray
   x25519PublicKey : ByteArray
@@ -489,6 +562,10 @@ structure ClientHelloConfig where
   alpnProtocols : Array String := #[]
   /-- Exact TLS 1.3 offer in caller preference order. -/
   cipherSuites : Array CipherSuite := CipherSuite.all.toArray
+  /-- Ordered subset of configured groups to send shares for. The default
+  sends every share. An empty array invites a key-share retry. -/
+  offeredKeyShareGroups : Option (Array NamedGroup) := none
+  cookie : Option ByteArray := none
   deriving Inhabited
 
 /-- Encode a client ALPN offer: a ProtocolNameList of length-prefixed names. -/
@@ -504,15 +581,6 @@ private def alpnClientExtension (protocols : Array String) : Except String ByteA
 private def supportedVersionsClientExtension : Except String ByteArray := do
   let versions := appendUInt16 ByteArray.empty tls13Version
   encodeExtension supportedVersionsExtension (← encodeVector8 versions)
-
-private def supportedGroupsClientExtension (includeP256 includeP384 includeP521 includeHybrid : Bool) :
-    Except String ByteArray := do
-  let groups := if includeHybrid then appendUInt16 ByteArray.empty x25519mlkem768Group else ByteArray.empty
-  let groups := appendUInt16 groups x25519Group
-  let groups := if includeP256 then appendUInt16 groups secp256r1Group else groups
-  let groups := if includeP384 then appendUInt16 groups secp384r1Group else groups
-  let groups := if includeP521 then appendUInt16 groups secp521r1Group else groups
-  encodeExtension supportedGroupsExtension (← encodeVector16 groups)
 
 private def signatureAlgorithmsClientExtension : Except String ByteArray := do
   let algorithms := #[
@@ -536,12 +604,38 @@ def keyShareEntriesBytes : List (UInt16 × ByteArray) → ByteArray
   | [] => ByteArray.empty
   | e :: rest => keyShareEntryBytes e.1 e.2 ++ keyShareEntriesBytes rest
 
+/-- One preference order drives both supported_groups and key_share. -/
+@[expose] def ClientHelloConfig.configuredShares (cfg : ClientHelloConfig) :
+    List (NamedGroup × ByteArray) :=
+  cfg.hybridPublicKey.toList.map (.x25519mlkem768, ·) ++
+    [(.x25519, cfg.x25519PublicKey)] ++
+    cfg.p256PublicKey.toList.map (.secp256r1, ·) ++
+    cfg.p384PublicKey.toList.map (.secp384r1, ·) ++
+    cfg.p521PublicKey.toList.map (.secp521r1, ·)
+
+/-- Advertise all configured groups even when some shares are deferred. -/
+@[expose] def ClientHelloConfig.supportedGroups (cfg : ClientHelloConfig) : Array NamedGroup :=
+  (cfg.configuredShares.map Prod.fst).toArray
+
+private def ClientHelloConfig.allKeyShares (cfg : ClientHelloConfig) : List (UInt16 × ByteArray) :=
+  cfg.configuredShares.map fun entry => (entry.1.toUInt16, entry.2)
+
+/-- Whether the current flight includes a configured share with this code. -/
+@[expose] def ClientHelloConfig.offersKeyShareId (cfg : ClientHelloConfig) (id : UInt16) : Bool :=
+  match cfg.offeredKeyShareGroups with
+  | none => true
+  | some groups => groups.any (fun g => g.toUInt16 == id)
+
 def ClientHelloConfig.keyShares (cfg : ClientHelloConfig) : List (UInt16 × ByteArray) :=
-  cfg.hybridPublicKey.toList.map (x25519mlkem768Group, ·) ++
-    [(x25519Group, cfg.x25519PublicKey)] ++
-    cfg.p256PublicKey.toList.map (secp256r1Group, ·) ++
-    cfg.p384PublicKey.toList.map (secp384r1Group, ·) ++
-    cfg.p521PublicKey.toList.map (secp521r1Group, ·)
+  cfg.allKeyShares.filter fun entry => cfg.offersKeyShareId entry.1
+
+private def supportedGroupsClientExtension (cfg : ClientHelloConfig) :
+    Except String ByteArray := do
+  let groups := cfg.supportedGroups.map NamedGroup.toUInt16
+  if let some offered := cfg.offeredKeyShareGroups then
+    unless isOrderedSubset (offered.map NamedGroup.toUInt16) groups do
+      throw "key_share groups must be a unique ordered subset of supported_groups"
+  encodeExtension supportedGroupsExtension (← encodeVector16 (groups.foldl appendUInt16 .empty))
 
 private def keyShareClientExtension (cfg : ClientHelloConfig) : Except String ByteArray := do
   encodeExtension keyShareExtension (← encodeVector16 (keyShareEntriesBytes cfg.keyShares))
@@ -566,9 +660,7 @@ private def serverNameClientExtension (name : String) : Except String ByteArray 
   let hostName := ByteArray.empty.push 0 ++ (← encodeVector16 nameBytes)
   encodeExtension serverNameExtension (← encodeVector16 hostName)
 
-/-- Validate an optional first-flight P-256 share. Split out (like the two
-optional-extension helpers below) so the `encodeClientHello` do-chain stays
-linear, which lets `encodeClientHello_frame` peel it one bind at a time. -/
+/-- Validate a configured P-256 public key, including a deferred share. -/
 private def checkP256PublicKey : Option ByteArray → Except String Unit
   | none => pure ()
   | some publicKey => do
@@ -599,16 +691,13 @@ private def alpnExtensionBytes (protocols : Array String) :
   else
     alpnClientExtension protocols
 
-/-
-Encode the TLS 1.3 ClientHello with the configured cipher suite offer,
-first-flight X25519 and optional P-256/P-384/P-521/X25519MLKEM768 shares,
-TLS 1.3 only, the supported certificate-signature schemes, and optional SNI.
--/
 /-- The wire image of a `uint16` vector body. -/
 def uint16ListBytes : List UInt16 → ByteArray
   | [] => ByteArray.empty
   | v :: rest => appendUInt16 ByteArray.empty v ++ uint16ListBytes rest
 
+/-- Encode the initial or retry ClientHello. The supported groups and
+preferences stay fixed when the caller changes the shares or echoes a cookie. -/
 def encodeClientHello (cfg : ClientHelloConfig) : Except String Message := do
   unless cfg.random.size == 32 do
     throw s!"ClientHello random must be 32 bytes, got {cfg.random.size}"
@@ -624,13 +713,12 @@ def encodeClientHello (cfg : ClientHelloConfig) : Except String Message := do
     throw "ClientHello cipher suites must not be empty"
 
   let mut extensions := ← supportedVersionsClientExtension
-  extensions := extensions ++ (← supportedGroupsClientExtension cfg.p256PublicKey.isSome
-    cfg.p384PublicKey.isSome cfg.p521PublicKey.isSome cfg.hybridPublicKey.isSome)
+  extensions := extensions ++ (← supportedGroupsClientExtension cfg)
   extensions := extensions ++ (← signatureAlgorithmsClientExtension)
-  extensions := extensions ++
-    (← keyShareClientExtension cfg)
+  extensions := extensions ++ (← keyShareClientExtension cfg)
   extensions := extensions ++ (← serverNameExtensionBytes cfg.serverName)
   extensions := extensions ++ (← alpnExtensionBytes cfg.alpnProtocols)
+  extensions := extensions ++ (← cookieExtensionBytes cfg.cookie)
 
   let mut body := appendUInt16 ByteArray.empty legacyTls12Version
   body := body ++ cfg.random
@@ -692,24 +780,63 @@ below takes it as a hypothesis. -/
       if keyExchange.size == 1120 then .ok ()
       else .error "server X25519MLKEM768 key share must be 1120 bytes"
 
+/-- Preserve the TLS alert category while decoding the server's first flight.
+The string-returning codecs below retain their existing interface. -/
+inductive ServerHandshakeError where
+  | malformed (reason : String)
+  | illegalParameter (reason : String)
+  | unsupportedExtension (extType : UInt16)
+  | unexpectedHandshake (actual : UInt8)
+  deriving Repr, BEq
+
+def ServerHandshakeError.render : ServerHandshakeError → String
+  | .malformed reason | .illegalParameter reason => reason
+  | .unsupportedExtension extType => s!"unsupported TLS extension {extType}"
+  | .unexpectedHandshake actual => s!"unexpected handshake message {actual}"
+
+/-- HRR and the final ServerHello have the same selected_version syntax.
+RFC 9846 §§4.3–4.3.1 distinguish a malformed vector from an unoffered version. -/
+private def checkSelectedVersion (extensions : Array Extension) :
+    Except ServerHandshakeError Unit := do
+  let version ← Except.mapError ServerHandshakeError.malformed
+    (requireExtension extensions supportedVersionsExtension "supported_versions")
+  unless version.data.size == 2 do
+    throw (.malformed "supported_versions must contain exactly one uint16")
+  unless version.data == appendUInt16 ByteArray.empty tls13Version do
+    throw (.illegalParameter "server did not select TLS 1.3")
+
+/-- Only a HelloRetryRequest may send a cookie to the client. -/
+private def checkNoCookie (extensions : Array Extension) : Except ServerHandshakeError Unit :=
+  if (findExtension? extensions cookieExtension).isSome then
+    .error (.illegalParameter "cookie outside HelloRetryRequest")
+  else .ok ()
+
+private def serverKeyShareData (extensions : Array Extension) :
+    Except ServerHandshakeError ByteArray := do
+  checkSelectedVersion extensions
+  checkNoCookie extensions
+  let share ← Except.mapError ServerHandshakeError.malformed
+    (requireExtension extensions keyShareExtension "key_share")
+  pure share.data
+
 /-- The ServerHello key_share extension body: one `group ‖ uint16 key` entry.
 Split out so `parseServerHello` stays a flat `if`/`match` chain. -/
 private def parseServerKeyShare (data : ByteArray) :
-    Except String (NamedGroup × ByteArray) :=
+    Except ServerHandshakeError (NamedGroup × ByteArray) :=
   match ({ bytes := data } : Reader).readUInt16 with
-  | .error e => .error e
+  | .error e => .error (.malformed e)
   | .ok (groupId, kr) =>
     match NamedGroup.ofUInt16? groupId with
-    | none => .error s!"server selected unsupported key-share group {groupId}"
+    | none => .error (.illegalParameter s!"server selected unsupported key-share group {groupId}")
     | some selectedGroup =>
       match kr.readVector16 with
-      | .error e => .error e
+      | .error e => .error (.malformed e)
       | .ok (keyExchange, kr) =>
         match kr.requireEnd "ServerHello key_share" with
-        | .error e => .error e
+        | .error e => .error (.malformed e)
         | .ok () =>
           match checkKeyShareSize selectedGroup keyExchange with
-          | .error e => .error e
+          | .error e => .error (.malformed e)
           | .ok () => .ok (selectedGroup, keyExchange)
 
 /-- Parse a ServerHello. (Written as a pure `if`/`match` chain so the
@@ -717,150 +844,195 @@ ServerHello laws below can evaluate it.) `encodeServerHello_parse` proves this
 inverts `encodeServerHello` field by field, and
 `encodeHelloRetryRequest_parseServerHello` that it refuses a
 HelloRetryRequest. -/
-def parseServerHello (msg : Message) : Except String ServerHello :=
+def parseServerHelloDetailed (msg : Message) : Except ServerHandshakeError ServerHello :=
   if msg.msgType == serverHelloType then
     match ({ bytes := msg.body } : Reader).readUInt16 with
-    | .error e => .error e
+    | .error e => .error (.malformed e)
     | .ok (legacyVersion, r) =>
       if legacyVersion == legacyTls12Version then
         match r.take 32 with
-        | .error e => .error e
+        | .error e => .error (.malformed e)
         | .ok (random, r) =>
           if random == helloRetryRequestRandom then
-            .error "expected ServerHello, got HelloRetryRequest"
+            .error (.illegalParameter "expected ServerHello, got HelloRetryRequest")
           else
             match r.readVector8 with
-            | .error e => .error e
+            | .error e => .error (.malformed e)
             | .ok (sessionId, r) =>
               if sessionId.size > 32 then
-                .error s!"ServerHello legacy session id exceeds 32 bytes ({sessionId.size})"
+                .error (.malformed s!"ServerHello legacy session id exceeds 32 bytes ({sessionId.size})")
               else
                 match r.readUInt16 with
-                | .error e => .error e
+                | .error e => .error (.malformed e)
                 | .ok (cipherSuite, r) =>
                   match r.readUInt8 with
-                  | .error e => .error e
+                  | .error e => .error (.malformed e)
                   | .ok (compression, r) =>
                     if compression == 0 then
                       match r.readVector16 with
-                      | .error e => .error e
+                      | .error e => .error (.malformed e)
                       | .ok (extensionBytes, r) =>
                         match r.requireEnd "ServerHello" with
-                        | .error e => .error e
+                        | .error e => .error (.malformed e)
                         | .ok () =>
                           match parseExtensions extensionBytes with
-                          | .error e => .error e
+                          | .error e => .error (.malformed e)
                           | .ok extensions =>
-                            match requireExtension extensions
-                                supportedVersionsExtension "supported_versions" with
+                            match serverKeyShareData extensions with
                             | .error e => .error e
-                            | .ok versionExt =>
-                              if versionExt.data ==
-                                  appendUInt16 ByteArray.empty tls13Version then
-                                match requireExtension extensions keyShareExtension
-                                    "key_share" with
-                                | .error e => .error e
-                                | .ok keyExt =>
-                                  match parseServerKeyShare keyExt.data with
-                                  | .error e => .error e
-                                  | .ok (selectedGroup, keyExchange) =>
-                                    .ok { random, legacySessionIdEcho := sessionId,
-                                          cipherSuite, selectedGroup, keyExchange,
-                                          extensions, encoded := msg.encoded }
-                              else
-                                .error "server did not select TLS 1.3"
+                            | .ok keyData =>
+                              match parseServerKeyShare keyData with
+                              | .error e => .error e
+                              | .ok (selectedGroup, keyExchange) =>
+                                .ok { random, legacySessionIdEcho := sessionId,
+                                      cipherSuite, selectedGroup, keyExchange,
+                                      extensions, encoded := msg.encoded }
                     else
-                      .error s!"ServerHello selected non-null legacy compression {compression}"
+                      .error (.malformed
+                        s!"ServerHello selected non-null legacy compression {compression}")
       else
-        .error s!"ServerHello legacy_version must be 0x0303, got {legacyVersion}"
+        .error (.malformed s!"ServerHello legacy_version must be 0x0303, got {legacyVersion}")
   else
-    .error s!"expected ServerHello ({serverHelloType}), got handshake type {msg.msgType}"
+    .error (.unexpectedHandshake msg.msgType)
+
+def parseServerHello (msg : Message) : Except String ServerHello :=
+  Except.mapError ServerHandshakeError.render (parseServerHelloDetailed msg)
+
+theorem parseServerHello_of_detailed {msg : Message} {hello : ServerHello}
+    (h : parseServerHelloDetailed msg = .ok hello) :
+    parseServerHello msg = .ok hello := by
+  rw [parseServerHello, h]
+  rfl
 
 /-- The parsed wire fields of a HelloRetryRequest. An HRR uses the
 ServerHello handshake type and is distinguished by its fixed random. -/
 structure HelloRetryRequest where
   legacySessionIdEcho : ByteArray
   cipherSuite : UInt16
-  selectedGroup : NamedGroup
+  /-- Absent when the server requests only a cookie echo. -/
+  selectedGroup : Option NamedGroup
+  cookie : Option ByteArray := none
   extensions : Array Extension
   encoded : ByteArray
   deriving Inhabited, BEq
 
+/-- The HRR decoder shares its error categories with ServerHello. -/
+abbrev HelloRetryRequestError := ServerHandshakeError
+
+namespace HelloRetryRequestError
+export ServerHandshakeError (malformed illegalParameter unsupportedExtension unexpectedHandshake)
+end HelloRetryRequestError
+
 /-- The HelloRetryRequest key_share extension body: a bare selected group.
 Split out so `parseHelloRetryRequest` stays a flat `if`/`match` chain. -/
-private def parseHrrKeyShare (data : ByteArray) : Except String NamedGroup :=
+private def parseHrrKeyShare (data : ByteArray) : Except HelloRetryRequestError NamedGroup :=
   match ({ bytes := data } : Reader).readUInt16 with
-  | .error e => .error e
+  | .error e => .error (.malformed e)
   | .ok (groupId, kr) =>
     match kr.requireEnd "HelloRetryRequest key_share" with
-    | .error e => .error e
+    | .error e => .error (.malformed e)
     | .ok () =>
       match NamedGroup.ofUInt16? groupId with
-      | none => .error s!"HelloRetryRequest selected unsupported group {groupId}"
+      | none => .error (.illegalParameter s!"HelloRetryRequest selected unsupported group {groupId}")
       | some selectedGroup => .ok selectedGroup
+
+/-- RFC 9846 §4.3 distinguishes a recognized extension in the wrong
+message from an unknown extension the client never offered. -/
+private def checkHrrExtensions (extensions : Array Extension) :
+    Except ServerHandshakeError Unit :=
+  match extensions.find? (fun e => e.extensionType != supportedVersionsExtension &&
+      e.extensionType != keyShareExtension && e.extensionType != cookieExtension) with
+  | none => .ok ()
+  | some ext =>
+    if #[serverNameExtension, supportedGroupsExtension, signatureAlgorithmsExtension,
+        alpnExtension, paddingExtension, preSharedKeyExtension, earlyDataExtension,
+        pskKeyExchangeModesExtension].contains ext.extensionType then
+      .error (.illegalParameter s!"disallowed HelloRetryRequest extension {ext.extensionType}")
+    else
+      .error (.unsupportedExtension ext.extensionType)
+
+private def parseHrrExtensions (extensions : Array Extension) :
+    Except HelloRetryRequestError (Option NamedGroup × Option ByteArray) := do
+  checkHrrExtensions extensions
+  checkSelectedVersion extensions
+  let group ← parseOptionalExtension extensions keyShareExtension none
+    (fun data => some <$> parseHrrKeyShare data)
+  let cookie ← Except.mapError ServerHandshakeError.malformed
+    (parseOptionalExtension extensions cookieExtension none parseCookie)
+  unless group.isSome || cookie.isSome do
+    throw (.illegalParameter "HelloRetryRequest must request a change")
+  pure (group, cookie)
 
 /-- Parse a HelloRetryRequest. (Written as a pure `if`/`match` chain so the
 HelloRetryRequest laws below can evaluate it.) `encodeHelloRetryRequest_parse`
 proves this inverts `encodeHelloRetryRequest` field by field, and
 `encodeServerHello_parseHelloRetryRequest` that it refuses a ServerHello. -/
-def parseHelloRetryRequest (msg : Message) : Except String HelloRetryRequest :=
+def parseHelloRetryRequestDetailed (msg : Message) : Except HelloRetryRequestError HelloRetryRequest :=
   if msg.msgType == serverHelloType then
     match ({ bytes := msg.body } : Reader).readUInt16 with
-    | .error e => .error e
+    | .error e => .error (.malformed e)
     | .ok (legacyVersion, r) =>
       if legacyVersion == legacyTls12Version then
         match r.take 32 with
-        | .error e => .error e
+        | .error e => .error (.malformed e)
         | .ok (random, r) =>
           if random == helloRetryRequestRandom then
             match r.readVector8 with
-            | .error e => .error e
+            | .error e => .error (.malformed e)
             | .ok (sessionId, r) =>
               if sessionId.size > 32 then
-                .error s!"HelloRetryRequest legacy session id exceeds 32 bytes ({sessionId.size})"
+                .error (.illegalParameter
+                  s!"HelloRetryRequest legacy session id exceeds 32 bytes ({sessionId.size})")
               else
                 match r.readUInt16 with
-                | .error e => .error e
+                | .error e => .error (.malformed e)
                 | .ok (cipherSuite, r) =>
                   match r.readUInt8 with
-                  | .error e => .error e
+                  | .error e => .error (.malformed e)
                   | .ok (compression, r) =>
                     if compression == 0 then
                       match r.readVector16 with
-                      | .error e => .error e
+                      | .error e => .error (.malformed e)
                       | .ok (extensionBytes, r) =>
                         match r.requireEnd "HelloRetryRequest" with
-                        | .error e => .error e
+                        | .error e => .error (.malformed e)
                         | .ok () =>
                           match parseExtensions extensionBytes with
-                          | .error e => .error e
+                          | .error e => .error (.malformed e)
                           | .ok extensions =>
-                            match requireExtension extensions
-                                supportedVersionsExtension "supported_versions" with
+                            match parseHrrExtensions extensions with
                             | .error e => .error e
-                            | .ok versionExt =>
-                              if versionExt.data ==
-                                  appendUInt16 ByteArray.empty tls13Version then
-                                match requireExtension extensions keyShareExtension
-                                    "key_share" with
-                                | .error e => .error e
-                                | .ok keyExt =>
-                                  match parseHrrKeyShare keyExt.data with
-                                  | .error e => .error e
-                                  | .ok selectedGroup =>
-                                    .ok { legacySessionIdEcho := sessionId, cipherSuite,
-                                          selectedGroup, extensions,
-                                          encoded := msg.encoded }
-                              else
-                                .error "HelloRetryRequest did not select TLS 1.3"
+                            | .ok (selectedGroup, cookie) =>
+                              .ok { legacySessionIdEcho := sessionId, cipherSuite,
+                                    selectedGroup, cookie, extensions, encoded := msg.encoded }
                     else
-                      .error s!"HelloRetryRequest selected non-null legacy compression {compression}"
+                      .error (.illegalParameter
+                        s!"HelloRetryRequest selected non-null legacy compression {compression}")
           else
-            .error "ServerHello random is not the HelloRetryRequest sentinel"
+            .error (.illegalParameter "ServerHello random is not the HelloRetryRequest sentinel")
       else
-        .error s!"HelloRetryRequest legacy_version must be 0x0303, got {legacyVersion}"
+        .error (.illegalParameter s!"HelloRetryRequest legacy_version must be 0x0303, got {legacyVersion}")
   else
-    .error s!"expected HelloRetryRequest ({serverHelloType}), got handshake type {msg.msgType}"
+    .error (.unexpectedHandshake msg.msgType)
+
+/-- String-error interface shared with the other wire codecs. -/
+def parseHelloRetryRequest (msg : Message) : Except String HelloRetryRequest :=
+  Except.mapError ServerHandshakeError.render (parseHelloRetryRequestDetailed msg)
+
+theorem parseHelloRetryRequest_of_detailed {msg : Message} {hrr : HelloRetryRequest}
+    (h : parseHelloRetryRequestDetailed msg = .ok hrr) :
+    parseHelloRetryRequest msg = .ok hrr := by
+  unfold parseHelloRetryRequest
+  rw [h]
+  rfl
+
+theorem parseHelloRetryRequest_encoded {msg : Message} {hrr : HelloRetryRequest}
+    (h : parseHelloRetryRequest msg = .ok hrr) : hrr.encoded = msg.encoded := by
+  unfold parseHelloRetryRequest Except.mapError parseHelloRetryRequestDetailed at h
+  repeat' first | split at h | cases h
+  rename_i parsed
+  repeat' first | split at parsed | cases parsed
+  rfl
 
 structure EncryptedExtensions where
   extensions : Array Extension
@@ -869,19 +1041,32 @@ structure EncryptedExtensions where
 
 /-- Parse EncryptedExtensions. (Written as a pure `if`/`match` chain so
 `encodeEncryptedExtensions_parse_none`/`_some` below can evaluate it.) -/
-def parseEncryptedExtensions (msg : Message) : Except String EncryptedExtensions :=
+def parseEncryptedExtensionsDetailed (msg : Message) :
+    Except ServerHandshakeError EncryptedExtensions :=
   if msg.msgType == encryptedExtensionsType then
     match ({ bytes := msg.body } : Reader).readVector16 with
-    | .error e => .error e
+    | .error e => .error (.malformed e)
     | .ok (extensionBytes, r) =>
       match r.requireEnd "EncryptedExtensions" with
-      | .error e => .error e
+      | .error e => .error (.malformed e)
       | .ok () =>
         match parseExtensions extensionBytes with
-        | .error e => .error e
-        | .ok extensions => .ok { extensions, encoded := msg.encoded }
+        | .error e => .error (.malformed e)
+        | .ok extensions =>
+          match checkNoCookie extensions with
+          | .error e => .error e
+          | .ok () => .ok { extensions, encoded := msg.encoded }
   else
-    .error s!"expected EncryptedExtensions ({encryptedExtensionsType}), got {msg.msgType}"
+    .error (.unexpectedHandshake msg.msgType)
+
+def parseEncryptedExtensions (msg : Message) : Except String EncryptedExtensions :=
+  Except.mapError ServerHandshakeError.render (parseEncryptedExtensionsDetailed msg)
+
+theorem parseEncryptedExtensions_of_detailed {msg : Message} {ee : EncryptedExtensions}
+    (h : parseEncryptedExtensionsDetailed msg = .ok ee) :
+    parseEncryptedExtensions msg = .ok ee := by
+  rw [parseEncryptedExtensions, h]
+  rfl
 
 /-- The single ALPN protocol a server selected (from EncryptedExtensions), if any. -/
 def selectedAlpnProtocol (ee : EncryptedExtensions) : Except String (Option String) := do
@@ -1223,6 +1408,8 @@ structure ClientHello where
   extensions : Array Extension
   offersTls13 : Bool
   encoded : ByteArray
+  /-- The cookie payload, excluding its uint16 vector length. -/
+  cookie : Option ByteArray := none
   deriving Inhabited
 
 /-- One step of uint16-vector parsing. Explicit well-founded recursion over
@@ -1364,19 +1551,10 @@ def clientSignatureAlgorithmsExtension (algorithms : List UInt16) : Extension :=
         (UInt16.ofNat (uint16ListBytes algorithms).size) ++
       uint16ListBytes algorithms }
 
-/-- Whether `subset` occurs as a subsequence of `superset`. Explicit structural
-recursion (not the nested `while` scan it replaces) so the ClientHello laws
-below can evaluate it. -/
-@[expose] def isOrderedSubsetLoop : List UInt16 → List UInt16 → Bool
-  | [], _ => true
-  | _ :: _, [] => false
-  | v :: vs, s :: ss =>
-      if s == v then isOrderedSubsetLoop vs ss else isOrderedSubsetLoop (v :: vs) ss
-
-/-- The key_share groups must occur in supported_groups order. Public because
-the ClientHello inversion law below takes it as a hypothesis. -/
-@[expose] def isOrderedSubset (subset superset : Array UInt16) : Bool :=
-  isOrderedSubsetLoop subset.toList superset.toList
+/-- The cookie echoed in a second ClientHello, including its vector length. -/
+def clientCookieExtension (cookie : ByteArray) : Extension :=
+  { extensionType := cookieExtension,
+    data := appendUInt16 .empty cookie.size.toUInt16 ++ cookie }
 
 /-- One step of SNI server_name_list parsing: read `name_type ‖ uint16 name`
 until the cursor is exhausted. Unknown name types are structurally
@@ -1579,14 +1757,6 @@ private def parseClientAlpn (data : ByteArray) : Except String (Array String) :=
     | .error e => .error e
     | .ok () => parseAlpnProtocolList list
 
-/-- Look up an optional extension and parse its body, defaulting when absent. -/
-private def parseOptionalExtension {α : Type} (extensions : Array Extension)
-    (extensionType : UInt16) (dflt : α) (parse : ByteArray → Except String α) :
-    Except String α :=
-  match findExtension? extensions extensionType with
-  | none => .ok dflt
-  | some ext => parse ext.data
-
 /-- Parse a ClientHello for the server flow. Extracts the fields the server needs
 to select a key-exchange group, verify TLS 1.3 support, and negotiate ALPN/SNI.
 (Written as a pure `if`/`match` chain so the ClientHello laws below can evaluate
@@ -1596,8 +1766,8 @@ and the whole extension list come back verbatim and in order, whatever the
 values are and wherever the interpreted extensions sit in the list
 (`parseClientHello_clientHelloBody_opaque` is the special case of a ClientHello
 whose extensions are all uninterpreted, `parseClientHello_clientHelloBody` the
-one where the interpreted ones come last, and
-`parseClientHello_clientHelloBody_psk` the resumption shape).
+one where the interpreted ones come last, `parseClientHello_clientHelloBody_cookie`
+the cookie echo and `parseClientHello_clientHelloBody_psk` the resumption shape).
 `parseClientHello_canonical` proves the converse direction: a ClientHello this
 accepts re-encodes to exactly the body it was parsed from. -/
 def parseClientHello (msg : Message) : Except String ClientHello :=
@@ -1661,19 +1831,23 @@ def parseClientHello (msg : Message) : Except String ClientHello :=
                                         parseClientAlpn with
                                     | .error e => .error e
                                     | .ok alpnProtocols =>
-                                      .ok {
-                                        legacyVersion, random,
-                                        legacySessionId := sessionId,
-                                        cipherSuites,
-                                        supportedVersionIds,
-                                        supportedGroupIds, supportedGroups,
-                                        keyShareGroupIds, keyShares,
-                                        signatureAlgorithms, serverName,
-                                        alpnProtocols, extensions,
-                                        offersTls13 :=
-                                          supportedVersionIds.contains
-                                            tls13Version,
-                                        encoded := msg.encoded }
+                                      match parseOptionalExtension extensions
+                                          cookieExtension none parseCookie with
+                                      | .error e => .error e
+                                      | .ok cookie =>
+                                        .ok {
+                                          legacyVersion, random,
+                                          legacySessionId := sessionId,
+                                          cipherSuites,
+                                          supportedVersionIds,
+                                          supportedGroupIds, supportedGroups,
+                                          keyShareGroupIds, keyShares,
+                                          signatureAlgorithms, serverName,
+                                          alpnProtocols, cookie, extensions,
+                                          offersTls13 :=
+                                            supportedVersionIds.contains
+                                              tls13Version,
+                                          encoded := msg.encoded }
                     else
                       .error "ClientHello legacy_compression_methods must contain exactly null compression"
           else
@@ -1717,18 +1891,33 @@ def encodeServerHelloPsk (random legacySessionIdEcho : ByteArray)
   let encoded ← encodeVector16 (extensions ++ selected)
   frame serverHelloType (original.body.extract 0 offset ++ encoded)
 
-/-- Build an RFC 8446 HelloRetryRequest selecting TLS 1.3, a cipher suite, and
-the group for which the client must provide a fresh key share. -/
+/-- Exact extension order emitted by the retry encoder. -/
+def helloRetryRequestExtensions (group : Option NamedGroup) (cookie : Option ByteArray) :
+    List Extension :=
+  [⟨supportedVersionsExtension, appendUInt16 .empty tls13Version⟩] ++
+    group.toList.map (fun g => ⟨keyShareExtension, appendUInt16 .empty g.toUInt16⟩) ++
+    cookie.toList.map (fun c => ⟨cookieExtension, appendUInt16 .empty c.size.toUInt16 ++ c⟩)
+
+private def checkRetryRequest (group : Option NamedGroup) (cookie : Option ByteArray) :
+    Except String Unit :=
+  if group.isSome || cookie.isSome then
+    match cookie with
+    | some c =>
+      if c.isEmpty || c.size > 65535 then
+        .error "cookie must be between 1 and 65535 bytes"
+      else .ok ()
+    | none => .ok ()
+  else .error "HelloRetryRequest must request a change"
+
+/-- Request a new key share, a cookie echo, or both. The outer vector length
+also bounds each individual extension, including the cookie length prefix. -/
 def encodeHelloRetryRequest (legacySessionIdEcho : ByteArray)
-    (group : NamedGroup)
-    (cipherSuite : UInt16 := tlsChaCha20Poly1305Sha256) : Except String Message := do
+    (group : Option NamedGroup) (cipherSuite : UInt16 := tlsChaCha20Poly1305Sha256)
+    (cookie : Option ByteArray := none) : Except String Message := do
   if legacySessionIdEcho.size > 32 then
     throw s!"legacy session id echo exceeds 32 bytes ({legacySessionIdEcho.size})"
-  let supportedVersion ←
-    encodeExtension supportedVersionsExtension (appendUInt16 ByteArray.empty tls13Version)
-  let keyShare ←
-    encodeExtension keyShareExtension (appendUInt16 ByteArray.empty group.toUInt16)
-  let extensions := supportedVersion ++ keyShare
+  checkRetryRequest group cookie
+  let extensions := extensionsBytes (helloRetryRequestExtensions group cookie)
   let mut body := appendUInt16 ByteArray.empty legacyTls12Version
   body := body ++ helloRetryRequestRandom
   body := body ++ (← encodeVector8 legacySessionIdEcho)
@@ -2229,6 +2418,7 @@ private theorem encodeClientHello_frame {cfg : ClientHelloConfig}
           obtain ⟨_, _, h⟩ := bind_ok_ex h
           obtain ⟨_, _, h⟩ := bind_ok_ex h
           obtain ⟨_, _, h⟩ := bind_ok_ex h
+          obtain ⟨_, _, h⟩ := bind_ok_ex h
           exact ⟨_, h⟩
     · obtain ⟨_, hu, _⟩ := bind_ok_ex h
       cases hu
@@ -2257,8 +2447,8 @@ private theorem encodeServerHello_frame {random legacySessionIdEcho : ByteArray}
     cases hu
 
 private theorem encodeHelloRetryRequest_frame {legacySessionIdEcho : ByteArray}
-    {group : NamedGroup} {cipherSuite : UInt16} {msg : Message}
-    (h : encodeHelloRetryRequest legacySessionIdEcho group cipherSuite
+    {group : Option NamedGroup} {cipherSuite : UInt16} {cookie : Option ByteArray} {msg : Message}
+    (h : encodeHelloRetryRequest legacySessionIdEcho group cipherSuite cookie
       = .ok msg) :
     ∃ body, frame serverHelloType body = .ok msg := by
   unfold encodeHelloRetryRequest at h
@@ -2266,7 +2456,6 @@ private theorem encodeHelloRetryRequest_frame {legacySessionIdEcho : ByteArray}
   · obtain ⟨_, hu, _⟩ := bind_ok_ex h
     cases hu
   · obtain ⟨_, _, h⟩ := bind_ok_ex h
-    obtain ⟨_, _, h⟩ := bind_ok_ex h
     obtain ⟨_, _, h⟩ := bind_ok_ex h
     obtain ⟨_, _, h⟩ := bind_ok_ex h
     obtain ⟨_, _, h⟩ := bind_ok_ex h
@@ -2302,16 +2491,16 @@ theorem encodeServerHello_decode {random legacySessionIdEcho : ByteArray}
 
 /-- HelloRetryRequest wire roundtrip with residual. -/
 theorem encodeHelloRetryRequest_decodeOne {legacySessionIdEcho : ByteArray}
-    {group : NamedGroup} {cipherSuite : UInt16} {msg : Message}
-    (h : encodeHelloRetryRequest legacySessionIdEcho group cipherSuite
+    {group : Option NamedGroup} {cipherSuite : UInt16} {cookie : Option ByteArray} {msg : Message}
+    (h : encodeHelloRetryRequest legacySessionIdEcho group cipherSuite cookie
       = .ok msg) (rest : ByteArray) :
     decodeOne (msg.encoded ++ rest) = .ok (msg, rest) :=
   (encodeHelloRetryRequest_frame h).elim fun _ hf => decodeOne_frame hf rest
 
 /-- HelloRetryRequest exact wire roundtrip. -/
 theorem encodeHelloRetryRequest_decode {legacySessionIdEcho : ByteArray}
-    {group : NamedGroup} {cipherSuite : UInt16} {msg : Message}
-    (h : encodeHelloRetryRequest legacySessionIdEcho group cipherSuite
+    {group : Option NamedGroup} {cipherSuite : UInt16} {cookie : Option ByteArray} {msg : Message}
+    (h : encodeHelloRetryRequest legacySessionIdEcho group cipherSuite cookie
       = .ok msg) : decode msg.encoded = .ok msg :=
   (encodeHelloRetryRequest_frame h).elim fun _ hf => decode_frame hf
 
@@ -3301,10 +3490,12 @@ private theorem parseEncryptedExtensions_of_body {msg : Message}
     (hsz : (extensionsBytes l).size < 2 ^ 16)
     (hesz : ∀ e ∈ l, e.data.size < 2 ^ 16)
     (hdist :
-      l.Pairwise (fun a b => (a.extensionType == b.extensionType) = false)) :
+      l.Pairwise (fun a b => (a.extensionType == b.extensionType) = false))
+    (noCookie : checkNoCookie l.toArray = .ok ()) :
     parseEncryptedExtensions msg =
       .ok { extensions := l.toArray, encoded := msg.encoded } := by
-  unfold parseEncryptedExtensions
+  apply parseEncryptedExtensions_of_detailed
+  unfold parseEncryptedExtensionsDetailed
   rw [hty, if_pos (show (encryptedExtensionsType == encryptedExtensionsType) = true
     from rfl), hbody]
   rw [readVector16_body hsz]
@@ -3312,7 +3503,7 @@ private theorem parseEncryptedExtensions_of_body {msg : Message}
     (UInt16.ofNat (extensionsBytes l).size) ++ extensionsBytes l)
     (off := 2 + (extensionsBytes l).size) (context := "EncryptedExtensions")
     (by rw [ByteArray.size_append]; rfl)]
-  simp only [parseExtensions_extensionsBytes l hesz hdist]
+  simp only [parseExtensions_extensionsBytes l hesz hdist, noCookie]
 
 /-- **Parse inverts encode for EncryptedExtensions** with no ALPN selection:
 the message carries an empty extension list. -/
@@ -3326,7 +3517,7 @@ theorem encodeEncryptedExtensions_parse_none {msg : Message}
   obtain ⟨hszlt, hVeq⟩ := encodeVector16_ok hV
   obtain ⟨hlt, hmsg⟩ := frame_spec h
   exact parseEncryptedExtensions_of_body (l := [])
-    (by rw [hmsg]) (by rw [hmsg]; exact hVeq) hszlt (by simp) List.Pairwise.nil
+    (by rw [hmsg]) (by rw [hmsg]; exact hVeq) hszlt (by simp) List.Pairwise.nil rfl
 
 /-- **Parse inverts encode for EncryptedExtensions** with an ALPN selection:
 the message carries exactly one extension, the ALPN one. -/
@@ -3361,7 +3552,7 @@ theorem encodeEncryptedExtensions_parse_some {protocol : String} {msg : Message}
     (l := [{ extensionType := alpnExtension, data := D }])
     (by rw [hmsg]) (by rw [hmsg, hbytes]; exact hVeq) (by rw [hbytes]; exact hszlt)
     (by intro e he; rw [List.mem_singleton] at he; subst he; exact hDsz)
-    (List.pairwise_singleton ..)
+    (List.pairwise_singleton ..) rfl
 
 /-! ### HelloRetryRequest discrimination
 
@@ -3385,8 +3576,8 @@ private theorem serverHelloRandom {R T : ByteArray} (hR : R.size = 32) :
 
 /-- A HelloRetryRequest body starts with `legacy_version ‖ sentinel random`. -/
 private theorem encodeHelloRetryRequest_body {legacySessionIdEcho : ByteArray}
-    {group : NamedGroup} {cipherSuite : UInt16} {msg : Message}
-    (h : encodeHelloRetryRequest legacySessionIdEcho group cipherSuite = .ok msg) :
+    {group : Option NamedGroup} {cipherSuite : UInt16} {cookie : Option ByteArray} {msg : Message}
+    (h : encodeHelloRetryRequest legacySessionIdEcho group cipherSuite cookie = .ok msg) :
     msg.msgType = serverHelloType ∧
     ∃ T, msg.body = appendUInt16 ByteArray.empty legacyTls12Version ++
       (helloRetryRequestRandom ++ T) := by
@@ -3394,7 +3585,6 @@ private theorem encodeHelloRetryRequest_body {legacySessionIdEcho : ByteArray}
   obtain ⟨hc, h⟩ | ⟨hc, h⟩ := ite_ok_cases h
   · obtain ⟨_, hu, _⟩ := bind_ok_ex h
     cases hu
-  obtain ⟨_, _, h⟩ := bind_ok_ex h
   obtain ⟨_, _, h⟩ := bind_ok_ex h
   obtain ⟨_, _, h⟩ := bind_ok_ex h
   obtain ⟨_, _, h⟩ := bind_ok_ex h
@@ -3434,8 +3624,8 @@ private theorem encodeServerHello_body {random legacySessionIdEcho : ByteArray}
 /-- **HRR discrimination**: an encoded HelloRetryRequest is recognised by the
 sentinel random. -/
 theorem encodeHelloRetryRequest_isHelloRetryRequest {legacySessionIdEcho : ByteArray}
-    {group : NamedGroup} {cipherSuite : UInt16} {msg : Message}
-    (h : encodeHelloRetryRequest legacySessionIdEcho group cipherSuite = .ok msg) :
+    {group : Option NamedGroup} {cipherSuite : UInt16} {cookie : Option ByteArray} {msg : Message}
+    (h : encodeHelloRetryRequest legacySessionIdEcho group cipherSuite cookie = .ok msg) :
     isHelloRetryRequest msg = true := by
   obtain ⟨hty, T, hbody⟩ := encodeHelloRetryRequest_body h
   have hsize : 34 ≤ msg.body.size := by
@@ -3468,11 +3658,11 @@ theorem encodeServerHello_not_isHelloRetryRequest {random legacySessionIdEcho : 
 /-- **HRR discrimination**: the ServerHello parser refuses a HelloRetryRequest
 rather than mis-parsing it. -/
 theorem encodeHelloRetryRequest_parseServerHello {legacySessionIdEcho : ByteArray}
-    {group : NamedGroup} {cipherSuite : UInt16} {msg : Message}
-    (h : encodeHelloRetryRequest legacySessionIdEcho group cipherSuite = .ok msg) :
+    {group : Option NamedGroup} {cipherSuite : UInt16} {cookie : Option ByteArray} {msg : Message}
+    (h : encodeHelloRetryRequest legacySessionIdEcho group cipherSuite cookie = .ok msg) :
     parseServerHello msg = .error "expected ServerHello, got HelloRetryRequest" := by
   obtain ⟨hty, T, hbody⟩ := encodeHelloRetryRequest_body h
-  unfold parseServerHello
+  unfold parseServerHello parseServerHelloDetailed
   rw [hty, if_pos (show (serverHelloType == serverHelloType) = true from rfl)]
   simp only [readUInt16_at' (W := msg.body) (off := 0) (v := legacyTls12Version)
     (P := ByteArray.empty) (S := helloRetryRequestRandom ++ T)
@@ -3482,6 +3672,7 @@ theorem encodeHelloRetryRequest_parseServerHello {legacySessionIdEcho : ByteArra
     (P := appendUInt16 ByteArray.empty legacyTls12Version)
     (X := helloRetryRequestRandom) (S := T) hbody rfl rfl]
   rw [if_pos (beq_self helloRetryRequestRandom)]
+  rfl
 
 /-- **HRR discrimination**: the HelloRetryRequest parser refuses a ServerHello
 whose random is not the sentinel. -/
@@ -3494,7 +3685,7 @@ theorem encodeServerHello_parseHelloRetryRequest {random legacySessionIdEcho : B
     parseHelloRetryRequest msg =
       .error "ServerHello random is not the HelloRetryRequest sentinel" := by
   obtain ⟨hty, hR, T, hbody⟩ := encodeServerHello_body h
-  unfold parseHelloRetryRequest
+  unfold parseHelloRetryRequest parseHelloRetryRequestDetailed
   rw [hty, if_pos (show (serverHelloType == serverHelloType) = true from rfl)]
   simp only [readUInt16_at' (W := msg.body) (off := 0) (v := legacyTls12Version)
     (P := ByteArray.empty) (S := random ++ T)
@@ -3504,6 +3695,7 @@ theorem encodeServerHello_parseHelloRetryRequest {random legacySessionIdEcho : B
     (P := appendUInt16 ByteArray.empty legacyTls12Version)
     (X := random) (S := T) hbody rfl hR]
   rw [if_neg (by rw [hrand]; exact Bool.false_ne_true)]
+  rfl
 
 /-! ### Certificate -/
 
@@ -4367,7 +4559,7 @@ theorem parseUInt16List_injective {E₁ E₂ : ByteArray} {vs : Array UInt16}
 
 /-! ### ClientHello -/
 
-private theorem except_bind_ok {α β : Type} (a : α) (f : α → Except String β) :
+private theorem except_bind_ok {α β ε : Type} (a : α) (f : α → Except ε β) :
     (Except.ok a >>= f) = f a := rfl
 
 private theorem except_pure_bind {α β : Type} (a : α) (f : α → Except String β) :
@@ -4445,7 +4637,8 @@ theorem parseClientHello_clientHelloBody_opaque {msg : Message}
       (e.extensionType == keyShareExtension) = false ∧
       (e.extensionType == signatureAlgorithmsExtension) = false ∧
       (e.extensionType == serverNameExtension) = false ∧
-      (e.extensionType == alpnExtension) = false) :
+      (e.extensionType == alpnExtension) = false ∧
+      (e.extensionType == cookieExtension) = false) :
     parseClientHello msg = .ok
       { random := random, legacySessionId := legacySessionId,
         cipherSuites := cipherSuites.toArray,
@@ -4582,7 +4775,9 @@ theorem parseClientHello_clientHelloBody_opaque {msg : Message}
     parseOptionalExtension_none
       (hf serverNameExtension (fun e he => (hopaque e he).2.2.2.2.2.1)),
     parseOptionalExtension_none
-      (hf alpnExtension (fun e he => (hopaque e he).2.2.2.2.2.2)),
+      (hf alpnExtension (fun e he => (hopaque e he).2.2.2.2.2.2.1)),
+    parseOptionalExtension_none
+      (hf cookieExtension (fun e he => (hopaque e he).2.2.2.2.2.2.2)),
     hf supportedGroupsExtension (fun e he => (hopaque e he).2.2.1),
     Option.isSome_none, Bool.false_and]
   rw [show ((#[] : Array UInt16).contains tls13Version) = false from by simp]
@@ -5009,14 +5204,13 @@ private theorem findExtension?_of_mem {l : List Extension} {e : Extension}
 
 
 
-/-- The workhorse behind the ClientHello preservation laws: it takes the
-`pre_shared_key` precondition as an abstract hypothesis, so both the
-PSK-free (`parseClientHello_clientHelloBody_mem`) and the PSK-offering
-(`parseClientHello_clientHelloBody_psk`) statements share this proof. -/
+/-- The ClientHello preservation laws share the framing and offer proofs.
+Each law supplies the PSK check and cookie parse for its extension list. -/
 private theorem parseClientHello_clientHelloBody_core {msg : Message} {legacyVersion : UInt16}
     {random legacySessionId : ByteArray} {cipherSuites : List UInt16}
     {versions groups algorithms : List UInt16}
     {shares : List (UInt16 × ByteArray)} {extensions : List Extension}
+    {cookie : Option ByteArray}
     (hty : msg.msgType = clientHelloType)
     (hbody : msg.body =
       clientHelloBody random legacySessionId cipherSuites extensions legacyVersion)
@@ -5036,6 +5230,8 @@ private theorem parseClientHello_clientHelloBody_core {msg : Message} {legacyVer
     (hnone : ∀ e ∈ extensions,
       (e.extensionType == serverNameExtension) = false ∧
       (e.extensionType == alpnExtension) = false)
+    (hCookie : parseOptionalExtension extensions.toArray cookieExtension none parseCookie =
+      .ok cookie)
     (hv8 : (uint16ListBytes versions).size < 2 ^ 8) (hvne : versions ≠ [])
     (hg16 : (uint16ListBytes groups).size < 2 ^ 16) (hgne : groups ≠ [])
     (hk16 : (keyShareEntriesBytes shares).size < 2 ^ 16)
@@ -5054,7 +5250,7 @@ private theorem parseClientHello_clientHelloBody_core {msg : Message} {legacyVer
         keyShareGroupIds := (shares.map Prod.fst).toArray,
         keyShares := knownKeyShares shares,
         signatureAlgorithms := algorithms.toArray,
-        serverName := none, alpnProtocols := #[],
+        serverName := none, alpnProtocols := #[], cookie := cookie,
         extensions := extensions.toArray,
         offersTls13 := versions.toArray.contains tls13Version,
         encoded := msg.encoded } := by
@@ -5197,6 +5393,7 @@ private theorem parseClientHello_clientHelloBody_core {msg : Message} {legacyVer
     parseOptionalExtension_some hSA,
     parseClientSignatureAlgorithms_body ha16 hane,
     parseOptionalExtension_none hSN, parseOptionalExtension_none hAL,
+    hCookie,
     hSG, Option.isSome_some, Bool.true_and, horder, Bool.not_true]
 
 /-- **ClientHello preservation (GREASE tolerance)**: a ClientHello whose
@@ -5238,7 +5435,8 @@ theorem parseClientHello_clientHelloBody_mem {msg : Message}
     (hnone : ∀ e ∈ extensions,
       (e.extensionType == preSharedKeyExtension) = false ∧
       (e.extensionType == serverNameExtension) = false ∧
-      (e.extensionType == alpnExtension) = false)
+      (e.extensionType == alpnExtension) = false ∧
+      (e.extensionType == cookieExtension) = false)
     (hv8 : (uint16ListBytes versions).size < 2 ^ 8) (hvne : versions ≠ [])
     (hg16 : (uint16ListBytes groups).size < 2 ^ 16) (hgne : groups ≠ [])
     (hk16 : (keyShareEntriesBytes shares).size < 2 ^ 16)
@@ -5264,7 +5462,8 @@ theorem parseClientHello_clientHelloBody_mem {msg : Message}
   parseClientHello_clientHelloBody_core hty hbody hR hsid hsid32 hcs hcsne hE
     hesz hedist hSVmem hSGmem hKSmem hSAmem
     (checkClientPsk_none (findExtension?_eq_none (fun e he => (hnone e he).1)))
-    (fun e he => ⟨(hnone e he).2.1, (hnone e he).2.2⟩)
+    (fun e he => ⟨(hnone e he).2.1, (hnone e he).2.2.1⟩)
+    (parseOptionalExtension_none (findExtension?_eq_none (fun e he => (hnone e he).2.2.2)))
     hv8 hvne hg16 hgne hk16 hksz hkne hkdist ha16 hane horder
 
 /-- The interpreted ClientHello body roundtrip for every UInt16 legacy version.
@@ -5293,7 +5492,8 @@ theorem parseClientHello_clientHelloBody_version {msg : Message}
     (hnone : ∀ e ∈ extensions,
       (e.extensionType == preSharedKeyExtension) = false ∧
       (e.extensionType == serverNameExtension) = false ∧
-      (e.extensionType == alpnExtension) = false)
+      (e.extensionType == alpnExtension) = false ∧
+      (e.extensionType == cookieExtension) = false)
     (hv8 : (uint16ListBytes versions).size < 2 ^ 8) (hvne : versions ≠ [])
     (hg16 : (uint16ListBytes groups).size < 2 ^ 16) (hgne : groups ≠ [])
     (hk16 : (keyShareEntriesBytes shares).size < 2 ^ 16)
@@ -5319,8 +5519,83 @@ theorem parseClientHello_clientHelloBody_version {msg : Message}
   parseClientHello_clientHelloBody_core hty hbody hR hsid hsid32 hcs hcsne hE
     hesz hedist hSVmem hSGmem hKSmem hSAmem
     (checkClientPsk_none (findExtension?_eq_none (fun e he => (hnone e he).1)))
-    (fun e he => ⟨(hnone e he).2.1, (hnone e he).2.2⟩)
+    (fun e he => ⟨(hnone e he).2.1, (hnone e he).2.2.1⟩)
+    (parseOptionalExtension_none (findExtension?_eq_none (fun e he => (hnone e he).2.2.2)))
     hv8 hvne hg16 hgne hk16 hksz hkne hkdist ha16 hane horder
+
+private theorem parseCookie_eq {c : ByteArray} (hsz : c.size < 2 ^ 16)
+    (hne : c.isEmpty = false) :
+    parseCookie (appendUInt16 .empty (UInt16.ofNat c.size) ++ c) = .ok (some c) := by
+  unfold parseCookie
+  simp only [readVector16_body' hsz,
+    requireEnd_eval (b := appendUInt16 .empty (UInt16.ofNat c.size) ++ c)
+      (off := 0 + 2 + c.size) (context := "cookie") (by rw [ByteArray.size_append]; rfl),
+    hne, Bool.false_eq_true, ↓reduceIte]
+
+/-- In a second ClientHello, a nonempty cookie is recovered byte for byte
+wherever its extension appears. The extension data bound includes the two
+bytes of the cookie length, so the inner vector length also fits. -/
+theorem parseClientHello_clientHelloBody_cookie {msg : Message}
+    {legacyVersion : UInt16}
+    {random legacySessionId : ByteArray} {cipherSuites : List UInt16}
+    {versions groups algorithms : List UInt16}
+    {shares : List (UInt16 × ByteArray)} {extensions : List Extension}
+    {cookie : ByteArray}
+    (hty : msg.msgType = clientHelloType)
+    (hbody : msg.body =
+      clientHelloBody random legacySessionId cipherSuites extensions legacyVersion)
+    (hR : random.size = 32) (hsid : legacySessionId.size < 2 ^ 8)
+    (hsid32 : legacySessionId.size ≤ 32)
+    (hcs : (uint16ListBytes cipherSuites).size < 2 ^ 16)
+    (hcsne : cipherSuites ≠ [])
+    (hE : (extensionsBytes extensions).size < 2 ^ 16)
+    (hesz : ∀ e ∈ extensions, e.data.size < 2 ^ 16)
+    (hedist : extensions.Pairwise
+      (fun a b => (a.extensionType == b.extensionType) = false))
+    (hSVmem : clientSupportedVersionsExtension versions ∈ extensions)
+    (hSGmem : clientSupportedGroupsExtension groups ∈ extensions)
+    (hKSmem : clientKeyShareExtension shares ∈ extensions)
+    (hSAmem : clientSignatureAlgorithmsExtension algorithms ∈ extensions)
+    (hCookieMem : clientCookieExtension cookie ∈ extensions)
+    (hCookieNe : 1 ≤ cookie.size)
+    (hnone : ∀ e ∈ extensions,
+      (e.extensionType == preSharedKeyExtension) = false ∧
+      (e.extensionType == serverNameExtension) = false ∧
+      (e.extensionType == alpnExtension) = false)
+    (hv8 : (uint16ListBytes versions).size < 2 ^ 8) (hvne : versions ≠ [])
+    (hg16 : (uint16ListBytes groups).size < 2 ^ 16) (hgne : groups ≠ [])
+    (hk16 : (keyShareEntriesBytes shares).size < 2 ^ 16)
+    (hksz : ∀ e ∈ shares, e.2.size < 2 ^ 16)
+    (hkne : ∀ e ∈ shares, e.2.isEmpty = false)
+    (hkdist : shares.Pairwise (fun a b => (a.1 == b.1) = false))
+    (ha16 : (uint16ListBytes algorithms).size < 2 ^ 16) (hane : algorithms ≠ [])
+    (horder :
+      isOrderedSubset (shares.map Prod.fst).toArray groups.toArray = true) :
+    parseClientHello msg = .ok
+      { legacyVersion := legacyVersion, random := random, legacySessionId := legacySessionId,
+        cipherSuites := cipherSuites.toArray,
+        supportedVersionIds := versions.toArray,
+        supportedGroupIds := groups.toArray,
+        supportedGroups := knownGroups groups,
+        keyShareGroupIds := (shares.map Prod.fst).toArray,
+        keyShares := knownKeyShares shares,
+        signatureAlgorithms := algorithms.toArray,
+        serverName := none, alpnProtocols := #[], cookie := some cookie,
+        extensions := extensions.toArray,
+        offersTls13 := versions.toArray.contains tls13Version,
+        encoded := msg.encoded } := by
+  refine parseClientHello_clientHelloBody_core hty hbody hR hsid hsid32 hcs hcsne hE
+    hesz hedist hSVmem hSGmem hKSmem hSAmem
+    (checkClientPsk_none (findExtension?_eq_none (fun e he => (hnone e he).1)))
+    (fun e he => (hnone e he).2) ?_
+    hv8 hvne hg16 hgne hk16 hksz hkne hkdist ha16 hane horder
+  have found : findExtension? extensions.toArray cookieExtension =
+      some (clientCookieExtension cookie) := findExtension?_of_mem hedist hCookieMem
+  rw [parseOptionalExtension_some found]
+  have bound := hesz _ hCookieMem
+  simp only [clientCookieExtension, ByteArray.size_append] at bound
+  exact parseCookie_eq (c := cookie) (by omega)
+    (by simp [ByteArray.isEmpty, Nat.ne_of_gt hCookieNe])
 
 /-- `checkClientPsk` accepts a ClientHello that offers `pre_shared_key` as its
 final extension and carries a non-empty `psk_key_exchange_modes` vector — the
@@ -5400,7 +5675,8 @@ theorem parseClientHello_clientHelloBody_psk {msg : Message}
     (hmodes8 : pskModes.size < 2 ^ 8) (hmodesne : pskModes.isEmpty = false)
     (hnone : ∀ e ∈ front ++ [Extension.mk preSharedKeyExtension pskData],
       (e.extensionType == serverNameExtension) = false ∧
-      (e.extensionType == alpnExtension) = false)
+      (e.extensionType == alpnExtension) = false ∧
+      (e.extensionType == cookieExtension) = false)
     (hv8 : (uint16ListBytes versions).size < 2 ^ 8) (hvne : versions ≠ [])
     (hg16 : (uint16ListBytes groups).size < 2 ^ 16) (hgne : groups ≠ [])
     (hk16 : (keyShareEntriesBytes shares).size < 2 ^ 16)
@@ -5426,7 +5702,9 @@ theorem parseClientHello_clientHelloBody_psk {msg : Message}
         encoded := msg.encoded } :=
   parseClientHello_clientHelloBody_core hty hbody hR hsid hsid32 hcs hcsne hE
     hesz hedist hSVmem hSGmem hKSmem hSAmem
-    (checkClientPsk_ok hedist hmodesMem hmodes8 hmodesne) hnone
+    (checkClientPsk_ok hedist hmodesMem hmodes8 hmodesne)
+    (fun e he => ⟨(hnone e he).1, (hnone e he).2.1⟩)
+    (parseOptionalExtension_none (findExtension?_eq_none (fun e he => (hnone e he).2.2)))
     hv8 hvne hg16 hgne hk16 hksz hkne hkdist ha16 hane horder
 
 /-- **ClientHello preservation, ordered special case**: the same law when the
@@ -5460,7 +5738,8 @@ theorem parseClientHello_clientHelloBody {msg : Message}
       (e.extensionType == keyShareExtension) = false ∧
       (e.extensionType == signatureAlgorithmsExtension) = false ∧
       (e.extensionType == serverNameExtension) = false ∧
-      (e.extensionType == alpnExtension) = false)
+      (e.extensionType == alpnExtension) = false ∧
+      (e.extensionType == cookieExtension) = false)
     (hv8 : (uint16ListBytes versions).size < 2 ^ 8) (hvne : versions ≠ [])
     (hg16 : (uint16ListBytes groups).size < 2 ^ 16) (hgne : groups ≠ [])
     (hk16 : (keyShareEntriesBytes shares).size < 2 ^ 16)
@@ -5494,7 +5773,7 @@ theorem parseClientHello_clientHelloBody {msg : Message}
       · exact ⟨(hother e hu).1, (hother e hu).2.2.2.2.2.1,
           (hother e hu).2.2.2.2.2.2⟩
       · simp only [List.mem_cons, List.not_mem_nil, or_false] at hf
-        rcases hf with rfl | rfl | rfl | rfl <;> exact ⟨rfl, rfl, rfl⟩)
+        rcases hf with rfl | rfl | rfl | rfl <;> exact ⟨rfl, rfl, rfl, rfl⟩)
     hv8 hvne hg16 hgne hk16 hksz hkne hkdist ha16 hane horder
 
 
@@ -5652,7 +5931,7 @@ theorem parseClientHello_legacyVersion_source {msg : Message} {ch : ClientHello}
     _ csBytes r4 h4 _ cipherSuites h5 hcsne _ compression r5 h6 hcomp
     _ extensions h7 _ hpsk _ versionIds h8 _ groupIds groups h9
     _ ksIds shares h10 _ algorithms h11 _ serverName h12
-    _ alpn h13
+    _ alpn h13 _ cookie hCookie
   exact ⟨(readUInt16_extract h1).1, rfl⟩
 
 /-- The two halves of ClientHello canonicity, proved by one walk over the
@@ -5671,7 +5950,7 @@ private theorem parseClientHello_spec {msg : Message} {ch : ClientHello}
     _ csBytes r4 h4 _ cipherSuites h5 hcsne _ compression r5 h6 hcomp
     _ extensions h7 _ hpsk _ versionIds h8 _ groupIds groups h9
     _ ksIds shares h10 _ algorithms h11 _ serverName h12
-    _ alpn h13
+    _ alpn h13 _ cookie hCookie
   dsimp only
   refine ⟨fun hempty => ?_, fun hnonempty => ?_⟩
   · have hemp : extensions = #[] := by simpa using hempty
@@ -5889,52 +6168,92 @@ private theorem parseServerKeyShare_eq {g : NamedGroup} {k : ByteArray}
     hcheck]
 
 
+private theorem extension_sizes {l : List Extension}
+    (h : (extensionsBytes l).size < 2 ^ 16) : ∀ e ∈ l, e.data.size < 2 ^ 16 := by
+  induction l with
+  | nil => simp
+  | cons e rest ih =>
+    rw [extensionsBytes, ByteArray.size_append, size_extensionBytes] at h
+    intro x member
+    rcases List.mem_cons.mp member with rfl | tail
+    · omega
+    · exact ih (by omega) x tail
+
+private theorem retryExtensions_distinct (group : Option NamedGroup) (cookie : Option ByteArray) :
+    (helloRetryRequestExtensions group cookie).Pairwise
+      (fun a b => (a.extensionType == b.extensionType) = false) := by
+  cases group <;> cases cookie <;>
+    simp [helloRetryRequestExtensions, supportedVersionsExtension, keyShareExtension,
+      cookieExtension]
+
+private theorem parseHrrExtensions_eq {group : Option NamedGroup} {cookie : Option ByteArray}
+    {u : Unit} (checked : checkRetryRequest group cookie = .ok u) :
+    parseHrrExtensions (helloRetryRequestExtensions group cookie).toArray =
+      .ok (group, cookie) := by
+  let exts := (helloRetryRequestExtensions group cookie).toArray
+  have allowed : checkHrrExtensions exts = .ok () := by
+    cases group <;> cases cookie <;> rfl
+  have version : checkSelectedVersion exts = .ok () := by
+    cases group <;> cases cookie <;> rfl
+  have key : parseOptionalExtension exts keyShareExtension none
+      (fun data => some <$> parseHrrKeyShare data) = .ok group := by
+    cases group with
+    | none => cases cookie <;> rfl
+    | some g =>
+      have parsed : (some <$> parseHrrKeyShare (appendUInt16 .empty g.toUInt16)) =
+          .ok (some g) := by rw [parseHrrKeyShare_eq]; rfl
+      cases cookie <;> exact parsed
+  unfold checkRetryRequest at checked
+  split at checked
+  case isFalse => cases checked
+  rename_i change
+  have echo : parseOptionalExtension exts cookieExtension none parseCookie = .ok cookie := by
+    cases cookie with
+    | none => cases group <;> rfl
+    | some c =>
+      simp only at checked
+      split at checked
+      · cases checked
+      · rename_i bounds
+        simp at bounds
+        have parsed := parseCookie_eq (c := c) (by omega) bounds.1
+        cases group <;> exact parsed
+  change parseHrrExtensions exts = _
+  unfold parseHrrExtensions
+  simp only [allowed, version, except_bind_ok, key, echo, change, Except.mapError, ↓reduceIte]
+  rfl
+
 /-- **Parse inverts encode for HelloRetryRequest**: the echoed session id,
-cipher suite and selected group come back, together with the two extensions
-the encoder wrote, in order. -/
+cipher suite, optional group and cookie all come back, together with the
+complete extension list the encoder wrote, in order. -/
 theorem encodeHelloRetryRequest_parse {legacySessionIdEcho : ByteArray}
-    {group : NamedGroup} {cipherSuite : UInt16} {msg : Message}
-    (h : encodeHelloRetryRequest legacySessionIdEcho group cipherSuite = .ok msg) :
+    {group : Option NamedGroup} {cipherSuite : UInt16} {cookie : Option ByteArray} {msg : Message}
+    (h : encodeHelloRetryRequest legacySessionIdEcho group cipherSuite cookie = .ok msg) :
     parseHelloRetryRequest msg = .ok
       { legacySessionIdEcho := legacySessionIdEcho, cipherSuite := cipherSuite,
-        selectedGroup := group,
-        extensions :=
-          #[{ extensionType := supportedVersionsExtension,
-              data := appendUInt16 ByteArray.empty tls13Version },
-            { extensionType := keyShareExtension,
-              data := appendUInt16 ByteArray.empty group.toUInt16 }],
+        selectedGroup := group, cookie := cookie,
+        extensions := (helloRetryRequestExtensions group cookie).toArray,
         encoded := msg.encoded } := by
   unfold encodeHelloRetryRequest at h
   obtain ⟨hc, h⟩ | ⟨hc, h⟩ := ite_ok_cases h
   · obtain ⟨_, hu, _⟩ := bind_ok_ex h
     cases hu
   obtain ⟨_, _, h⟩ := bind_ok_ex h
-  obtain ⟨SV, hSV, h⟩ := bind_ok_ex h
-  obtain ⟨KS, hKS, h⟩ := bind_ok_ex h
+  obtain ⟨_, checked, h⟩ := bind_ok_ex h
   obtain ⟨SIDV, hSIDV, h⟩ := bind_ok_ex h
   obtain ⟨EXTV, hEXTV, h⟩ := bind_ok_ex h
-  obtain ⟨hSVsz, hSVeq⟩ := encodeExtension_eq hSV
-  obtain ⟨hKSsz, hKSeq⟩ := encodeExtension_eq hKS
   obtain ⟨hSIDsz, hSIDeq⟩ := encodeVector8_ok hSIDV
   obtain ⟨hEXTsz, hEXTeq⟩ := encodeVector16_ok hEXTV
   obtain ⟨hlt, hmsg⟩ := frame_spec h
   have hty : msg.msgType = serverHelloType := by rw [hmsg]
-  have hexts : extensionsBytes
-      [{ extensionType := supportedVersionsExtension,
-         data := appendUInt16 ByteArray.empty tls13Version },
-       { extensionType := keyShareExtension,
-         data := appendUInt16 ByteArray.empty group.toUInt16 }] = SV ++ KS := by
-    show extensionBytes _ ++ (extensionBytes _ ++ extensionsBytes []) = _
-    rw [← hSVeq, ← hKSeq,
-      show extensionsBytes ([] : List Extension) = ByteArray.empty from rfl,
-      ByteArray.append_empty]
+  let E := extensionsBytes (helloRetryRequestExtensions group cookie)
   have hbody : msg.body =
       appendUInt16 ByteArray.empty legacyTls12Version ++ helloRetryRequestRandom ++
           (ByteArray.empty.push (UInt8.ofNat legacySessionIdEcho.size) ++
             legacySessionIdEcho) ++
           appendUInt16 ByteArray.empty cipherSuite ++ ByteArray.empty.push 0 ++
-        (appendUInt16 ByteArray.empty (UInt16.ofNat (SV ++ KS).size) ++
-          (SV ++ KS)) := by
+        (appendUInt16 ByteArray.empty (UInt16.ofNat E.size) ++
+          E) := by
     rw [hmsg]
     show _ ++ _ ++ SIDV ++ _ ++ _ ++ EXTV = _
     rw [hSIDeq, hEXTeq]
@@ -5994,9 +6313,9 @@ theorem encodeHelloRetryRequest_parse {legacySessionIdEcho : ByteArray}
         ByteArray.size_append, ByteArray.size_append, s2, sR, s1, sc]; omega)
   have r6 : Reader.readVector16
       (Reader.mk msg.body (0 + 2 + 32 + 1 + legacySessionIdEcho.size + 2 + 1)) =
-      .ok (SV ++ KS, Reader.mk msg.body
+      .ok (E, Reader.mk msg.body
         (0 + 2 + 32 + 1 + legacySessionIdEcho.size + 2 + 1 + 2 +
-          (SV ++ KS).size)) :=
+          E.size)) :=
     readVector16_at' (W := msg.body)
       (off := 0 + 2 + 32 + 1 + legacySessionIdEcho.size + 2 + 1)
       (P := appendUInt16 ByteArray.empty legacyTls12Version ++
@@ -6004,38 +6323,18 @@ theorem encodeHelloRetryRequest_parse {legacySessionIdEcho : ByteArray}
         (ByteArray.empty.push (UInt8.ofNat legacySessionIdEcho.size) ++
           legacySessionIdEcho) ++ appendUInt16 ByteArray.empty cipherSuite ++
         ByteArray.empty.push 0)
-      (X := SV ++ KS) (S := ByteArray.empty)
+      (X := E) (S := ByteArray.empty)
       (by rw [hbody]; simp only [ByteArray.append_assoc, ByteArray.append_empty])
       (by rw [ByteArray.size_append, ByteArray.size_append,
         ByteArray.size_append, ByteArray.size_append, ByteArray.size_append,
         s2, sR, s1, sc, sz]; omega) hEXTsz
   have hend : 0 + 2 + 32 + 1 + legacySessionIdEcho.size + 2 + 1 + 2 +
-      (SV ++ KS).size = msg.body.size := by
+      E.size = msg.body.size := by
     rw [hbody]
     simp only [ByteArray.size_append, s2, sR, s1, sc, sz, se]
     omega
-  have hesz : ∀ e ∈ [Extension.mk supportedVersionsExtension
-        (appendUInt16 ByteArray.empty tls13Version),
-      Extension.mk keyShareExtension (appendUInt16 ByteArray.empty group.toUInt16)],
-      e.data.size < 2 ^ 16 := by
-    intro e he
-    cases he with
-    | head => exact (show (2 : Nat) < 2 ^ 16 by decide)
-    | tail _ he => cases he with
-      | head => exact (show (2 : Nat) < 2 ^ 16 by decide)
-      | tail _ he => cases he
-  have hedist : List.Pairwise
-      (fun a b => (a.extensionType == b.extensionType) = false)
-      [Extension.mk supportedVersionsExtension
-          (appendUInt16 ByteArray.empty tls13Version),
-        Extension.mk keyShareExtension
-          (appendUInt16 ByteArray.empty group.toUInt16)] := by
-    refine List.Pairwise.cons ?_ (List.pairwise_singleton ..)
-    intro b hb
-    cases hb with
-    | head => rfl
-    | tail _ hb => cases hb
-  unfold parseHelloRetryRequest
+  apply parseHelloRetryRequest_of_detailed
+  unfold parseHelloRetryRequestDetailed
   rw [hty, if_pos (show (serverHelloType == serverHelloType) = true from rfl)]
   simp only [r1]
   rw [if_pos (beq_self_eq_true legacyTls12Version)]
@@ -6046,27 +6345,8 @@ theorem encodeHelloRetryRequest_parse {legacySessionIdEcho : ByteArray}
   simp only [r4, r5]
   rw [if_pos (show ((0 : UInt8) == 0) = true from rfl)]
   simp only [r6, requireEnd_eval (context := "HelloRetryRequest") hend]
-  rw [← hexts]
-  simp only [parseExtensions_extensionsBytes _ hesz hedist,
-    show requireExtension
-      [Extension.mk supportedVersionsExtension
-          (appendUInt16 ByteArray.empty tls13Version),
-        Extension.mk keyShareExtension
-          (appendUInt16 ByteArray.empty group.toUInt16)].toArray
-      supportedVersionsExtension "supported_versions" =
-      .ok (Extension.mk supportedVersionsExtension
-        (appendUInt16 ByteArray.empty tls13Version)) from rfl]
-  rw [if_pos (beq_self (appendUInt16 ByteArray.empty tls13Version))]
-  simp only [show requireExtension
-      [Extension.mk supportedVersionsExtension
-          (appendUInt16 ByteArray.empty tls13Version),
-        Extension.mk keyShareExtension
-          (appendUInt16 ByteArray.empty group.toUInt16)].toArray
-      keyShareExtension "key_share" =
-      .ok (Extension.mk keyShareExtension
-        (appendUInt16 ByteArray.empty group.toUInt16)) from rfl,
-    parseHrrKeyShare_eq]
-
+  simp only [E, parseExtensions_extensionsBytes _ (extension_sizes hEXTsz)
+    (retryExtensions_distinct group cookie), parseHrrExtensions_eq checked]
 
 /-- **Parse inverts encode for ServerHello**: the random, echoed session id,
 cipher suite, selected group and key share all come back, together with the two
@@ -6230,7 +6510,8 @@ theorem encodeServerHello_parse {random legacySessionIdEcho : ByteArray}
     cases hb with
     | head => rfl
     | tail _ hb => cases hb
-  unfold parseServerHello
+  apply parseServerHello_of_detailed
+  unfold parseServerHelloDetailed
   rw [hty, if_pos (show (serverHelloType == serverHelloType) = true from rfl)]
   simp only [r1]
   rw [if_pos (beq_self_eq_true legacyTls12Version)]
@@ -6243,29 +6524,16 @@ theorem encodeServerHello_parse {random legacySessionIdEcho : ByteArray}
   simp only [r6, requireEnd_eval (context := "ServerHello") hend]
   rw [← hexts]
   simp only [parseExtensions_extensionsBytes _ hesz hedist,
-    show requireExtension
+    show serverKeyShareData
       [Extension.mk supportedVersionsExtension
           (appendUInt16 ByteArray.empty tls13Version),
         Extension.mk keyShareExtension
           (appendUInt16 ByteArray.empty group.toUInt16 ++
             (appendUInt16 ByteArray.empty (UInt16.ofNat keyExchange.size) ++
-              keyExchange))].toArray
-      supportedVersionsExtension "supported_versions" =
-      .ok (Extension.mk supportedVersionsExtension
-        (appendUInt16 ByteArray.empty tls13Version)) from rfl]
-  rw [if_pos (beq_self (appendUInt16 ByteArray.empty tls13Version))]
-  simp only [show requireExtension
-      [Extension.mk supportedVersionsExtension
-          (appendUInt16 ByteArray.empty tls13Version),
-        Extension.mk keyShareExtension
-          (appendUInt16 ByteArray.empty group.toUInt16 ++
-            (appendUInt16 ByteArray.empty (UInt16.ofNat keyExchange.size) ++
-              keyExchange))].toArray
-      keyShareExtension "key_share" =
-      .ok (Extension.mk keyShareExtension
-        (appendUInt16 ByteArray.empty group.toUInt16 ++
-          (appendUInt16 ByteArray.empty (UInt16.ofNat keyExchange.size) ++
-            keyExchange))) from rfl,
+              keyExchange))].toArray =
+      .ok (appendUInt16 ByteArray.empty group.toUInt16 ++
+        (appendUInt16 ByteArray.empty (UInt16.ofNat keyExchange.size) ++
+          keyExchange)) from rfl,
     parseServerKeyShare_eq hKXsz hkey]
 
 /-! ### End-to-end: encode, take off the wire with residual, parse
@@ -6350,18 +6618,14 @@ theorem encodeServerHello_decodeOne_parse {random legacySessionIdEcho : ByteArra
 
 /-- HelloRetryRequest: wire roundtrip with residual, then parse inversion. -/
 theorem encodeHelloRetryRequest_decodeOne_parse {legacySessionIdEcho : ByteArray}
-    {group : NamedGroup} {cipherSuite : UInt16} {msg : Message}
-    (h : encodeHelloRetryRequest legacySessionIdEcho group cipherSuite = .ok msg)
+    {group : Option NamedGroup} {cipherSuite : UInt16} {cookie : Option ByteArray} {msg : Message}
+    (h : encodeHelloRetryRequest legacySessionIdEcho group cipherSuite cookie = .ok msg)
     (rest : ByteArray) :
     decodeOne (msg.encoded ++ rest) = .ok (msg, rest) ∧
       parseHelloRetryRequest msg = .ok
         { legacySessionIdEcho := legacySessionIdEcho, cipherSuite := cipherSuite,
-          selectedGroup := group,
-          extensions :=
-            #[{ extensionType := supportedVersionsExtension,
-                data := appendUInt16 ByteArray.empty tls13Version },
-              { extensionType := keyShareExtension,
-                data := appendUInt16 ByteArray.empty group.toUInt16 }],
+          selectedGroup := group, cookie := cookie,
+          extensions := (helloRetryRequestExtensions group cookie).toArray,
           encoded := msg.encoded } :=
   ⟨encodeHelloRetryRequest_decodeOne h rest, encodeHelloRetryRequest_parse h⟩
 

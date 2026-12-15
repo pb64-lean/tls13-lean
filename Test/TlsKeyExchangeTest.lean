@@ -210,15 +210,15 @@ private def retryCases (certificate : ByteArray) : IO Unit := do
         "retry discarded caller-owned ephemerals before use"
       let retryMessage ← firstMessage retried.wireBytes
       let retry ← result (Handshake.parseHelloRetryRequest retryMessage)
-      check (retry.selectedGroup == group && retry.cipherSuite == suite.code) "wrong retry group/cipher"
+      check (retry.selectedGroup == some group && retry.cipherSuite == suite.code) "wrong retry group/cipher"
       let second ← modifyHello original [group.toUInt16] [(group.toUInt16,point)]
       retryFailure retried.state (← modifyHello original [group.toUInt16]
         [(group.toUInt16,point),(group.toUInt16,point)])
       retryFailure retried.state (← modifyHello original ids [(group.toUInt16,point)])
       retryFailure retried.state (← modifyHello original [group.toUInt16]
         [(group.toUInt16,point)] (some (bytes 32 99)))
-      -- The pure client has no HRR driver. Supply its RFC transcript explicitly
-      -- and then use the ordinary authenticated client machine for CH2 onward.
+      -- This synthetic peer advertises exactly one group, even for NIST-only
+      -- offers. Bind its custom CH2 to the matching synthetic CH1 transcript.
       let hashed ← result (Handshake.frame Handshake.messageHashType
         (suite.hash.digest first.state.transcript))
       let second := { second with state := { second.state with
@@ -246,18 +246,25 @@ private def hybridCases (certificate : ByteArray) : IO Unit := do
     let reversed ← modifyHello original groupIds.reverse
       [(Handshake.x25519Group,classical),(group.toUInt16,share)]
     finish reversed (← result (Server.feed state reversed.wireBytes)) group
-    let first ← modifyHello original groupIds [(Handshake.x25519Group,classical)]
+    let first ← result (Client.start {config with initialKeyShareGroups := some #[.x25519]})
+    -- A cookie challenge reuses the best mutual share in server order.
+    -- Without any such share, the hybrid retry preference still applies.
+    let challenge := {state with retryCookie := some (bytes 1 1)}
+    let noShares ← modifyHello original groupIds.reverse []
+    check ((← result (Server.selectInitialGroup challenge (← clientHello reversed))) == group)
+      "cookie challenge used client order for present shares"
+    check ((← result (Server.selectInitialGroup challenge (← clientHello first))) == .x25519)
+      "cookie challenge ignored a present classical share"
+    check ((← result (Server.selectInitialGroup challenge (← clientHello noShares))) == group)
+      "cookie challenge lost hybrid preference without shares"
     let retry ← result (Server.feed state first.wireBytes)
     check (retry.state.phase == .waitingSecondClientHello &&
       retry.state.retryGroup? == some group && retry.state.mlkemEntropy == state.mlkemEntropy)
       "present classical share bypassed hybrid retry or retry lost entropy"
     let retryMessage ← firstMessage retry.wireBytes
     let parsedRetry ← result (Handshake.parseHelloRetryRequest retryMessage)
-    check (parsedRetry.selectedGroup == group) "retry did not request hybrid group"
-    let second ← modifyHello original groupIds [(group.toUInt16,share)]
-    let hashed ← result (Handshake.frame Handshake.messageHashType (suite.hash.digest first.state.transcript))
-    let second := {second with state := {second.state with
-      transcript := hashed.encoded ++ retryMessage.encoded ++ second.state.transcript}}
+    check (parsedRetry.selectedGroup == some group) "retry did not request hybrid group"
+    let second ← result (Client.feed first.state retry.wireBytes)
     finish second (← result (Server.feed retry.state second.wireBytes)) group
     retryFailure retry.state (← modifyHello original groupIds
       [(group.toUInt16,share),(Handshake.x25519Group,classical)])
@@ -267,9 +274,11 @@ private def hybridCases (certificate : ByteArray) : IO Unit := do
     -- A disabled hybrid capability may use the classical share without retry.
     finish original (← result (Server.feed {state with mlkemEntropy := none} original.wireBytes)) .x25519
     let unavailable ← modifyHello original [group.toUInt16] [(group.toUInt16,share)]
-    match Server.selectGroup {state with mlkemEntropy := none} (← clientHello unavailable) with
-    | .error .noSupportedGroup => pure ()
-    | _ => throw (IO.userError "disabled hybrid exchange remained available")
+    let unavailableHello ← clientHello unavailable
+    for initial in [state, challenge] do
+      match Server.selectInitialGroup {initial with mlkemEntropy := none} unavailableHello with
+      | .error .noSupportedGroup => pure ()
+      | _ => throw (IO.userError "disabled hybrid exchange remained available")
 
     for malformed in [share.extract 0 1215, share.push 0] do
       selectedFailure state (← modifyHello original groupIds [(group.toUInt16,malformed)]) group true

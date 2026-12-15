@@ -202,7 +202,8 @@ theorem client_hello_shared {before next : Client.State} {message : Handshake.Me
     obtain ⟨_, _, accepted⟩ := Client.except_bind_ok_inv accepted
     obtain ⟨_, _, accepted⟩ := Client.except_bind_ok_inv accepted
     cases accepted
-    refine ⟨hello, shared, Client.liftHandshake_ok parsed, ?_, rfl, rfl, rfl, suiteSelected⟩
+    refine ⟨hello, shared, Handshake.parseServerHello_of_detailed
+      (Client.liftServerHandshake_ok parsed), ?_, rfl, rfl, rfl, suiteSelected⟩
     unfold Client.keyExchange at exchanged
     cases group : hello.selectedGroup with
     | x25519 =>
@@ -320,7 +321,7 @@ structure ClientKeySource (config : Client.Config) (view : Client.State) where
   wire : ByteArray
   following : List Handshake.Message
   started : Client.start config = .ok initial
-  initialView : Client.authenticationView helloBefore = Client.authenticationView initial.state
+  flight : Client.HelloFlight config initial helloBefore
   helloAccepted : Client.acceptServerHello helloBefore helloMessage = .ok helloAfter
   helloCanonical : Handshake.frame helloMessage.msgType helloMessage.body = .ok helloMessage
   helloParsed : Handshake.parseServerHello helloMessage = .ok hello
@@ -344,7 +345,7 @@ structure ClientKeySource (config : Client.Config) (view : Client.State) where
   followingCanonical : ∀ message ∈ following,
     Handshake.frame message.msgType message.body = .ok message
   transcript : finishedBefore.transcript =
-    (initial.state.transcript ++ helloMessage.encoded) ++ Client.transcriptMessages following
+    (helloBefore.transcript ++ helloMessage.encoded) ++ Client.transcriptMessages following
   retained : view = Client.authenticationView established
 
 def ClientKeySource.initialDerivation {config : Client.Config} {view : Client.State}
@@ -359,7 +360,7 @@ theorem client_application_key_source {config : Client.Config} {view : Client.St
   induction lineage with
   | established history phase completed finishedCanonical selected retained =>
       have hello := history.hello_selection (by rw [phase]; decide) (by rw [phase]; decide)
-      obtain ⟨initial, helloBefore, helloMessage, helloAfter, started, initialView,
+      obtain ⟨initial, helloBefore, helloMessage, helloAfter, started, flight,
         helloAccepted, helloCanonical, hs, hc, hv, suites, following, followingCanonical, transcript⟩ := hello.start_origin
       obtain ⟨parsed, shared, helloParsed, exchanged, secret, clientSecret, serverSecret, helloSuite⟩ :=
         client_hello_shared helloAccepted
@@ -369,7 +370,7 @@ theorem client_application_key_source {config : Client.Config} {view : Client.St
       have keyEq := Option.some.inj (selected'.symm.trans selected)
       subst installed
       refine ⟨⟨initial, helloBefore, helloMessage, helloAfter, parsed, shared,
-        _, _, _, _, following, started, initialView, helloAccepted, helloCanonical, helloParsed, helloSuite, exchanged,
+        _, _, _, _, following, started, flight, helloAccepted, helloCanonical, helloParsed, helloSuite, exchanged,
         history, phase, handshakeSecret, hc, hv, clientSecret, serverSecret, suites,
         completed, finishedCanonical, followingCanonical,
         transcript, retained⟩, 0, ?_⟩

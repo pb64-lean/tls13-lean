@@ -2272,6 +2272,41 @@ theorem WithinEpoch.trans {H : CipherSuite → Spec.Hkdf} {a b c : Option Traffi
   obtain ⟨hc, hy⟩ := h2.apply hb
   exact ⟨hc, hx.trans hy⟩
 
+private theorem plaintextHandshake_induction {P : ByteArray → Prop}
+    (single : ∀ {bytes wire}, encodePlaintext .handshake bytes = .ok wire → P wire)
+    (append : ∀ {first rest}, P first → P rest → P (first ++ rest))
+    {bytes wire : ByteArray} {offset : Nat}
+    (h : encodeHandshakeFrom bytes offset = .ok wire) : P wire := by
+  unfold encodeHandshakeFrom at h
+  dsimp only at h
+  cases encoded : encodePlaintext .handshake (bytes.extract offset (offset + maxPlaintextLength)) with
+  | error err => rw [encoded, except_bind_error] at h; cases h
+  | ok first =>
+    rw [encoded, except_bind_ok] at h
+    split at h
+    · cases h
+      exact single encoded
+    · cases after : encodeHandshakeFrom bytes (offset + maxPlaintextLength) with
+      | error err => rw [after, except_bind_error] at h; cases h
+      | ok rest =>
+        rw [after, except_bind_ok] at h
+        cases h
+        exact append (single encoded) (plaintextHandshake_induction single append after)
+  termination_by bytes.size - offset
+  decreasing_by
+    have : 0 < maxPlaintextLength := by decide
+    omega
+
+theorem encodePlaintextHandshake_write {bytes wire : ByteArray}
+    (h : encodePlaintextHandshake bytes = .ok wire) : Extends none none wire :=
+  plaintextHandshake_induction (P := Extends none none)
+    (fun h => .plain (.handshake h)) (fun a b => a.trans b) h
+
+theorem encodePlaintextHandshake_epochs {H : CipherSuite → Spec.Hkdf} {bytes wire : ByteArray}
+    (h : encodePlaintextHandshake bytes = .ok wire) : WithinEpoch H none none wire :=
+  plaintextHandshake_induction (P := WithinEpoch H none none)
+    (fun h => .plain (.handshake h)) (fun a b => a.trans b) h
+
 theorem WithinEpoch.of_seal {H : CipherSuite → Spec.Hkdf} {keys next : TrafficKeys}
     {contentType : ContentType} {fragment wire : ByteArray} {paddingLength : Nat}
     (h : «seal» keys contentType fragment paddingLength = .ok (next, wire)) :

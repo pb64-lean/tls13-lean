@@ -50,8 +50,8 @@ private theorem record_ok {α : Type} {source : Except Record.Error α} {value :
   | error e => cases h
   | ok result => cases h; rfl
 
-/-- Selection uses the first present share in the fixed mutual preference list,
-or its first group only when no mutually supported share was offered. -/
+/-- Prefer a mutual hybrid group. Otherwise use the first present mutual
+share, or the first mutual group when no such share was offered. -/
 theorem selectGroup_choice {state : State} {hello : Handshake.ClientHello}
     {group : Handshake.NamedGroup} (selected : selectGroup state hello = .ok group) :
     (group = .x25519mlkem768 ∧ (mutualGroups state hello).contains .x25519mlkem768 = true) ∨
@@ -94,6 +94,33 @@ theorem selectGroup_mutual {state : State} {hello : Handshake.ClientHello}
       rw [same]
       exact List.mem_cons_self
   exact List.mem_filter.mp member
+
+/-- A cookie challenge reuses the first offered share in mutual preference
+order. With no cookie or no such share, `selectGroup_choice` governs selection. -/
+theorem selectInitialGroup_choice {state : State} {hello : Handshake.ClientHello}
+    {group : Handshake.NamedGroup} (selected : selectInitialGroup state hello = .ok group) :
+    (state.retryCookie.isSome = true ∧
+      (mutualGroups state hello).find? (fun candidate => (clientShare? hello candidate).isSome) = some group) ∨
+    ((state.retryCookie.isSome = false ∨
+      (mutualGroups state hello).find? (fun candidate => (clientShare? hello candidate).isSome) = none) ∧
+      selectGroup state hello = .ok group) := by
+  unfold selectInitialGroup at selected
+  split at selected
+  · rename_i cookie
+    split at selected
+    · rename_i found
+      cases selected
+      exact .inl ⟨cookie, found⟩
+    · exact .inr ⟨.inr ‹_›, selected⟩
+  · rename_i noCookie
+    exact .inr ⟨.inl (by simpa using noCookie), selected⟩
+
+theorem selectInitialGroup_mutual {state : State} {hello : Handshake.ClientHello}
+    {group : Handshake.NamedGroup} (selected : selectInitialGroup state hello = .ok group) :
+    group ∈ availableGroups state ∧ hello.supportedGroups.contains group = true := by
+  rcases selectInitialGroup_choice selected with ⟨_, found⟩ | ⟨_, fallback⟩
+  · exact List.mem_filter.mp (List.mem_of_find?_eq_some found)
+  · exact selectGroup_mutual fallback
 
 /-- Post-quantum preference precedes present classical shares. -/
 theorem selectGroup_hybrid {state : State} {hello : Handshake.ClientHello}

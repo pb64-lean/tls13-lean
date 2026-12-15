@@ -792,6 +792,7 @@ private theorem sendHelloRetryRequest_frame {state next : State}
   obtain ⟨_, _, h⟩ := bind_ok h
   obtain ⟨_, _, h⟩ := bind_ok h
   obtain ⟨_, _, h⟩ := bind_ok h
+  obtain ⟨_, _, h⟩ := bind_ok h
   split at h
   · obtain ⟨_, _, h⟩ := bind_ok h
     cases h; exact ⟨.inl rfl, rfl, rfl, rfl, rfl, rfl⟩
@@ -1415,20 +1416,25 @@ def NegotiatedApplicationKeys (config : Config) (keys : Record.TrafficKeys) : Pr
     completeSelectedClientHello before hello group transcriptPrefix = .ok (after, wire) ∧
     after.clientApplicationKeys? = some keys ∧ HelloContext original hello transcriptPrefix
 
-private theorem sendHelloRetryRequest_application_keys {state next : State}
+private def ephemerals (s : State) :=
+  (s.x25519Private, s.p256Private, s.p384Private, s.p521Private, s.mlkemEntropy)
+
+private theorem sendHelloRetryRequest_keys {state next : State}
     {message : Handshake.Message} {hello : Handshake.ClientHello}
     {group : Handshake.NamedGroup} {wire : ByteArray}
     (h : sendHelloRetryRequest state message hello group = .ok (next, wire)) :
-    next.clientApplicationKeys? = state.clientApplicationKeys? := by
+    next.clientApplicationKeys? = state.clientApplicationKeys? ∧
+      ephemerals next = ephemerals state := by
   unfold sendHelloRetryRequest at h
   simp only [pure_bind] at h
   obtain ⟨_, _, h⟩ := bind_ok h
   obtain ⟨_, _, h⟩ := bind_ok h
   obtain ⟨_, _, h⟩ := bind_ok h
+  obtain ⟨_, _, h⟩ := bind_ok h
   split at h
   · obtain ⟨_, _, h⟩ := bind_ok h
-    cases h; rfl
-  · cases h; rfl
+    cases h; exact ⟨rfl, rfl⟩
+  · cases h; exact ⟨rfl, rfl⟩
 
 private theorem hello_negotiated_application_keys {config : Config} {state next : State}
     {message : Handshake.Message} {wire : ByteArray}
@@ -1442,7 +1448,7 @@ private theorem hello_negotiated_application_keys {config : Config} {state next 
   · obtain ⟨phase, suite, group, _, completed | retried⟩ := initial
     · exact ⟨state, {state with suite}, next, hello, group, message.encoded, wire, history, rfl, completed, selected,
         message, canonical, decodeClientHello_ok parsed, .inl ⟨phase, rfl⟩, next, wire, called⟩
-    · exact previous keys ((sendHelloRetryRequest_application_keys retried).symm.trans selected)
+    · exact previous keys ((sendHelloRetryRequest_keys retried).1.symm.trans selected)
   · obtain ⟨phase, group, completed⟩ := retry
     exact ⟨state, state, next, hello, group, state.transcript ++ message.encoded, wire,
       history, rfl, completed, selected, message, canonical, decodeClientHello_ok parsed, .inr ⟨phase, rfl⟩,
@@ -1470,36 +1476,30 @@ theorem History.negotiated_application_keys {config : Config} {state : State}
     | requested _ _ called => exact ih ((requested_frame called).2.2.2.2.2.2.2.symm.trans selected)
     | finished _ called _ => cases acceptClientFinished_checks called; cases selected
 
-/-- A retry transcript starts with the framed synthetic message_hash. -/
+/-- A retry transcript starts with two canonical frames, the synthetic
+message_hash and the HelloRetryRequest. -/
 def RetryPrefix (state : State) : Prop :=
   ∃ hash retry : Handshake.Message,
     Handshake.frame hash.msgType hash.body = .ok hash ∧
     hash.msgType = Handshake.messageHashType ∧
+    Handshake.frame retry.msgType retry.body = .ok retry ∧
     state.transcript = hash.encoded ++ retry.encoded
 
 private theorem retry_prefix {state next : State} {message : Handshake.Message}
     {hello : Handshake.ClientHello} {group : Handshake.NamedGroup} {wire : ByteArray}
     (called : sendHelloRetryRequest state message hello group = .ok (next, wire)) :
     RetryPrefix next := by
-  unfold sendHelloRetryRequest at called
-  simp only [pure_bind] at called
-  obtain ⟨retry, _, called⟩ := bind_ok called
-  obtain ⟨hash, framed, called⟩ := bind_ok called
-  obtain ⟨_, _, called⟩ := bind_ok called
-  have frame := liftHandshake_ok framed
+  obtain ⟨retry, hash, encoded, frame, transcript, _⟩ := sendHelloRetryRequest_messageHash called
   have canonical := Handshake.decode_canonical (Handshake.decode_frame frame)
   have kind : hash.msgType = Handshake.messageHashType :=
     congrArg Handshake.Message.msgType (Handshake.frame_spec frame).2
-  split at called
-  · obtain ⟨_, _, called⟩ := bind_ok called
-    cases called
-    exact ⟨hash, retry, canonical, kind, rfl⟩
-  · cases called
-    exact ⟨hash, retry, canonical, kind, rfl⟩
+  exact ⟨hash, retry, canonical, kind,
+    Handshake.decode_canonical (Handshake.encodeHelloRetryRequest_decode encoded), transcript⟩
 
-private theorem hello_retry_prefix {state next : State} {message : Handshake.Message}
+private theorem hello_retry {state next : State} {message : Handshake.Message}
     {wire : ByteArray} (called : HelloAccepted state next message wire)
-    (phase : next.phase = .waitingSecondClientHello) : RetryPrefix next := by
+    (phase : next.phase = .waitingSecondClientHello) :
+    RetryPrefix next ∧ state.phase = .waitingClientHello ∧ ephemerals next = ephemerals state := by
   have noComplete {state : State} {hello : Handshake.ClientHello} {group : Handshake.NamedGroup}
       {transcriptPrefix wire : ByteArray}
       (completed : completeSelectedClientHello state hello group transcriptPrefix = .ok (next, wire)) :
@@ -1508,11 +1508,56 @@ private theorem hello_retry_prefix {state next : State} {message : Handshake.Mes
     rw [completedPhase] at phase
     cases phase
   obtain ⟨_, _, initial | retry⟩ := acceptedHello_source called
-  · obtain ⟨_, _, _, _, completed | retried⟩ := initial
+  · obtain ⟨prior, _, _, _, completed | retried⟩ := initial
     · exact False.elim (noComplete completed)
-    · exact retry_prefix retried
+    · exact ⟨retry_prefix retried, prior, (sendHelloRetryRequest_keys retried).2⟩
   · obtain ⟨_, _, completed⟩ := retry
     exact False.elim (noComplete completed)
+
+private theorem hello_retry_prefix {state next : State} {message : Handshake.Message}
+    {wire : ByteArray} (called : HelloAccepted state next message wire)
+    (phase : next.phase = .waitingSecondClientHello) : RetryPrefix next :=
+  (hello_retry called phase).1
+
+/-- Neither waiting phase has consumed the configured key exchange material.
+In particular a retry changes the transcript without replacing those inputs. -/
+theorem History.waiting_ephemerals {config : Config} {state : State}
+    (history : History (start config) state)
+    (waiting : state.phase = .waitingClientHello ∨ state.phase = .waitingSecondClientHello) :
+    state.x25519Private = config.x25519Private ∧ state.p256Private = config.p256Private ∧
+    state.p384Private = config.p384Private ∧ state.p521Private = config.p521Private ∧
+    state.mlkemEntropy = config.mlkemEntropy := by
+  suffices ephemerals state = ephemerals (start config) by
+    simpa only [ephemerals, Prod.mk.injEq, start] using this
+  induction history with
+  | refl => rfl
+  | tail prior event ih =>
+    cases event with
+    | unchanged same _ =>
+      have phase := congrArg State.phase same
+      exact (congrArg ephemerals same.symm).trans
+        (ih (waiting.imp (phase.trans ·) (phase.trans ·)))
+    | opened _ _ => exact ih waiting
+    | hello called _ =>
+      rcases (hello_frame called).2.1 with retry | completed
+      · obtain ⟨_, previous, same⟩ := hello_retry called retry
+        exact same.trans (ih (.inl previous))
+      · rw [completed] at waiting
+        cases waiting <;> contradiction
+    | keyUpdate connected called =>
+      have phase := (congrArg State.phase (acceptKeyUpdate_view called)).trans connected
+      simp only [view] at phase
+      rw [phase] at waiting
+      cases waiting <;> contradiction
+    | certificate previous called _ =>
+      rw [(authentication_frame called).1.trans previous] at waiting
+      cases waiting <;> contradiction
+    | requested previous _ called =>
+      rw [(requested_frame called).1.trans previous] at waiting
+      cases waiting <;> contradiction
+    | finished _ called _ =>
+      cases acceptClientFinished_checks called
+      cases waiting <;> contradiction
 
 theorem History.retry_prefix {config : Config} {state : State}
     (history : History (start config) state) :
@@ -1524,9 +1569,9 @@ theorem History.retry_prefix {config : Config} {state : State}
     cases event with
     | unchanged same _ =>
       have previousPhase := congrArg State.phase same
-      obtain ⟨hash, retry, canonical, kind, transcript⟩ := ih (previousPhase.trans phase)
+      obtain ⟨hash, retry, canonical, kind, encoded, transcript⟩ := ih (previousPhase.trans phase)
       have retained := congrArg State.transcript same
-      exact ⟨hash, retry, canonical, kind, retained.symm.trans transcript⟩
+      exact ⟨hash, retry, canonical, kind, encoded, retained.symm.trans transcript⟩
     | opened _ _ => exact ih phase
     | keyUpdate connected called =>
       have current := congrArg State.phase (acceptKeyUpdate_view called)

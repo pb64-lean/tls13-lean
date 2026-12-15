@@ -191,6 +191,23 @@ def encodePlaintext (contentType : ContentType) (fragment : ByteArray) :
     throw (.plaintextTooLong fragment.size)
   pure (encodeHeader contentType legacyRecordVersion fragment.size ++ fragment)
 
+private def encodeHandshakeFrom (bytes : ByteArray) (offset : Nat) : Except Error ByteArray := do
+  let stop := offset + maxPlaintextLength
+  let first ← encodePlaintext .handshake (bytes.extract offset stop)
+  if bytes.size ≤ stop then pure first
+  else
+    let rest ← encodeHandshakeFrom bytes stop
+    return first ++ rest
+  termination_by bytes.size - offset
+  decreasing_by
+    have : 0 < maxPlaintextLength := by decide
+    omega
+
+/-- Frame a plaintext handshake message across as many TLSPlaintext records as
+needed. An HRR cookie can exceed the per-record limit on its own. -/
+def encodePlaintextHandshake (bytes : ByteArray) : Except Error ByteArray :=
+  encodeHandshakeFrom bytes 0
+
 /-- Incremental record framer state. A successful call retains only an
 incomplete trailing record in `buffered`. -/
 structure Decoder where

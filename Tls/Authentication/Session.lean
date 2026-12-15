@@ -268,16 +268,14 @@ theorem ClientAuthentication.finished_key_eq_server {config : Client.Config} {vi
     {call : Signing.ServerCall} (emission : ServerFinishedEmission call)
     (sameShared : source.shared = emission.signing.sharedSecret)
     (sameHello : source.helloMessage = emission.signing.hello)
-    (samePrefix : source.initial.state.transcript = call.transcriptPrefix)
+    (samePrefix : source.helloBefore.transcript = call.transcriptPrefix)
     (sameSuite : source.finishedBefore.suite = call.before.suite)
     (principal session : Nat) :
     authentication.finished.query.key = (emission.event principal session).key := by
   rw [authentication.finished_derivation]
-  have sourcePrefix := congrArg Client.State.transcript source.initialView
-  change source.helloBefore.transcript = source.initial.state.transcript at sourcePrefix
   have suite := source.suiteRetained.symm.trans sameSuite
   simp only [serverFinishedDerivation, KeyDerivation.label, KeyDerivation.suite,
-    handshakeDerivation, sourcePrefix, samePrefix, sameShared, sameHello, suite]
+    handshakeDerivation, samePrefix, sameShared, sameHello, suite]
   rw [suite]
   rfl
 
@@ -419,10 +417,8 @@ theorem paired_finished_agreement {model : HaclStar.Model} (ffi : model.Correspo
   have unknownShared := context.dhIntegrity _ context.dhQueried
     (source.dhQuery_accepted ffi _ (paired_peer_generated ffi paired))
     context.exchange.independentInputs context.localSecret context.peerSecret
-  have samePrefix : source.initial.state.transcript = call.transcriptPrefix :=
-    paired.initialHello.transcript.trans paired.transcriptPrefix.symm
   have finishedKey := authentication.finished_key_eq_server emission shared
-    paired.serverMessage samePrefix paired.suite principal session
+    paired.serverMessage paired.transcriptPrefix.symm paired.suite principal session
   have finishedSecret := authentication.finished_secret ffi unknownShared context.finishedHkdf
   obtain ⟨fullTranscript, tag, _⟩ := client_finished_matches_source authentication.finished
     emission context.finishedIntegrity context.finishedBinding context.finishedQueried
@@ -655,19 +651,11 @@ private theorem client_signature_hash {config : Client.Config} {delivery : Clien
     (signing : ServerSigning keyPair)
     (transcript : signing.emission.transcript = session.authentication.authentication.signatureBefore.transcript) :
     signing.event.hash = session.authentication.signature.query.hash := by
-  let auth := session.authentication.authentication
-  obtain ⟨initial, before, message, next, started, _, accepted, canonical, _, _, _, suite, following,
-    _, layout⟩ := (auth.signatureHistory.hello_selection (by rw [auth.signaturePhase]; decide)
-      (by rw [auth.signaturePhase]; decide)).start_origin
-  obtain ⟨hello⟩ := Client.start_hello_source started
-  rw [hello.transcript, ByteArray.append_assoc] at layout
-  obtain ⟨_, _, encoded⟩ := Agreement.server_signed_hellos signing.reachable signing.emission
-    hello.canonical canonical (Agreement.clientHello_messageType hello) (transcript.trans layout).symm
-  obtain ⟨_, _, parsed, _, _, _, _, chosen⟩ := client_hello_shared accepted
-  rw [encoded] at parsed
-  rw [Handshake.encodeServerHello_parsed_suite signing.emission.helloEncoded parsed,
-    CipherSuite.code_roundtrip] at chosen
-  exact congrArg CipherSuite.hash ((Option.some.inj chosen).trans suite.symm)
+  obtain ⟨paired⟩ := Agreement.client_server_pair session.source signing.reachable
+    signing.finished.signing (session.authentication.signed_prefix transcript)
+  have retained := congrArg Client.State.suite session.authentication.before
+  have suite := paired.suite.symm.trans (retained.symm.trans session.authentication.authentication.sameSuite)
+  exact congrArg CipherSuite.hash suite
 
 /-- A matching honest server signing and its peer context suffice for a
 singleton registry. The key-pair relation alone does not specify a scheme. -/
@@ -782,96 +770,6 @@ structure ServerSecurity (model : HaclStar.Model)
     ∀ bridge : Agreement.ServerPairing peer signing.source,
       ServerPeerContext model session peer signing authentication bridge
 
-open Server.Authentication in
-/-- Any live server transcript that is a prefix of the signed client
-transcript has the same negotiated suite. Certificate processing extends
-the prefix without changing the suite. -/
-private theorem server_signature_suite {config : Server.Config} {state : Server.State}
-    (history : History (Server.start config) state) (configured : config.clientAuth.isSome = true)
-    {keyPair : Tls.Signing.Key → TLS13.X509.PublicKey → Prop} (signing : ClientSigning keyPair) :
-    ∀ {suffix : ByteArray}, ((view state).phase = .waitingClientFinished ∨
-      (view state).transcript ≠ ByteArray.empty) →
-    signing.event.transcript = (view state).transcript ++ suffix →
-    signing.source.finishedBefore.suite = (view state).suite := by
-  induction history with
-  | refl =>
-    intro _ live
-    rcases live with phase | nonempty
-    · cases phase
-    · exact (nonempty rfl).elim
-  | tail prior event ih =>
-    cases event with
-    | unchanged same _ => rw [← same]; exact ih
-    | opened => exact ih
-    | keyUpdate _ called => rw [acceptKeyUpdate_view called]; exact ih
-    | hello called canonical =>
-      intro suffix _ transcript
-      simp only [view] at transcript
-      rcases (hello_frame called).2.1 with retry | waiting
-      · obtain ⟨hash, _, framed, kind, bytes⟩ := hello_retry_prefix called retry
-        obtain ⟨hello⟩ := Client.start_hello_source signing.source.started
-        simp only [ClientSigning.event, signing.source.transcript, hello.transcript, bytes,
-          ByteArray.append_assoc] at transcript
-        have eq := (Agreement.canonical_prefix_unique hello.canonical framed transcript).1
-        have different : Handshake.clientHelloType ≠ Handshake.messageHashType := by decide
-        exact (different ((Agreement.clientHello_messageType hello).symm.trans
-          ((congrArg Handshake.Message.msgType eq).trans kind))).elim
-      · have policy := (prior.tail (.hello called canonical)).configured_policy (by rw [waiting]; decide)
-        obtain ⟨hello⟩ := hello_negotiated prior called canonical waiting (by rw [policy]; exact configured)
-        obtain ⟨finished⟩ := hello.call.finished_emission
-        have enabled : hello.call.after.clientAuth = config.clientAuth :=
-          (congrArg Server.State.clientAuth hello.retained).symm.trans policy
-        have flight := finished.transcript
-        rw [← finished.policy, enabled, configured] at flight
-        simp only [Bool.true_or, ↓reduceIte] at flight
-        have retained := congrArg Server.State.transcript hello.retained
-        simp only [view] at retained
-        rw [retained, flight] at transcript
-        obtain ⟨paired⟩ := Agreement.client_server_pair_extended signing.source
-          ⟨config, hello.original, hello.prepared, hello.history, hello.context⟩ finished.signing
-          (clientAppended := signing.source.finishedMessage.encoded ++ signing.emission.certificate.encoded)
-          (serverAppended := finished.signing.verify.encoded ++ (finished.message.encoded ++ suffix))
-          (by simpa only [ClientSigning.event, ByteArray.append_assoc] using transcript)
-        exact paired.suite.trans ((Server.completeClientHello_frame_shared hello.call.completed).2.1.symm.trans
-          (congrArg Server.State.suite hello.retained).symm)
-    | certificate phase called _ =>
-      intro _ _ transcript
-      simp only [view] at transcript
-      cases certificateAccepted_checks called with
-      | certificate _ _ _ checked =>
-        cases checked <;> rw [ByteArray.append_assoc] at transcript <;> exact ih (.inl phase) transcript
-      | signature _ _ _ checked =>
-        cases checked; rw [ByteArray.append_assoc] at transcript; exact ih (.inl phase) transcript
-    | requested phase absent _ =>
-      rw [← prior.configured_policy (by rw [phase]; decide), absent] at configured
-      cases configured
-    | finished _ called _ =>
-      intro _ live
-      cases acceptClientFinished_checks called
-      rcases live with phase | nonempty
-      · cases phase
-      · exact (nonempty rfl).elim
-
-open Server.Authentication in
-private theorem server_waiting_view {config : Server.Config} {state : Server.State}
-    (history : History (Server.start config) state) :
-    state.phase = .waitingClientHello → view state = view (Server.start config) := by
-  induction history with
-  | refl => exact fun _ => rfl
-  | tail prior event ih =>
-    intro phase
-    cases event with
-    | unchanged same _ => exact same.symm.trans (ih ((congrArg Server.State.phase same).trans phase))
-    | opened => exact ih phase
-    | keyUpdate prior called =>
-      have current := (congrArg Server.State.phase (acceptKeyUpdate_view called)).trans prior
-      cases current.symm.trans phase
-    | hello called _ =>
-      rcases (hello_frame called).2.1 with p | p <;> rw [p] at phase <;> cases phase
-    | certificate prior called _ => cases ((authentication_frame called).1.trans prior).symm.trans phase
-    | requested prior _ called => cases ((requested_frame called).1.trans prior).symm.trans phase
-    | finished _ called _ => cases acceptClientFinished_checks called; cases phase
-
 private theorem finished_size {hash : TLS13.KeySchedule.Hash} {tag : ByteArray} {msg : Handshake.Message}
     (encoded : Handshake.encodeFinished tag hash = .ok msg) : msg.encoded.size = 4 + hash.length := by
   rw [Handshake.size_encoded (encoded_finished_frame encoded)]
@@ -891,54 +789,40 @@ variable {config : Server.Config} {delivery : Server.Authentication.Delivery con
     {keyPair : Tls.Signing.Key → TLS13.X509.PublicKey → Prop} {signing : ClientSigning keyPair}
     (first second : Agreement.ServerPairing peer signing.source)
 
-/-- The paired ClientHello excludes a retry, whose first frame would be a
-synthetic message hash. Thus the server has its original private inputs. -/
-private theorem bridge_initial :
-    view first.negotiated.original = view (Server.start config) := by
-  apply server_waiting_view first.negotiated.history
-  obtain ⟨message, canonical, _, initial | retry, _⟩ := first.negotiated.context
-  · exact initial.1
-  · obtain ⟨hash, _, framed, kind, bytes⟩ := first.negotiated.history.retry_prefix retry.1
-    have transcript := first.paired.transcriptPrefix.symm
-    rw [retry.2, bytes, ByteArray.append_assoc] at transcript
-    have eq := (Agreement.canonical_prefix_unique first.paired.initialHello.canonical framed
-      (left := ByteArray.empty) (by rw [ByteArray.append_empty, transcript])).1
-    have different : Handshake.clientHelloType ≠ Handshake.messageHashType := by decide
-    exact (different ((Agreement.clientHello_messageType first.paired.initialHello).symm.trans
-      ((congrArg Handshake.Message.msgType eq).trans kind))).elim
-
-private theorem bridge_view :
-    view first.negotiated.call.before = view second.negotiated.call.before := by
-  have initial := (bridge_initial first).trans (bridge_initial second).symm
-  have suite := first.paired.suite.symm.trans second.paired.suite
-  rw [first.negotiated.prepared, second.negotiated.prepared, suite]
-  exact congrArg (fun (state : Server.State) => { state with suite := second.negotiated.call.before.suite }) initial
+/-- A retry changes the transcript but preserves every private input to the
+server exchange, including the coins for hybrid encapsulation. -/
+private theorem bridge_ephemerals :
+    first.negotiated.call.before.x25519Private = config.x25519Private ∧
+    first.negotiated.call.before.p256Private = config.p256Private ∧
+    first.negotiated.call.before.p384Private = config.p384Private ∧
+    first.negotiated.call.before.p521Private = config.p521Private ∧
+    first.negotiated.call.before.mlkemEntropy = config.mlkemEntropy := by
+  obtain ⟨_, _, _, phase, _⟩ := first.negotiated.context
+  rw [first.negotiated.prepared]
+  exact first.negotiated.history.waiting_ephemerals (phase.imp And.left And.left)
 
 private theorem bridge_hello :
-    first.negotiated.call.hello = second.negotiated.call.hello := by
-  have encoded := first.paired.initialHello.transcript.symm.trans second.paired.initialHello.transcript
-  have eq := (Agreement.canonical_prefix_unique first.paired.initialHello.canonical
-    second.paired.initialHello.canonical (left := ByteArray.empty) (right := ByteArray.empty)
-    (by rw [encoded])).1
-  have parsed := first.paired.clientParsed
-  rw [eq] at parsed
-  exact Except.ok.inj (parsed.symm.trans second.paired.clientParsed)
+    first.negotiated.call.hello = second.negotiated.call.hello :=
+  first.paired.same_client_hello second.paired
 
 private theorem bridge_exchange :
     first.finished.signing.sharedSecret = second.finished.signing.sharedSecret := by
-  have exchange : Signing.ServerExchange (view first.negotiated.call.before)
-      first.negotiated.call.hello first.negotiated.call.group
-      first.finished.signing.publicShare first.finished.signing.sharedSecret := first.finished.signing.exchange
-  rw [bridge_view first second, bridge_hello first second, first.paired.group.symm.trans second.paired.group] at exchange
-  exact (Prod.mk.inj (Except.ok.inj (exchange.symm.trans second.finished.signing.exchange))).2
+  obtain ⟨x₁, p₂₅₆, p₃₈₄, p₅₂₁, coins₁⟩ := bridge_ephemerals first
+  obtain ⟨x₂, q₂₅₆, q₃₈₄, q₅₂₁, coins₂⟩ := bridge_ephemerals second
+  have exchange := first.finished.signing.exchange
+  have other := second.finished.signing.exchange
+  simp only [Signing.ServerExchange, Server.keyExchange, bridge_hello first second,
+    first.paired.group.symm.trans second.paired.group, x₁, p₂₅₆, p₃₈₄, p₅₂₁, coins₁,
+    x₂, q₂₅₆, q₃₈₄, q₅₂₁, coins₂] at exchange other
+  exact (Prod.mk.inj (Except.ok.inj (exchange.symm.trans other))).2
 
 private theorem bridge_private :
     Agreement.serverPrivate first.negotiated.call.before first.negotiated.call.group =
       Agreement.serverPrivate second.negotiated.call.before second.negotiated.call.group := by
-  have preserved (state : Server.State) (group : Handshake.NamedGroup) :
-      Agreement.serverPrivate (view state) group = Agreement.serverPrivate state group := by
-    cases group <;> rfl
-  rw [← preserved, bridge_view first second, preserved, first.paired.group.symm.trans second.paired.group]
+  obtain ⟨x₁, p₂₅₆, p₃₈₄, p₅₂₁, _⟩ := bridge_ephemerals first
+  obtain ⟨x₂, q₂₅₆, q₃₈₄, q₅₂₁, _⟩ := bridge_ephemerals second
+  simp only [Agreement.serverPrivate, first.paired.group.symm.trans second.paired.group,
+    x₁, p₂₅₆, p₃₈₄, p₅₂₁, x₂, q₂₅₆, q₃₈₄, q₅₂₁]
 
 /-- Changing the witness of pairing preserves both endpoint inputs, both
 public shares and both computed shared secrets. -/
@@ -972,9 +856,7 @@ private theorem bridge_event (principal id : Nat) :
   rw [suite, ← finished_size second.finished.encoded] at size
   have bytes := (ByteArray.append_eq_append_iff_of_size_eq_right size).mp
     ((bridge_flight first).symm.trans (bridge_flight second))
-  have samePrefix := first.paired.transcriptPrefix.trans
-    (first.paired.initialHello.transcript.symm.trans (second.paired.initialHello.transcript.trans
-      second.paired.transcriptPrefix.symm))
+  have samePrefix := first.paired.transcriptPrefix.trans second.paired.transcriptPrefix.symm
   simp only [ServerFinishedEmission.event, suite, bytes.1, bridge_exchange first second, samePrefix,
     first.paired.serverMessage.symm.trans second.paired.serverMessage]
 
@@ -1023,20 +905,10 @@ theorem serverSecurity_nonempty {model : HaclStar.Model} {config : Server.Config
     {bridge : Agreement.ServerPairing peer signing.source}
     (context : ServerPeerContext model session peer signing authentication bridge) :
     Nonempty (ServerSecurity model session peer) := by
-  have policyEq := peer.certificateHistory.configured_policy (by rw [peer.certificatePhase]; decide)
-  have configured : config.clientAuth.isSome = true := by rw [← policyEq, peer.certificatePolicy]; rfl
-  have nonempty : peer.signatureBefore.transcript ≠ ByteArray.empty := by
-    intro empty
-    obtain ⟨hello⟩ := Client.start_hello_source signing.source.started
-    simp only [ClientSigning.event, signing.source.transcript, hello.transcript, empty,
-      ByteArray.append_assoc] at transcript
-    have decoded := Handshake.decodeOne_frame hello.canonical
-      (signing.source.helloMessage.encoded ++ (Client.transcriptMessages signing.source.following ++
-        (signing.source.finishedMessage.encoded ++ signing.emission.certificate.encoded)))
-    rw [transcript] at decoded
-    cases decoded
-  have suite := server_signature_suite peer.signatureHistory configured signing (.inr nonempty)
-    (suffix := ByteArray.empty) (by rw [ByteArray.append_empty, transcript]; rfl)
+  have retained := congrArg Server.State.suite bridge.negotiated.retained
+  have negotiated := (Server.completeClientHello_frame_shared bridge.negotiated.call.completed).2.1
+  have suite := bridge.paired.suite.trans
+    (negotiated.symm.trans (retained.symm.trans peer.signatureSuite.symm))
   obtain ⟨integrity, binding⟩ := singleton_signature (event := signing.event) (query := peer.query)
     rfl rfl key transcript (congrArg CipherSuite.hash suite)
   refine ⟨⟨keyPair, [signing], [peer.query], fun pk => pk = signing.publicKey,

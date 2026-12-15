@@ -4,6 +4,10 @@ import HaclStar.Hex
 
 open Tls
 
+-- Keep comparisons generic to avoid importing private specialization IR in 4.35.
+@[nospecialize] private def same [BEq α] (left right : α) : Bool := BEq.beq left right
+local infix:50 (priority := high) " == " => same
+
 private def check (condition : Bool) (message : String) : IO Unit :=
   unless condition do throw (IO.userError message)
 
@@ -50,6 +54,172 @@ private def plaintextAlert : IO Unit := do
     | throw (IO.userError "second fatal alert permitted")
   check (!(Client.sealFatalAlert { started.state with phase := .waitingEncryptedExtensions } 10).isOk)
     "missing keys allowed a plaintext alert after ServerHello"
+
+private def expectHelloAlert (state : Client.State) (label : String)
+    (message : Except String Handshake.Message) (alert : UInt8) : IO Client.Error := do
+  let wire ← result (Record.encodePlaintext .handshake (← result message).encoded)
+  let .error failed := Client.feedWithFailure state wire
+    | throw (IO.userError s!"accepted {label}")
+  check (failed.error.fatalAlertDescription? == some alert && failed.wireBytes.isEmpty &&
+    failed.state.readKeys?.isNone && failed.state.writeKeys?.isNone)
+    s!"{label} expected alert {alert} before key installation, got {failed.error}"
+  pure failed.error
+
+private def expectIllegalHello (state : Client.State) (label : String)
+    (message : Except String Handshake.Message) : IO Unit := do
+  let error ← expectHelloAlert state label message 47
+  let .illegalParameter _ := error
+    | throw (IO.userError s!"{label} produced {error}")
+
+private def retryFailures : IO Unit := do
+  let cfg := {config with
+    cipherSuites := #[.chacha20Poly1305Sha256, .aes128GcmSha256]
+    p256Private := some ((ByteArray.mk (Array.replicate 31 0)).push 3)
+    initialKeyShareGroups := some #[.x25519]}
+  for bad in [#[Handshake.NamedGroup.secp384r1], #[.x25519, .x25519],
+      #[.secp256r1, .x25519]] do
+    check (!(Client.start {cfg with initialKeyShareGroups := some bad}).isOk)
+      s!"invalid initial key_share offer {repr bad} accepted"
+  let started ← result (Client.start cfg)
+  let retry := @Handshake.encodeHelloRetryRequest
+  let cookieBytes := "retry cookie".toUTF8
+  let cookie := some cookieBytes
+  let cookieExt := Handshake.clientCookieExtension cookieBytes
+  expectIllegalHello started.state "already offered X25519 with a cookie"
+    (retry .empty (some .x25519) 0x1303 cookie)
+  expectIllegalHello started.state "unadvertised P-384"
+    (retry .empty (some .secp384r1) 0x1303 none)
+  expectIllegalHello {started.state with p256Private := none} "missing P-256 private key"
+    (retry .empty (some .secp256r1) 0x1303 none)
+  expectIllegalHello started.state "unoffered HRR cipher suite"
+    (retry .empty (some .secp256r1) 0x1302 none)
+  expectIllegalHello started.state "unknown HRR cipher suite"
+    (retry .empty none 0xffff cookie)
+  expectIllegalHello started.state "mismatched HRR session id"
+    (retry (ByteArray.mk #[1]) none 0x1303 cookie)
+  -- Send invalid fields that a conforming HRR encoder would refuse.
+  let rawHello := fun (random version : ByteArray) (extra : List Handshake.Extension) => do
+    let extensions ← Handshake.encodeVector16
+      (Handshake.extensionsBytes (⟨Handshake.supportedVersionsExtension, version⟩ :: extra))
+    Handshake.frame Handshake.serverHelloType (ByteArray.mk #[3, 3] ++
+      random ++ ByteArray.mk #[0, 0x13, 3, 0] ++ extensions)
+  let tls13 := ByteArray.mk #[3, 4]
+  let rawRetry := rawHello Handshake.helloRetryRequestRandom tls13
+  expectIllegalHello started.state "HRR with no change" (rawRetry [])
+  expectIllegalHello started.state "unknown HRR group" (rawRetry [⟨51, ByteArray.mk #[0x7a, 0x7a]⟩])
+  expectIllegalHello started.state "supported_groups in HRR"
+    (rawRetry [cookieExt, ⟨Handshake.supportedGroupsExtension, .empty⟩])
+  let .unsupportedExtension 0x7a7a ← expectHelloAlert started.state "unknown HRR extension"
+      (rawRetry [cookieExt, ⟨0x7a7a, .empty⟩]) 110
+    | throw (IO.userError "lost unsupported HRR extension type")
+  discard <| expectHelloAlert started.state "zero-length HRR cookie"
+    (rawRetry [⟨44, ByteArray.mk #[0, 0]⟩]) 50
+  discard <| expectHelloAlert started.state "trailing HRR supported_versions bytes"
+    (rawHello Handshake.helloRetryRequestRandom (tls13.push 0) [cookieExt]) 50
+  let hrr ← result (retry .empty (some .secp256r1) 0x1303 none)
+  let wire ← result (Record.encodePlaintext .handshake hrr.encoded)
+  let retried ← result (Client.feed started.state wire)
+  check (retried.state.phase == .waitingRetryServerHello &&
+    retried.state.offeredKeyShareGroups == #[.secp256r1] &&
+    retried.state.hrrCipherSuite? == some .chacha20Poly1305Sha256 &&
+    retried.state.hrrSelectedGroup? == some .secp256r1 &&
+    retried.wireBytes[0]? == some 22) "bad retry state or unsolicited client CCS"
+  let random := ByteArray.mk (Array.replicate 32 0x77)
+  let some p256 := HaclStar.P256.publicKey ((ByteArray.mk (Array.replicate 31 0)).push 4)
+    | throw (IO.userError "invalid P-256 test scalar")
+  expectIllegalHello retried.state "ServerHello switched to another offered SHA-256 suite"
+    (Handshake.encodeServerHello random .empty .secp256r1 p256 0x1301)
+  let x25519 := HaclStar.X25519.base random
+  expectIllegalHello retried.state "ServerHello switched back to CH1 group"
+    (Handshake.encodeServerHello random .empty .x25519 x25519 0x1303)
+  let cookieHrr ← result (retry .empty none 0x1303 cookie)
+  let cookieWire ← result (Record.encodePlaintext .handshake cookieHrr.encoded)
+  let echoed ← result (Client.feed started.state cookieWire)
+  expectIllegalHello echoed.state "cookie-only retry selected an unsent group"
+    (Handshake.encodeServerHello random .empty .secp256r1 p256 0x1303)
+  expectIllegalHello echoed.state "cookie-only retry switched suite"
+    (Handshake.encodeServerHello random .empty .x25519 x25519 0x1301)
+  let key ← result (Handshake.encodeVector16 x25519)
+  let share := fun group => Handshake.Extension.mk Handshake.keyShareExtension
+    (Handshake.appendUInt16 .empty group ++ key)
+  let xShare := share Handshake.x25519Group
+  expectIllegalHello echoed.state "cookie in final ServerHello"
+    (rawHello random tls13 [xShare, cookieExt])
+  expectIllegalHello echoed.state "final ServerHello selected TLS 1.2"
+    (rawHello random (ByteArray.mk #[3, 3]) [xShare])
+  expectIllegalHello echoed.state "unknown final ServerHello group"
+    (rawHello random tls13 [share 0x7a7a])
+  for state in [started.state, echoed.state] do
+    let .unexpectedHandshake phase kind ← expectHelloAlert state "plaintext EncryptedExtensions"
+        (Handshake.encodeEncryptedExtensions none) 10
+      | throw (IO.userError "wrong failure for unexpected plaintext handshake")
+    check (phase == state.phase && kind == Handshake.encryptedExtensionsType)
+      "wrong phase or handshake type for unexpected plaintext handshake"
+  -- Use a valid final hello to install the server handshake traffic keys,
+  -- then authenticate an EncryptedExtensions containing the same cookie.
+  let valid ← result (rawHello random tls13 [xShare])
+  let accepted ← result (Client.feed echoed.state
+    (← result (Record.encodePlaintext .handshake valid.encoded)))
+  let some keys := accepted.state.readKeys?
+    | throw (IO.userError "missing server handshake keys after cookie retry")
+  let ee ← result (Handshake.frame Handshake.encryptedExtensionsType
+    (← result (Handshake.encodeVector16 (Handshake.extensionsBytes [cookieExt]))))
+  let (_, protectedEE) ← result (Record.«seal» keys .handshake ee.encoded)
+  let .error rejected := Client.feed accepted.state protectedEE
+    | throw (IO.userError "accepted cookie in EncryptedExtensions")
+  let .illegalParameter _ := rejected
+    | throw (IO.userError s!"wrong failure for cookie in EncryptedExtensions: {rejected}")
+  check (rejected.fatalAlertDescription? == some 47) "wrong alert for cookie in EncryptedExtensions"
+  -- A new cookie is still a second retry. A read spanning both records must
+  -- retain the first response so the caller can write CH2 before the alert.
+  let .error failure := Client.feedWithFailure started.state (wire ++ cookieWire)
+    | throw (IO.userError "accepted second HRR")
+  let .unexpectedHandshake .waitingRetryServerHello kind := failure.error
+    | throw (IO.userError s!"wrong second HRR failure {failure.error}")
+  check (kind == Handshake.serverHelloType && failure.error.fatalAlertDescription? == some 10 &&
+    failure.wireBytes == retried.wireBytes && failure.state.phase == .waitingRetryServerHello)
+    "second HRR lost the committed CH2 or wrong alert"
+  let alert ← result (Client.sealFatalAlert failure.state 10)
+  check (alert.wireBytes == ByteArray.mk #[21, 3, 3, 0, 2, 2, 10] && alert.state.localClosed)
+    "failed to seal a plaintext fatal alert after HRR"
+  let .error (.peerAlert 2 10) := Client.feed retried.state alert.wireBytes
+    | throw (IO.userError "ignored a plaintext fatal alert after HRR")
+  let badCcs ← result (Record.encodePlaintext .changeCipherSpec (ByteArray.mk #[0]))
+  let .error .invalidCompatibilityChangeCipherSpec := Client.feed retried.state badCcs
+    | throw (IO.userError "accepted an invalid compatibility CCS after HRR")
+
+private def chunks (bytes : ByteArray) (size : Nat) : List ByteArray :=
+  (List.range ((bytes.size + size - 1) / size)).map fun i =>
+    bytes.extract (i * size) ((i + 1) * size)
+
+private def fragmentedRetry : IO Unit := do
+  let sessionId := ByteArray.mk #[0x01, 0x02]
+  let started ← result (Client.start {config with
+    initialKeyShareGroups := some #[], legacySessionId := sessionId})
+  let retry ← result (Handshake.encodeHelloRetryRequest sessionId (some .x25519)
+    0x1302 (some (ByteArray.mk #[0, 1, 2])))
+  let ccs ← result (Record.encodePlaintext .changeCipherSpec (ByteArray.mk #[1]))
+  let whole ← result (Record.encodePlaintext .handshake retry.encoded)
+  let expected ← result (Client.feed started.state (whole ++ ccs))
+  let (_, records) ← result (({} : Record.Decoder).feed expected.wireBytes)
+  check (records.map (·.contentType) == #[.changeCipherSpec, .handshake] &&
+    records[0]!.fragment == ByteArray.mk #[1]) "expected client CCS immediately before CH2"
+  -- Split both the handshake into plaintext records and the transport stream
+  -- into reads, crossing message and record headers at unrelated offsets.
+  for (recordSize, readSize) in [(1, 7), (9, 1), (17, 13)] do
+    let mut wire := ByteArray.empty
+    for bytes in chunks retry.encoded recordSize do
+      wire := wire ++ (← result (Record.encodePlaintext .handshake bytes))
+    wire := wire ++ ccs
+    let mut state := started.state
+    let mut response := ByteArray.empty
+    for bytes in chunks wire readSize do
+      let step ← result (Client.feed state bytes)
+      state := step.state
+      response := response ++ step.wireBytes
+    check (response == expected.wireBytes && state.transcript == expected.state.transcript &&
+      state.phase == .waitingRetryServerHello && state.decoder.buffered.isEmpty &&
+      state.handshakeBuffered.isEmpty) "fragmenting the retry changed its result"
 
 private def authenticatedStart (policy : Client.PeerAuthPolicy) : IO Unit := do
   for (hostname, explicit, expected) in [
@@ -206,5 +376,7 @@ def main (args : List String) : IO Unit := do
   }
   alertDescriptions
   plaintextAlert
+  retryFailures
+  fragmentedRetry
   authenticatedStart policy
   committedRecords policy cert.encoded

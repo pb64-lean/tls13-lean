@@ -1,6 +1,7 @@
 module
 
 public import Tls.Client.Laws
+public import Tls.Client.StartSource
 public import Tls.Client.CertificateLaws
 public import Tls.Authentication.Bytes
 import all Tls.Client
@@ -77,6 +78,10 @@ inductive AuthenticationHistory (config : Config) : State → Prop where
       acceptKeyUpdate state message = .ok (next, wire) →
       Handshake.frame message.msgType message.body = .ok message →
       AuthenticationHistory config next
+  | retry {state next : State} {message : Handshake.Message} {wire : ByteArray} :
+      AuthenticationHistory config state →
+      acceptHelloRetryRequest state message = .ok (next, wire) →
+      Handshake.frame message.msgType message.body = .ok message → AuthenticationHistory config next
   | hello {state next : State} {message : Handshake.Message} :
       AuthenticationHistory config state →
       acceptServerHello state message = .ok next →
@@ -209,21 +214,13 @@ private theorem processAlert_authenticationView {state next : State}
     · cases h
 
 private theorem feedPlaintextHandshake_authentication {config : Config}
-    {state next : State} {fragment : ByteArray}
-    (h : feedPlaintextHandshake state fragment = .ok next)
+    {state next : State} {fragment wire : ByteArray}
+    (h : feedPlaintextHandshake state fragment = .ok (next, wire))
     (history : AuthenticationHistory config state) : AuthenticationHistory config next := by
-  unfold feedPlaintextHandshake at h
-  simp only [pure_bind] at h
-  obtain ⟨_, h⟩ := if_throw_ok h
-  obtain ⟨_, taken, h⟩ := except_bind_ok_inv h
-  split at h
-  · rename_i message rest
-    split at h
-    · exact .hello (.administrative history rfl rfl) h
-        (Handshake.takeMessage?_canonical (liftHandshake_ok taken))
-    · cases h
-  · cases h
-    exact .administrative history rfl rfl
+  rcases feedPlaintextHandshake_cases h with ⟨rfl, _⟩ | ⟨_, framed, retry | ⟨hello, _⟩⟩
+  · exact .administrative history rfl rfl
+  · exact .retry history retry framed
+  · exact .hello history hello framed
 
 private theorem processHandshakeBuffer_authentication {config : Config}
     {state next : State} {wire : ByteArray}
@@ -241,12 +238,14 @@ private theorem processHandshakeBuffer_authentication {config : Config}
     simp only [pure_bind] at h
     split at h
     · cases h
+    · cases h
     · rename_i phase
       obtain ⟨_, h⟩ := unless_ok h
       obtain ⟨extensions, he, h⟩ := except_bind_ok_inv h
       obtain ⟨alpn, ha, h⟩ := except_bind_ok_inv h
       have advanced := AuthenticationHistory.extensions adjusted phase
-        (liftHandshake_ok he) (liftHandshake_ok ha) canonical
+        (Handshake.parseEncryptedExtensions_of_detailed (liftServerHandshake_ok he))
+        (liftHandshake_ok ha) canonical
       split at h
       · obtain ⟨_, h⟩ := unless_ok h
         exact processHandshakeBuffer_authentication h advanced
@@ -353,7 +352,7 @@ private theorem processRecord_authentication {config : Config}
   split at h <;> split at h <;>
     first
       | (obtain ⟨_, h⟩ := unless_ok h; cases h; exact history)
-      | (obtain ⟨_, hp, h⟩ := except_bind_ok_inv h
+      | (obtain ⟨⟨_, _⟩, hp, h⟩ := except_bind_ok_inv h
          cases h
          exact feedPlaintextHandshake_authentication hp history)
       | (obtain ⟨_, h⟩ := unless_ok h
@@ -484,14 +483,10 @@ theorem start_run_authentication {config : Config} {initial out : Output}
 private theorem acceptServerHello_authentication_phase {state next : State}
     {message : Handshake.Message} (h : acceptServerHello state message = .ok next) :
     next.phase = .waitingEncryptedExtensions ∧ next.peerAuth = state.peerAuth ∧
-      state.phase = .waitingServerHello := by
+      state.phase.awaitingHello = true := by
   unfold acceptServerHello at h
   simp only [pure_bind] at h
   obtain ⟨phase, h⟩ := unless_ok h
-  have initial : state.phase = .waitingServerHello := by
-    cases hp : state.phase
-    · rfl
-    all_goals rw [hp] at phase; cases phase
   obtain ⟨_, _, h⟩ := except_bind_ok_inv h
   obtain ⟨_, _, h⟩ := except_bind_ok_inv h
   split at h
@@ -500,7 +495,7 @@ private theorem acceptServerHello_authentication_phase {state next : State}
     obtain ⟨_, _, h⟩ := except_bind_ok_inv h
     obtain ⟨_, _, h⟩ := except_bind_ok_inv h
     cases h
-    exact ⟨rfl, rfl, initial⟩
+    exact ⟨rfl, rfl, phase⟩
   · cases h
 
 
@@ -573,6 +568,10 @@ private theorem history_snapshot {config : Config} {state : State}
   | opened _ _ _ ih => exact snapshot_transfer ih rfl
   | keyUpdate _ _ updated _ ih =>
       exact snapshot_transfer ih (acceptKeyUpdate_authenticationView updated)
+  | retry _ accepted _ _ =>
+      obtain ⟨step⟩ := retryResult accepted
+      rw [step.updated]
+      exact ⟨(by intro h; cases h), (by intro h; cases h), (by intro h; cases h)⟩
   | hello _ accepted _ _ =>
       have phase := (acceptServerHello_authentication_phase accepted).1
       exact ⟨(by intro h; rw [phase] at h; cases h),
@@ -680,9 +679,13 @@ theorem AuthenticationHistory.policy {config : Config} {state : State}
   | keyUpdate prior connected updated _ ih =>
       have same := congrArg State.phase (acceptKeyUpdate_authenticationView updated)
       exact False.elim (unfinished (same.trans connected))
+  | retry prior accepted _ ih =>
+      obtain ⟨step⟩ := retryResult accepted
+      rw [step.updated]
+      exact ih (by rw [step.initial]; decide)
   | hello prior accepted _ ih =>
       obtain ⟨_, same, phase⟩ := acceptServerHello_authentication_phase accepted
-      exact same.trans (ih (by rw [phase]; decide))
+      exact same.trans (ih (by intro done; rw [done] at phase; cases phase))
   | extensions prior phase _ _ _ ih => exact ih (by rw [phase]; decide)
   | request prior phase _ _ ih => exact ih (by rw [phase]; decide)
   | certificate prior phase _ _ ih => exact ih (by rw [phase]; decide)
@@ -741,15 +744,15 @@ private theorem HelloSelection.append {config : Config} {state next : State}
 
 theorem AuthenticationHistory.hello_selection {config : Config} {state : State}
     (history : AuthenticationHistory config state)
-    (started : state.phase ≠ .waitingServerHello) (unfinished : state.phase ≠ .connected) :
+    (started : state.phase.awaitingHello = false) (unfinished : state.phase ≠ .connected) :
     HelloSelection config state := by
   induction history with
-  | start accepted => exact False.elim (started (start_phase accepted))
+  | start accepted => rw [start_phase accepted] at started; cases started
   | administrative prior same _ ih =>
       have phase := congrArg State.phase same
       obtain ⟨before, message, next, history, accepted, framed, hs, hc, hv, suites,
         following, canonical, bytes⟩ :=
-        ih (fun hp => started (phase.trans hp)) (fun hp => unfinished (phase.trans hp))
+        ih ((congrArg Phase.awaitingHello phase).symm.trans started) (fun hp => unfinished (phase.trans hp))
       exact ⟨before, message, next, history, accepted, framed,
         (congrArg State.handshakeSecret? same).trans hs,
         (congrArg State.clientHandshakeTrafficSecret? same).trans hc,
@@ -759,6 +762,10 @@ theorem AuthenticationHistory.hello_selection {config : Config} {state : State}
   | keyUpdate prior phase accepted _ ih =>
       have same := congrArg State.phase (acceptKeyUpdate_authenticationView accepted)
       exact False.elim (unfinished (same.trans phase))
+  | retry prior accepted framed ih =>
+      obtain ⟨step⟩ := retryResult accepted
+      rw [step.updated] at started
+      cases started
   | hello prior accepted framed ih =>
       exact ⟨_, _, _, prior, accepted, framed, rfl, rfl, rfl, rfl, [], by simp,
         (ByteArray.append_empty).symm⟩
@@ -791,6 +798,10 @@ theorem AuthenticationHistory.waiting_hello_origin {config : Config} {state : St
       have same := congrArg State.phase (acceptKeyUpdate_authenticationView accepted)
       have impossible := (same.trans phase).symm.trans waiting
       cases impossible
+  | retry prior accepted _ ih =>
+      obtain ⟨step⟩ := retryResult accepted
+      rw [step.updated] at waiting
+      cases waiting
   | hello prior accepted _ ih =>
       rw [(acceptServerHello_authentication_phase accepted).1] at waiting
       cases waiting
@@ -802,11 +813,107 @@ theorem AuthenticationHistory.waiting_hello_origin {config : Config} {state : St
       rw [completeServerHandshake_phase accepted] at waiting
       cases waiting
 
+/-- The actual ClientHello that precedes ServerHello. Its public inputs come
+from start in both cases. Only the share subset and cookie can differ after a
+retry, which also adds two canonical frames to the signed transcript. -/
+structure HelloFlight (config : Config) (initial : Output) (before : State) where
+  source : HelloSource config initial
+  message : Handshake.Message
+  shares : Option (Array Handshake.NamedGroup)
+  cookie : Option ByteArray
+  encoded : Handshake.encodeClientHello
+    { originalOffer config source.p256Public source.p384Public source.p521Public source.mlkemKeys with
+      offeredKeyShareGroups := shares, cookie } = .ok message
+  x25519Private : before.x25519Private = config.x25519Private
+  p256Private : before.p256Private = config.p256Private
+  p384Private : before.p384Private = config.p384Private
+  p521Private : before.p521Private = config.p521Private
+  mlkemKeys : before.mlkemKeys = initial.state.mlkemKeys
+  origin : authenticationView before = authenticationView initial.state ∨
+    ∃ first request second wire,
+      authenticationView first = authenticationView initial.state ∧
+      acceptHelloRetryRequest first request = .ok (second, wire) ∧
+      Handshake.frame request.msgType request.body = .ok request ∧
+      authenticationView before = authenticationView second
+  layout : before.transcript = message.encoded ∨
+    ∃ hash retry : Handshake.Message,
+      Handshake.frame hash.msgType hash.body = .ok hash ∧
+      hash.msgType = Handshake.messageHashType ∧
+      Handshake.frame retry.msgType retry.body = .ok retry ∧
+      before.transcript = hash.encoded ++ retry.encoded ++ message.encoded
+
+private theorem AuthenticationHistory.retry_origin {config : Config} {state : State}
+    (history : AuthenticationHistory config state) (waiting : state.phase = .waitingRetryServerHello) :
+    ∃ before request after wire,
+      AuthenticationHistory config before ∧
+      acceptHelloRetryRequest before request = .ok (after, wire) ∧
+      Handshake.frame request.msgType request.body = .ok request ∧
+      authenticationView state = authenticationView after := by
+  induction history with
+  | start accepted => rw [start_phase accepted] at waiting; cases waiting
+  | administrative _ same _ ih =>
+      have phase := congrArg State.phase same
+      obtain ⟨_, _, _, _, prior, accepted, framed, retained⟩ := ih (phase.symm.trans waiting)
+      exact ⟨_, _, _, _, prior, accepted, framed, same.trans retained⟩
+  | opened _ _ _ ih => exact ih waiting
+  | keyUpdate _ phase accepted _ _ =>
+      have same := congrArg State.phase (acceptKeyUpdate_authenticationView accepted)
+      cases (same.trans phase).symm.trans waiting
+  | retry prior accepted framed _ => exact ⟨_, _, _, _, prior, accepted, framed, rfl⟩
+  | hello _ accepted _ _ =>
+      rw [(acceptServerHello_authentication_phase accepted).1] at waiting
+      cases waiting
+  | extensions | request | certificate | signature => cases waiting
+  | finished _ _ accepted _ _ => rw [completeServerHandshake_phase accepted] at waiting; cases waiting
+
+private theorem AuthenticationHistory.flight {config : Config} {state : State}
+    (history : AuthenticationHistory config state) (waiting : state.phase.awaitingHello = true) :
+    ∃ initial, Client.start config = .ok initial ∧ Nonempty (HelloFlight config initial state) := by
+  rcases Phase.awaitingHello_cases waiting with initialPhase | retryPhase
+  · obtain ⟨initial, started, same⟩ := history.waiting_hello_origin initialPhase
+    obtain ⟨source⟩ := start_hello_source started
+    have kem := congrArg State.mlkemKeys same
+    exact ⟨initial, started, ⟨⟨source, source.hello, config.initialKeyShareGroups, none,
+      source.encoded, (congrArg State.x25519Private same).trans source.x25519Private,
+      (congrArg State.p256Private same).trans source.p256Private,
+      (congrArg State.p384Private same).trans source.p384Private,
+      (congrArg State.p521Private same).trans source.p521Private,
+      kem, .inl same, .inl ((congrArg State.transcript same).trans source.transcript)⟩⟩⟩
+  · obtain ⟨before, request, after, wire, prior, accepted, framed, retained⟩ :=
+      history.retry_origin retryPhase
+    obtain ⟨step⟩ := retryResult accepted
+    obtain ⟨initial, started, same⟩ := prior.waiting_hello_origin step.initial
+    obtain ⟨source⟩ := start_hello_source started
+    have offer := Option.some.inj (step.retained.symm.trans
+      ((congrArg State.initialHello? same).trans source.retained))
+    obtain ⟨_, hash, hashFrame, hashBytes, kind, body⟩ := Handshake.checkedMessageHash_ok step.checked
+    have origin := retained
+    rw [step.updated] at retained
+    refine ⟨initial, started, ⟨⟨source, step.ch2,
+      some ((step.hrr.selectedGroup.map (fun g => #[g])).getD before.offeredKeyShareGroups),
+      step.hrr.cookie, ?_, ?_, ?_, ?_, ?_, ?_,
+      .inr ⟨before, request, after, wire, same, accepted, framed, origin⟩,
+      .inr ⟨hash, request, ?_, kind, framed, ?_⟩⟩⟩⟩
+    · rw [← offer]; exact step.encoded
+    · exact (congrArg State.x25519Private retained).trans
+        ((congrArg State.x25519Private same).trans source.x25519Private)
+    · exact (congrArg State.p256Private retained).trans
+        ((congrArg State.p256Private same).trans source.p256Private)
+    · exact (congrArg State.p384Private retained).trans
+        ((congrArg State.p384Private same).trans source.p384Private)
+    · exact (congrArg State.p521Private retained).trans
+        ((congrArg State.p521Private same).trans source.p521Private)
+    · have kem := congrArg State.mlkemKeys same
+      exact (congrArg State.mlkemKeys retained).trans kem
+    · rw [kind, body]; exact hashFrame
+    · have tr := congrArg State.transcript retained
+      rw [← hashBytes]; exact tr
+
 theorem HelloSelection.start_origin {config : Config} {state : State}
     (selection : HelloSelection config state) :
     ∃ initial before message next,
       start config = .ok initial ∧
-      authenticationView before = authenticationView initial.state ∧
+      ∃ _ : HelloFlight config initial before,
       acceptServerHello before message = .ok next ∧
       Handshake.frame message.msgType message.body = .ok message ∧
       state.handshakeSecret? = next.handshakeSecret? ∧
@@ -815,16 +922,13 @@ theorem HelloSelection.start_origin {config : Config} {state : State}
       state.suite = next.suite ∧
       ∃ following : List Handshake.Message,
         (∀ message ∈ following, Handshake.frame message.msgType message.body = .ok message) ∧
-        state.transcript = (initial.state.transcript ++ message.encoded) ++ transcriptMessages following := by
+        state.transcript = (before.transcript ++ message.encoded) ++ transcriptMessages following := by
   obtain ⟨before, message, next, history, accepted, framed, hs, hc, hv, suites,
     following, canonical, bytes⟩ := selection
-  obtain ⟨initial, started, same⟩ := history.waiting_hello_origin
-    (acceptServerHello_authentication_phase accepted).2.2
-  refine ⟨initial, before, message, next, started, same, accepted, framed, hs, hc, hv, suites,
-    following, canonical, ?_⟩
-  have sourceTranscript := congrArg State.transcript same
-  change before.transcript = initial.state.transcript at sourceTranscript
-  rw [bytes, acceptServerHello_transcript accepted, sourceTranscript]
+  obtain ⟨initial, started, ⟨flight⟩⟩ := history.flight (acceptServerHello_authentication_phase accepted).2.2
+  rw [acceptServerHello_transcript accepted] at bytes
+  exact ⟨initial, before, message, next, started, flight, accepted, framed, hs, hc, hv, suites,
+    following, canonical, bytes⟩
 
 /-- Byte-level certificate, signature, Finished, and policy evidence for one
 handshake. The two transcript equalities bind the checks to the exact messages
@@ -858,6 +962,7 @@ structure PeerAuthentication (config : Config) (state : State) where
   signatureCanonical : Handshake.frame signatureMessage.msgType signatureMessage.body = .ok signatureMessage
   signatureTranscript : finishedBefore.transcript =
     signatureBefore.transcript ++ signatureMessage.encoded
+  sameSuite : finishedBefore.suite = signatureBefore.suite
   sameHandshakeSecret : finishedBefore.handshakeSecret? = signatureBefore.handshakeSecret?
   sameServerSecret : finishedBefore.serverHandshakeTrafficSecret? =
     signatureBefore.serverHandshakeTrafficSecret?
@@ -885,6 +990,7 @@ theorem AuthenticationHistory.peer_authentication {config : Config} {state : Sta
   have selectedLeaf := congrArg State.leafPublicKey? afterCertificate
   have certificateTranscript := congrArg State.transcript afterCertificate
   have signatureTranscript := congrArg State.transcript afterSignature
+  have sameSuite := congrArg State.suite afterSignature
   have sameHandshakeSecret := congrArg State.handshakeSecret? afterSignature
   have sameServerSecret := congrArg State.serverHandshakeTrafficSecret? afterSignature
   have sameClientSecret := congrArg State.clientHandshakeTrafficSecret? afterSignature
@@ -901,7 +1007,7 @@ theorem AuthenticationHistory.peer_authentication {config : Config} {state : Sta
     certificateHistory, signatureHistory, finishedHistory, certificatePhase, signaturePhase, finishedPhase,
     hello, decoded, certificateCanonical,
     selectedCertificates, selectedLeaf, certificateTranscript, signatureAccepted, signatureCanonical,
-    signatureTranscript, sameHandshakeSecret, sameServerSecret, sameClientSecret, completed,
+    signatureTranscript, sameSuite, sameHandshakeSecret, sameServerSecret, sameClientSecret, completed,
     finishedCanonical, retained, policy⟩⟩
 
 theorem start_run_peer_authentication {config : Config} {initial out : Output}
@@ -931,6 +1037,7 @@ theorem completeServerHandshake_peer_authentication {config : Config}
   have selectedLeaf := congrArg State.leafPublicKey? afterCertificate
   have certificateTranscript := congrArg State.transcript afterCertificate
   have signatureTranscript := congrArg State.transcript afterSignature
+  have sameSuite := congrArg State.suite afterSignature
   have sameHandshakeSecret := congrArg State.handshakeSecret? afterSignature
   have sameServerSecret := congrArg State.serverHandshakeTrafficSecret? afterSignature
   have sameClientSecret := congrArg State.clientHandshakeTrafficSecret? afterSignature
@@ -946,7 +1053,7 @@ theorem completeServerHandshake_peer_authentication {config : Config}
     certificateHistory, signatureHistory, history, certificatePhase, signaturePhase, phase,
     hello, decoded, certificateCanonical,
     selectedCertificates, selectedLeaf, certificateTranscript, signatureAccepted, signatureCanonical,
-    signatureTranscript, sameHandshakeSecret, sameServerSecret, sameClientSecret, completed,
+    signatureTranscript, sameSuite, sameHandshakeSecret, sameServerSecret, sameClientSecret, completed,
     finishedCanonical, rfl, policy⟩,
     rfl, rfl, rfl⟩
 
@@ -1130,7 +1237,7 @@ private theorem processRecord_deliveries {config : Config}
   split at h <;> split at h <;>
     first
       | (obtain ⟨_, h⟩ := unless_ok h; cases h; exact ⟨[], by simp [recordDeliverySources, *], rfl⟩)
-      | (obtain ⟨_, _, h⟩ := except_bind_ok_inv h; cases h; exact ⟨[], by simp [recordDeliverySources, *], rfl⟩)
+      | (obtain ⟨⟨_, _⟩, _, h⟩ := except_bind_ok_inv h; cases h; exact ⟨[], by simp [recordDeliverySources, *], rfl⟩)
       | (obtain ⟨_, h⟩ := unless_ok h
          obtain ⟨⟨_, _⟩, _, h⟩ := except_bind_ok_inv h
          cases h; exact ⟨[], by simp [recordDeliverySources, *], rfl⟩)
@@ -1358,6 +1465,10 @@ theorem AuthenticationHistory.application_read_keys {config : Config} {state : S
       subst keys
       rw [acceptKeyUpdate_authenticationView updated]
       exact .updated (ih phase before) changed
+  | retry prior accepted _ ih =>
+      obtain ⟨step⟩ := retryResult accepted
+      rw [step.updated] at connected
+      cases connected
   | hello prior accepted _ ih =>
       rw [(acceptServerHello_authentication_phase accepted).1] at connected
       cases connected

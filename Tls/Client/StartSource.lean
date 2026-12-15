@@ -11,15 +11,10 @@ public section
 
 namespace Tls.Client
 
-/-- The exact encoded ClientHello and ephemeral public shares produced by
-start. The private scalars retained for ECDHE come from the same configuration. -/
-structure HelloSource (config : Config) (initial : Output) where
-  hello : Handshake.Message
-  p256Public : Option ByteArray
-  p384Public : Option ByteArray
-  p521Public : Option ByteArray
-  mlkemKeys : Option HaclStar.MLKEM768.KeyPair
-  encoded : Handshake.encodeClientHello {
+/-- The complete public offer, including configured shares deferred to CH2. -/
+@[expose] def originalOffer (config : Config) (p256Public p384Public p521Public : Option ByteArray)
+    (mlkemKeys : Option HaclStar.MLKEM768.KeyPair) : Handshake.ClientHelloConfig :=
+  {
     random := config.clientRandom
     x25519PublicKey := HaclStar.X25519.base config.x25519Private
     p256PublicKey := p256Public
@@ -29,7 +24,20 @@ structure HelloSource (config : Config) (initial : Output) where
     serverName := config.serverName
     legacySessionId := config.legacySessionId
     alpnProtocols := config.alpnProtocols
-    cipherSuites := config.cipherSuites } = .ok hello
+    cipherSuites := config.cipherSuites
+    offeredKeyShareGroups := config.initialKeyShareGroups }
+
+/-- The exact encoded ClientHello and ephemeral public shares produced by
+start. The private scalars retained for ECDHE come from the same configuration. -/
+structure HelloSource (config : Config) (initial : Output) where
+  hello : Handshake.Message
+  p256Public : Option ByteArray
+  p384Public : Option ByteArray
+  p521Public : Option ByteArray
+  mlkemKeys : Option HaclStar.MLKEM768.KeyPair
+  encoded : Handshake.encodeClientHello (originalOffer config p256Public p384Public p521Public mlkemKeys) =
+    .ok hello
+  retained : initial.state.initialHello? = some (originalOffer config p256Public p384Public p521Public mlkemKeys)
   transcript : initial.state.transcript = hello.encoded
   x25519Private : initial.state.x25519Private = config.x25519Private
   p256Private : initial.state.p256Private = config.p256Private
@@ -106,7 +114,7 @@ theorem start_hello_source {config : Config} {initial : Output}
         obtain ⟨hello, encoded, accepted⟩ := except_bind_ok_inv accepted
         obtain ⟨_, _, accepted⟩ := except_bind_ok_inv accepted
         cases accepted
-        refine ⟨⟨hello, none, p384, p521, keys, liftHandshake_ok encoded,
+        refine ⟨⟨hello, none, p384, p521, keys, liftHandshake_ok encoded, rfl,
           rfl, rfl, selected.symm, rfl, rfl, rfl, fun _ => rfl, ?_,
           (largerPublicKey_source generated384).1, (largerPublicKey_source generated521).1,
           (largerPublicKey_source generated384).2, (largerPublicKey_source generated521).2,
@@ -133,7 +141,7 @@ theorem start_hello_source {config : Config} {initial : Output}
           obtain ⟨hello, encoded, accepted⟩ := except_bind_ok_inv accepted
           obtain ⟨_, _, accepted⟩ := except_bind_ok_inv accepted
           cases accepted
-          refine ⟨⟨hello, some publicKey, p384, p521, keys, liftHandshake_ok encoded,
+          refine ⟨⟨hello, some publicKey, p384, p521, keys, liftHandshake_ok encoded, rfl,
             rfl, rfl, selected.symm, rfl, rfl, rfl, ?_, ?_,
             (largerPublicKey_source generated384).1, (largerPublicKey_source generated521).1,
             (largerPublicKey_source generated384).2, (largerPublicKey_source generated521).2,

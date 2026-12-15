@@ -8,10 +8,10 @@ public section
 
 namespace Tls.Handshake
 
-private theorem parsed_body_keyShares {msg : Message} {hello : ClientHello}
+private theorem parsed_body_offers {msg : Message} {hello : ClientHello}
     {random legacySessionId : ByteArray} {cipherSuites : List UInt16}
     {extensions : List Extension} {keyData : ByteArray}
-    {groupIds : Array UInt16} {shares : Array ClientKeyShare}
+    {groupIds : Array UInt16} {shares : Array ClientKeyShare} {cookie : Option ByteArray}
     (hty : msg.msgType = clientHelloType)
     (hbody : msg.body = clientHelloBody random legacySessionId cipherSuites extensions)
     (hR : random.size = 32) (hsid : legacySessionId.size < 2 ^ 8)
@@ -24,7 +24,9 @@ private theorem parsed_body_keyShares {msg : Message} {hello : ClientHello}
       (fun a b => (a.extensionType == b.extensionType) = false))
     (hKSmem : { extensionType := keyShareExtension, data := keyData } ∈ extensions)
     (hKSparse : parseClientKeyShare keyData = .ok (groupIds, shares))
-    (parsed : parseClientHello msg = .ok hello) : hello.keyShares = shares := by
+    (hCookie : parseOptionalExtension extensions.toArray cookieExtension none parseCookie = .ok cookie)
+    (parsed : parseClientHello msg = .ok hello) :
+    hello.keyShares = shares ∧ hello.cookie = cookie := by
   have s2 : (appendUInt16 ByteArray.empty legacyTls12Version).size = 2 := rfl
   have s1 : ∀ b : UInt8, (ByteArray.empty.push b).size = 1 := fun _ => rfl
   have se : ∀ n : Nat, (appendUInt16 ByteArray.empty (UInt16.ofNat n)).size = 2 :=
@@ -143,9 +145,9 @@ private theorem parsed_body_keyShares {msg : Message} {hello : ClientHello}
   rw [if_neg hAtEnd] at parsed
   simp only [r6, requireEnd_eval (context := "ClientHello") hend,
     parseExtensions_extensionsBytes extensions hesz hedist,
-    parseOptionalExtension_some hKS, hKSparse] at parsed
+    parseOptionalExtension_some hKS, hKSparse, hCookie] at parsed
   repeat' first | split at parsed | cases parsed
-  rfl
+  exact ⟨rfl, rfl⟩
 
 private def optionalExtensions (tag : UInt16) (data : Option ByteArray) : List Extension :=
   data.toList.map fun bytes => ⟨tag, bytes⟩
@@ -190,6 +192,26 @@ private theorem alpnExtensionBytes_spec {protocols : Array String} {bytes : Byte
     obtain ⟨_, _, encoded⟩ := bind_ok_ex encoded
     exact Or.inr ⟨_, encodeExtension_eq encoded⟩
 
+private theorem cookieExtensionBytes_spec {cookie : Option ByteArray} {bytes : ByteArray}
+    (encoded : cookieExtensionBytes cookie = .ok bytes) :
+    ∃ data : Option ByteArray,
+      bytes = extensionsBytes (optionalExtensions cookieExtension data) ∧
+      (match data with
+      | none => cookie = none
+      | some d => parseCookie d = .ok cookie) := by
+  cases cookie with
+  | none => exact ⟨none, (Except.ok.inj encoded).symm, rfl⟩
+  | some cookie =>
+    simp only [cookieExtensionBytes, pure_bind] at encoded
+    split at encoded
+    · cases encoded
+    · rename_i nonempty
+      obtain ⟨data, hvector, encoded⟩ := bind_ok_ex encoded
+      obtain ⟨size, rfl⟩ := encodeVector16_ok hvector
+      obtain ⟨_, body⟩ := encodeExtension_eq encoded
+      refine ⟨some _, ?_, parseCookie_eq size (Bool.eq_false_iff.mpr nonempty)⟩
+      simpa [optionalExtensions, extensionsBytes] using body
+
 private def offeredKeyShares (cfg : ClientHelloConfig) : List (UInt16 × ByteArray) :=
   cfg.keyShares
 
@@ -204,6 +226,18 @@ private theorem keyShareClientExtension_spec {cfg : ClientHelloConfig} {bytes : 
   rw [hbytes] at result
   exact result
 
+private theorem keyShareEntriesBytes_size_le {xs ys : List (UInt16 × ByteArray)}
+    (sub : xs.Sublist ys) :
+    (keyShareEntriesBytes xs).size ≤ (keyShareEntriesBytes ys).size := by
+  induction sub with
+  | slnil => exact Nat.le_refl _
+  | cons _ _ ih =>
+    rw [keyShareEntriesBytes, ByteArray.size_append]
+    omega
+  | cons_cons _ _ ih =>
+    rw [keyShareEntriesBytes, keyShareEntriesBytes, ByteArray.size_append, ByteArray.size_append]
+    omega
+
 private theorem offeredKeyShares_parse (cfg : ClientHelloConfig)
     (hx : cfg.x25519PublicKey.size = 32)
     (hp : ∀ key, cfg.p256PublicKey = some key → key.size = 65)
@@ -213,21 +247,32 @@ private theorem offeredKeyShares_parse (cfg : ClientHelloConfig)
     parseClientKeyShare (clientKeyShareExtension (offeredKeyShares cfg)).data =
       .ok (((offeredKeyShares cfg).map Prod.fst).toArray,
         knownKeyShares (offeredKeyShares cfg)) := by
-  apply parseClientKeyShare_body
-  all_goals
-    cases h256 : cfg.p256PublicKey <;> cases h384 : cfg.p384PublicKey <;>
-      cases h521 : cfg.p521PublicKey <;> cases hhybrid : cfg.hybridPublicKey <;>
-      simp_all [offeredKeyShares, ClientHelloConfig.keyShares, keyShareEntriesBytes,
-        keyShareEntryBytes, appendUInt16, ByteArray.isEmpty, or_imp,
-        x25519Group, secp256r1Group, secp384r1Group, secp521r1Group, x25519mlkem768Group]
+  have sub : (offeredKeyShares cfg).Sublist cfg.allKeyShares := List.filter_sublist
+  suffices valid :
+      (keyShareEntriesBytes cfg.allKeyShares).size < 2 ^ 16 ∧
+      (∀ e ∈ cfg.allKeyShares, e.2.size < 2 ^ 16) ∧
+      (∀ e ∈ cfg.allKeyShares, e.2.isEmpty = false) ∧
+      cfg.allKeyShares.Pairwise (fun a b => (a.1 == b.1) = false) from
+    parseClientKeyShare_body
+      (Nat.lt_of_le_of_lt (keyShareEntriesBytes_size_le sub) valid.1)
+      (fun e member => valid.2.1 e (sub.subset member))
+      (fun e member => valid.2.2.1 e (sub.subset member))
+      (List.Pairwise.sublist sub valid.2.2.2)
+  clear sub
+  cases h256 : cfg.p256PublicKey <;> cases h384 : cfg.p384PublicKey <;>
+    cases h521 : cfg.p521PublicKey <;> cases hhybrid : cfg.hybridPublicKey <;>
+    simp_all [ClientHelloConfig.allKeyShares, ClientHelloConfig.configuredShares,
+      NamedGroup.toUInt16, keyShareEntriesBytes,
+      keyShareEntryBytes, appendUInt16, ByteArray.isEmpty, or_imp,
+      x25519Group, secp256r1Group, secp384r1Group, secp521r1Group, x25519mlkem768Group]
   all_goals
     repeat' first | intro x | constructor
   all_goals
     subst_vars
     simp_all
 
-private theorem checkLargerPublicKey_width {size : Nat} {key : Option ByteArray} {unit : Unit}
-    (checked : checkLargerPublicKey size key = .ok unit) :
+private theorem checkLargerPublicKey_width {size : Nat} {key : Option ByteArray} {result : Unit}
+    (checked : checkLargerPublicKey size key = .ok result) :
     ∀ bytes, key = some bytes → bytes.size = size := by
   intro bytes selected
   simp only [selected, checkLargerPublicKey] at checked
@@ -235,6 +280,19 @@ private theorem checkLargerPublicKey_width {size : Nat} {key : Option ByteArray}
   · rename_i valid
     exact eq_of_beq (Bool.and_eq_true_iff.mp valid).1
   · cases checked
+
+private theorem supportedGroupsClientExtension_spec {cfg : ClientHelloConfig}
+    {bytes : ByteArray} (encoded : supportedGroupsClientExtension cfg = .ok bytes) :
+    ∃ data, bytes = extensionBytes ⟨supportedGroupsExtension, data⟩ := by
+  unfold supportedGroupsClientExtension at encoded
+  simp only [pure_bind] at encoded
+  split at encoded
+  · split at encoded
+    · obtain ⟨data, _, encoded⟩ := bind_ok_ex encoded
+      exact ⟨data, (encodeExtension_eq encoded).2⟩
+    · cases encoded
+  · obtain ⟨data, _, encoded⟩ := bind_ok_ex encoded
+    exact ⟨data, (encodeExtension_eq encoded).2⟩
 
 private theorem encodeClientHello_body {cfg : ClientHelloConfig} {msg : Message}
     (encoded : encodeClientHello cfg = .ok msg) :
@@ -252,7 +310,9 @@ private theorem encodeClientHello_body {cfg : ClientHelloConfig} {msg : Message}
       (extensionsBytes extensions).size < 2 ^ 16 ∧
       (∀ e ∈ extensions, e.data.size < 2 ^ 16) ∧
       extensions.Pairwise (fun a b => (a.extensionType == b.extensionType) = false) ∧
-      clientKeyShareExtension (offeredKeyShares cfg) ∈ extensions := by
+      clientKeyShareExtension (offeredKeyShares cfg) ∈ extensions ∧
+      parseOptionalExtension extensions.toArray cookieExtension none parseCookie =
+        .ok cfg.cookie := by
   unfold encodeClientHello at encoded
   obtain ⟨hr, encoded⟩ | ⟨_, encoded⟩ := ite_ok_cases encoded
   rotate_left
@@ -282,6 +342,7 @@ private theorem encodeClientHello_body {cfg : ClientHelloConfig} {msg : Message}
   obtain ⟨keys, hkeys, encoded⟩ := bind_ok_ex encoded
   obtain ⟨names, hnames, encoded⟩ := bind_ok_ex encoded
   obtain ⟨alpn, halpn, encoded⟩ := bind_ok_ex encoded
+  obtain ⟨cookie, hcookie, encoded⟩ := bind_ok_ex encoded
   obtain ⟨sid, hsidbytes, encoded⟩ := bind_ok_ex encoded
   obtain ⟨ciphers, hciphers, encoded⟩ := bind_ok_ex encoded
   obtain ⟨compression, hcompression, encoded⟩ := bind_ok_ex encoded
@@ -302,33 +363,33 @@ private theorem encodeClientHello_body {cfg : ClientHelloConfig} {msg : Message}
   obtain ⟨hextSize, hextBytes⟩ := encodeVector16_ok hextBytes
   unfold supportedVersionsClientExtension at hver
   obtain ⟨versionData, _, hver⟩ := bind_ok_ex hver
-  obtain ⟨hverSize, hver⟩ := encodeExtension_eq hver
-  unfold supportedGroupsClientExtension at hgroups
-  obtain ⟨groupData, _, hgroups⟩ := bind_ok_ex hgroups
-  obtain ⟨hgroupSize, hgroups⟩ := encodeExtension_eq hgroups
+  obtain ⟨_, hver⟩ := encodeExtension_eq hver
+  obtain ⟨groupData, hgroups⟩ := supportedGroupsClientExtension_spec hgroups
   unfold signatureAlgorithmsClientExtension at halgorithms
   obtain ⟨algorithmData, _, halgorithms⟩ := bind_ok_ex halgorithms
-  obtain ⟨halgorithmSize, halgorithms⟩ := encodeExtension_eq halgorithms
-  obtain ⟨hkeySize, hkeys⟩ := keyShareClientExtension_spec hkeys
-  obtain ⟨nameData, hnameSize, hnames⟩ := serverNameExtensionBytes_spec hnames
-  obtain ⟨alpnData, halpnSize, halpn⟩ := alpnExtensionBytes_spec halpn
+  obtain ⟨_, halgorithms⟩ := encodeExtension_eq halgorithms
+  obtain ⟨_, hkeys⟩ := keyShareClientExtension_spec hkeys
+  obtain ⟨nameData, _, hnames⟩ := serverNameExtensionBytes_spec hnames
+  obtain ⟨alpnData, _, halpn⟩ := alpnExtensionBytes_spec halpn
+  obtain ⟨cookieData, hcookie, echoed⟩ := cookieExtensionBytes_spec hcookie
   let extensions : List Extension :=
     [⟨supportedVersionsExtension, versionData⟩,
       ⟨supportedGroupsExtension, groupData⟩,
       ⟨signatureAlgorithmsExtension, algorithmData⟩,
       clientKeyShareExtension (offeredKeyShares cfg)] ++
     optionalExtensions serverNameExtension nameData ++
-    optionalExtensions alpnExtension alpnData
-  have wire : versions ++ groups ++ algorithms ++ keys ++ names ++ alpn =
+    optionalExtensions alpnExtension alpnData ++
+    optionalExtensions cookieExtension cookieData
+  have wire : versions ++ groups ++ algorithms ++ keys ++ names ++ alpn ++ cookie =
       extensionsBytes extensions := by
-    rw [hver, hgroups, halgorithms, hkeys, hnames, halpn]
-    cases nameData <;> cases alpnData <;>
+    rw [hver, hgroups, halgorithms, hkeys, hnames, halpn, hcookie]
+    cases nameData <;> cases alpnData <;> cases cookieData <;>
       simp [extensions, optionalExtensions, extensionsBytes, ByteArray.append_assoc]
   have cipherNonempty : cfg.cipherSuites.toList.map CipherSuite.code ≠ [] := by
     simpa [Array.isEmpty] using hciphersNonempty
   refine ⟨hr', hx', hp', checkLargerPublicKey_width hp384,
     checkLargerPublicKey_width hp521, ?_, by omega, by rw [hframe], hciphersSize, cipherNonempty,
-    extensions, ?_, ?_, ?_, ?_, ?_⟩
+    extensions, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro key selected
     simp only [selected, checkHybridPublicKey] at hhybrid
     split at hhybrid
@@ -337,59 +398,126 @@ private theorem encodeClientHello_body {cfg : ClientHelloConfig} {msg : Message}
   · rw [hframe]
     dsimp only
     rw [hsidbytes, hciphers, hcompression, hextBytes, wire]
-    simp [clientHelloBody, uint16ListBytes]
+    simp [clientHelloBody]
   · rw [← wire]
     exact hextSize
-  · intro e member
-    simp only [extensions, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at member
-    obtain ((rfl | rfl | rfl | rfl) | member) | member := member
-    · exact hverSize
-    · exact hgroupSize
-    · exact halgorithmSize
-    · exact hkeySize
-    · obtain ⟨data, hdata, rfl⟩ := List.mem_map.mp member
-      exact hnameSize data (by simpa using hdata)
-    · obtain ⟨data, hdata, rfl⟩ := List.mem_map.mp member
-      exact halpnSize data (by simpa using hdata)
-  · cases nameData <;> cases alpnData <;>
+  · apply extension_sizes
+    rw [← wire]
+    exact hextSize
+  · cases nameData <;> cases alpnData <;> cases cookieData <;>
       simp [extensions, optionalExtensions, clientKeyShareExtension,
         supportedVersionsExtension, supportedGroupsExtension, signatureAlgorithmsExtension,
-        keyShareExtension, serverNameExtension, alpnExtension]
+        keyShareExtension, serverNameExtension, alpnExtension, cookieExtension]
   · simp [extensions]
+  · cases cookieData with
+    | none =>
+      change cfg.cookie = none at echoed
+      rw [echoed]
+      cases nameData <;> cases alpnData <;> rfl
+    | some data => cases nameData <;> cases alpnData <;> exact echoed
 
-/-- Parsing a generated ClientHello preserves every supplied public share,
+private theorem encodeClientHello_parse_offers {cfg : ClientHelloConfig}
+    {msg : Message} {hello : ClientHello}
+    (encoded : encodeClientHello cfg = .ok msg)
+    (parsed : parseClientHello msg = .ok hello) :
+    hello.keyShares = knownKeyShares cfg.keyShares ∧ hello.cookie = cfg.cookie := by
+  obtain ⟨hr, hx, hp, hp384, hp521, hhybrid, hsid, hty, hcsSize, hcsNonempty, extensions,
+    hbody, hsize, hsizes, hdistinct, hmem, hCookie⟩ := encodeClientHello_body encoded
+  exact parsed_body_offers hty hbody hr (by omega) hsid
+    hcsSize hcsNonempty hsize hsizes hdistinct hmem
+    (offeredKeyShares_parse cfg hx hp hp384 hp521 hhybrid) hCookie parsed
+
+/-- Parsing a generated ClientHello preserves every offered public share,
 including optional larger NIST groups, in the exact emission order. -/
 theorem encodeClientHello_parse_keyShares {cfg : ClientHelloConfig}
     {msg : Message} {hello : ClientHello}
     (encoded : encodeClientHello cfg = .ok msg)
     (parsed : parseClientHello msg = .ok hello) :
-    hello.keyShares = knownKeyShares cfg.keyShares := by
-  obtain ⟨hr, hx, hp, hp384, hp521, hhybrid, hsid, hty, hcsSize, hcsNonempty, extensions,
-    hbody, hsize, hsizes, hdistinct, hmem⟩ := encodeClientHello_body encoded
-  exact parsed_body_keyShares hty hbody hr (by omega) hsid
-    hcsSize hcsNonempty hsize hsizes hdistinct hmem
-    (offeredKeyShares_parse cfg hx hp hp384 hp521 hhybrid) parsed
+    hello.keyShares = knownKeyShares cfg.keyShares :=
+  (encodeClientHello_parse_offers encoded parsed).1
 
-/-- Each group lookup in the emitted first flight returns the public value
-derived for that same configured ephemeral. -/
+/-- The echoed cookie survives ClientHello encoding and parsing byte for byte,
+including when SNI and ALPN are present. An absent cookie stays absent. -/
+theorem encodeClientHello_parse_cookie {cfg : ClientHelloConfig}
+    {msg : Message} {hello : ClientHello}
+    (encoded : encodeClientHello cfg = .ok msg)
+    (parsed : parseClientHello msg = .ok hello) : hello.cookie = cfg.cookie :=
+  (encodeClientHello_parse_offers encoded parsed).2
+
+private theorem namedGroup_code {id : UInt16} {group : NamedGroup}
+    (h : NamedGroup.ofUInt16? id = some group) : id = group.toUInt16 := by
+  unfold NamedGroup.ofUInt16? at h
+  split at h <;> cases h <;> rfl
+
+private theorem find_knownKeySharesLoop (group : NamedGroup) (shares : List (UInt16 × ByteArray))
+    (out : Array ClientKeyShare) :
+    (((knownKeySharesLoop shares out).find? (fun s => s.group == group)).map (·.keyExchange)) =
+      ((out.find? (fun s => s.group == group)).map (·.keyExchange)).or
+        ((shares.find? (fun e => e.1 == group.toUInt16)).map Prod.snd) := by
+  have groupEq (a b : NamedGroup) : (a == b) = (a.toUInt16 == b.toUInt16) := by
+    cases a <;> cases b <;> rfl
+  induction shares generalizing out with
+  | nil => simp [knownKeySharesLoop]
+  | cons e tail ih =>
+    rw [knownKeySharesLoop, ih]
+    unfold pushKnownKeyShare
+    cases groupId : NamedGroup.ofUInt16? e.1 with
+    | none =>
+      have ne : e.1 ≠ group.toUInt16 := by
+        intro eq
+        rw [eq, NamedGroup.ofUInt16?_toUInt16] at groupId
+        cases groupId
+      simp [ne]
+    | some g =>
+      simp only [Array.find?_push, Option.map_or, Option.or_assoc, List.find?_cons,
+        namedGroup_code groupId, groupEq]
+      cases g.toUInt16 == group.toUInt16 <;> simp
+
+private theorem find_offeredKeyShares (cfg : ClientHelloConfig) (group : NamedGroup) :
+    ((knownKeyShares cfg.keyShares).find? (fun s => s.group == group)).map (·.keyExchange) =
+      if cfg.offersKeyShareId group.toUInt16 then
+        (cfg.allKeyShares.find? (fun e => e.1 == group.toUInt16)).map Prod.snd
+      else none := by
+  unfold knownKeyShares ClientHelloConfig.keyShares
+  rw [find_knownKeySharesLoop, List.find?_filter]
+  by_cases offered : cfg.offersKeyShareId group.toUInt16 = true
+  · have eq : (fun e : UInt16 × ByteArray =>
+        decide (cfg.offersKeyShareId e.1 = true ∧ (e.1 == group.toUInt16) = true)) =
+        (fun e => e.1 == group.toUInt16) := by
+      funext e
+      by_cases equal : e.1 = group.toUInt16 <;> simp [equal, offered]
+    rw [eq, ite_eq_left offered]
+    rfl
+  · rw [ite_eq_right offered, List.find?_eq_none.mpr]
+    · rfl
+    · intro e _
+      simp only [decide_eq_true_eq, beq_iff_eq]
+      rintro ⟨included, eq⟩
+      exact offered (eq ▸ included)
+
+/-- A group lookup returns the exact public value for a selected configured
+ephemeral, and no share for a deferred group. This covers both ClientHellos. -/
 theorem encodeClientHello_parse_share {cfg : ClientHelloConfig}
     {msg : Message} {hello : ClientHello}
     (encoded : encodeClientHello cfg = .ok msg)
     (parsed : parseClientHello msg = .ok hello) (group : NamedGroup) :
     ((hello.keyShares.find? (fun share => share.group == group)).map (·.keyExchange)) =
-      match group with
-      | .x25519 => some cfg.x25519PublicKey
-      | .secp256r1 => cfg.p256PublicKey
-      | .secp384r1 => cfg.p384PublicKey
-      | .secp521r1 => cfg.p521PublicKey
-      | .x25519mlkem768 => cfg.hybridPublicKey := by
-  have groupEq (a b : NamedGroup) : (a == b) = decide (a = b) := by
-    cases a <;> cases b <;> rfl
-  rw [encodeClientHello_parse_keyShares encoded parsed]
+      if cfg.offersKeyShareId group.toUInt16 then
+        match group with
+        | .x25519 => some cfg.x25519PublicKey
+        | .secp256r1 => cfg.p256PublicKey
+        | .secp384r1 => cfg.p384PublicKey
+        | .secp521r1 => cfg.p521PublicKey
+        | .x25519mlkem768 => cfg.hybridPublicKey
+      else none := by
+  rw [encodeClientHello_parse_keyShares encoded parsed, find_offeredKeyShares]
+  split
+  case isFalse => rfl
   cases group <;> cases h256 : cfg.p256PublicKey <;>
-    cases h384 : cfg.p384PublicKey <;> cases h521 : cfg.p521PublicKey <;> cases hhybrid : cfg.hybridPublicKey <;>
-    simp [ClientHelloConfig.keyShares, h256, h384, h521, hhybrid, knownKeyShares,
-      knownKeySharesLoop, pushKnownKeyShare, NamedGroup.ofUInt16?,
-      x25519Group, secp256r1Group, secp384r1Group, secp521r1Group, x25519mlkem768Group, groupEq]
+    cases h384 : cfg.p384PublicKey <;> cases h521 : cfg.p521PublicKey <;>
+    cases hhybrid : cfg.hybridPublicKey <;>
+    simp [ClientHelloConfig.allKeyShares, ClientHelloConfig.configuredShares,
+      h256, h384, h521, hhybrid, NamedGroup.toUInt16,
+      x25519Group, secp256r1Group, secp384r1Group, secp521r1Group, x25519mlkem768Group]
 
 end Tls.Handshake

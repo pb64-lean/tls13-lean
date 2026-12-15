@@ -89,8 +89,8 @@ private def expectNoCipher (label : String) (result : Except Server.Error α) : 
 private def expectMissingExtension (label : String) (extensionType : UInt16)
     (result : Except Server.Error α) : IO Unit :=
   match result with
-  | .error (.missingRequiredExtension actual) =>
-      unless actual == extensionType do
+  | .error error@(.missingRequiredExtension actual) =>
+      unless actual == extensionType && error.fatalAlertDescription? == some 109 do
         throw (IO.userError
           s!"{label}: wrong missing extension {actual}, expected {extensionType}")
   | .error error => throw (IO.userError s!"{label}: wrong error: {error}")
@@ -98,7 +98,9 @@ private def expectMissingExtension (label : String) (extensionType : UInt16)
 
 private def expectInvalidRetry (label : String) (result : Except Server.Error α) : IO Unit :=
   match result with
-  | .error (.invalidRetryClientHello _) => pure ()
+  | .error error@(.invalidRetryClientHello _) =>
+      unless error.fatalAlertDescription? == some 47 do
+        throw (IO.userError s!"{label} did not map to illegal_parameter")
   | .error error => throw (IO.userError s!"{label}: wrong error: {error}")
   | .ok _ => throw (IO.userError s!"{label}: unexpectedly succeeded")
 
@@ -141,7 +143,7 @@ private def checkRetryFlight (label : String) (offered : Handshake.Message)
   let retry ← unwrap s!"{label}: parse HelloRetryRequest"
     (Handshake.parseHelloRetryRequest message)
   check s!"{label}: wrong retry group, cipher, or session ID"
-    (retry.selectedGroup == .x25519 &&
+    (retry.selectedGroup == some .x25519 && retry.cookie.isNone &&
       retry.cipherSuite == Handshake.tlsChaCha20Poly1305Sha256 &&
       retry.legacySessionIdEcho == hello.legacySessionId)
   let (synthetic, tail) ← unwrap s!"{label}: decode retry transcript"
@@ -176,6 +178,117 @@ private def richExtensions : ByteArray :=
   -- In particular, supported_versions and supported_groups are not first and
   -- key_share precedes supported_groups.
   greaseExtension ++ keyShareExtension ++ alpn ++ versions ++ sni ++ signatures ++ groups
+
+/-- Build a retry independently of the encoder so invalid and reordered
+extensions reach the parser unchanged. -/
+private def makeRetry (extensions : ByteArray) : IO Handshake.Message :=
+  unwrap "frame retry" (Handshake.frame Handshake.serverHelloType
+    (u16 0x0303 ++ Handshake.helloRetryRequestRandom ++ v8 .empty ++
+      u16 0x1302 ++ ByteArray.mk #[0] ++ v16 extensions))
+
+private def testRetryCodecs : IO Unit := do
+  let version := ext 43 (u16 0x0304)
+  let share := ext 51 (u16 Handshake.secp256r1Group)
+  let cookie := ByteArray.mk #[0, 0xff, 3, 0]
+  let cookieExt := ext 44 (v16 cookie)
+  let reordered ← makeRetry (cookieExt ++ share ++ version)
+  let parsed ← unwrap "parse reordered HRR" (Handshake.parseHelloRetryRequest reordered)
+  check "reordered HRR fields"
+    (parsed.selectedGroup == some .secp256r1 && parsed.cookie == some cookie &&
+      parsed.cipherSuite == 0x1302 && parsed.encoded == reordered.encoded)
+  for (label, extensions) in [
+      ("no change", version), ("missing version", share),
+      ("wrong version", ext 43 (u16 0x0303) ++ cookieExt),
+      ("trailing version", ext 43 ((u16 0x0304).push 0) ++ share),
+      ("duplicate version", version ++ share ++ version),
+      ("duplicate key_share", version ++ share ++ share),
+      ("duplicate cookie", version ++ cookieExt ++ cookieExt),
+      ("unknown group", version ++ ext 51 (u16 0x7a7a)),
+      ("trailing group", version ++ ext 51 ((u16 Handshake.x25519Group).push 0)),
+      ("unknown extension", version ++ share ++ ext 0x7a7a .empty),
+      ("disallowed PSK", version ++ cookieExt ++ ext 41 (u16 0))] do
+    expectError s!"HRR accepted {label}" (Handshake.parseHelloRetryRequest (← makeRetry extensions))
+
+  let config : Handshake.ClientHelloConfig := {
+    random := repeated 32 0x81, x25519PublicKey := repeated 32 0x82
+    p256PublicKey := ByteArray.mk #[4] ++ repeated 64 0x83
+    offeredKeyShareGroups := some #[.secp256r1] }
+  expectError "encoded HRR requesting no change" (Handshake.encodeHelloRetryRequest .empty none)
+  for invalid in [ByteArray.empty, repeated 65536 0xff] do
+    expectError "encoded invalid HRR cookie"
+      (Handshake.encodeHelloRetryRequest .empty (some .x25519) 0x1302 (some invalid))
+    expectError "encoded invalid ClientHello cookie"
+      (Handshake.encodeClientHello {config with cookie := some invalid})
+  for badBody in [ByteArray.empty, u16 0, (u16 2).push 1, (v16 cookie).push 0] do
+    let badExt := ext 44 badBody
+    expectError "HRR accepted malformed cookie"
+      (Handshake.parseHelloRetryRequest (← makeRetry (version ++ share ++ badExt)))
+    let ch ← unwrap "frame malformed cookie" (makeClientHello (some (richExtensions ++ badExt)))
+    expectError "ClientHello accepted malformed cookie" (Handshake.parseClientHello ch)
+  for bytes in [ByteArray.mk #[0], cookie, repeated 257 0x55] do
+    for group in [none, some Handshake.NamedGroup.secp256r1] do
+      let hrr ← unwrap "encode retry with cookie"
+        (Handshake.encodeHelloRetryRequest .empty group 0x1302 (some bytes))
+      let retry ← unwrap "parse retry with cookie" (Handshake.parseHelloRetryRequest hrr)
+      check "HRR cookie length or payload changed"
+        (retry.selectedGroup == group && retry.cookie == some bytes &&
+          retry.extensions.any (fun e => e.extensionType == 44 && e.data == v16 bytes))
+    let encoded ← unwrap "encode ClientHello cookie"
+      (Handshake.encodeClientHello {config with cookie := some bytes})
+    let ch ← unwrap "parse ClientHello cookie" (Handshake.parseClientHello encoded)
+    check "ClientHello cookie length or payload changed"
+      (ch.cookie == some bytes && ch.extensions.any
+        (fun e => e.extensionType == 44 && e.data == v16 bytes))
+    check "advertised groups coupled to eager shares"
+      (ch.supportedGroups == #[.x25519, .secp256r1] &&
+        ch.keyShareGroupIds == #[Handshake.secp256r1Group] &&
+        ch.keyShares.map (·.keyExchange) == config.p256PublicKey.toArray)
+
+private def testRetryCookies (config : Server.Config) : IO Unit := do
+  let wire := fun extensions => do
+    let message ← unwrap "frame retry ClientHello" (makeClientHello (some extensions))
+    unwrapRecord "record retry ClientHello" (Record.encodePlaintext .handshake message.encoded)
+  let cookie := ByteArray.mk #[0x81, 0, 0xff]
+  let server := Server.start {config with retryCookie := some cookie}
+  let baseExtensions := ext 43 (v8 (u16 0x0304)) ++
+    ext 10 (v16 (u16 0x7a7a ++ u16 Handshake.x25519Group)) ++
+    ext 13 (v16 (u16 Handshake.ed25519))
+  let share := keyShare Handshake.x25519Group (repeated 32 0x61)
+  let grease := keyShare 0x7a7a (ByteArray.mk #[0xaa])
+  let eager := baseExtensions ++ ext 51 (v16 (grease ++ share))
+  let deferred := baseExtensions ++ ext 51 (v16 .empty)
+  let single := baseExtensions ++ ext 51 (v16 share)
+  for invalid in [ByteArray.empty, repeated 65536 0xff] do
+    let .error (.invalidConfig _) := Server.feed
+        (Server.start {config with retryCookie := some invalid}) (← wire eager)
+      | throw (IO.userError "server allowed an invalid retryCookie configuration")
+  let noCookie ← unwrapServer "request key share only"
+    (Server.feed (Server.start config) (← wire deferred))
+  expectInvalidRetry "unrequested CH2 cookie"
+    (Server.feed noCookie.state (← wire (single ++ ext 44 (v16 cookie))))
+  for cookieOnly in [true, false] do
+    let first := if cookieOnly then eager else deferred
+    let second := if cookieOnly then eager else single
+    let flight ← unwrapServer "request retry cookie" (Server.feed server (← wire first))
+    check "wrong cookie retry state" (flight.state.expectedCookie? == some cookie &&
+      flight.state.retryGroup? == (if cookieOnly then none else some .x25519))
+    expectMissingExtension "missing CH2 cookie" Handshake.cookieExtension
+      (Server.feed flight.state (← wire second))
+    expectInvalidRetry "mismatched CH2 cookie"
+      (Server.feed flight.state (← wire (second ++ ext 44 (v16 (cookie.set! 0 0x82)))))
+    if cookieOnly then
+      -- A changed opaque share is invisible in the list of recognized groups.
+      for changed in [share, grease.set! (grease.size - 1) 0xbb ++ share,
+          grease ++ share.set! (share.size - 1) 0x62] do
+        let altered := baseExtensions ++ ext 51 (v16 changed) ++ ext 44 (v16 cookie)
+        expectInvalidRetry "cookie-only retry changed key_share"
+          (Server.feed flight.state (← wire altered))
+    let accepted ← unwrapServer "accept echoed cookie"
+      (Server.feed flight.state (← wire (second ++ ext 44 (v16 cookie))))
+    check "server retained retry cookie after CH2"
+      (accepted.state.phase == .waitingClientFinished && accepted.state.expectedCookie?.isNone &&
+        accepted.state.retryCookie.isNone && accepted.state.retryHello?.isNone &&
+        accepted.state.retryGroup?.isNone)
 
 private def testRequiredExtensionAndEmptyRecordFailures
     (serverConfig : Server.Config) : IO Unit := do
@@ -283,6 +396,8 @@ def main : IO Unit := do
     signingKey := .ed25519 (repeated 32 0x73)
     alpnProtocols := ["http/1.1", "h2"]
   }
+  testRetryCodecs
+  testRetryCookies richServerConfig
 
   -- Reassemble one PQ-sized ClientHello across three handshake records and
   -- three unrelated TCP delivery boundaries. The first TCP chunk even ends
@@ -419,7 +534,7 @@ def main : IO Unit := do
   let parsedRetry ← unwrap "parse emitted HRR"
     (Handshake.parseHelloRetryRequest retryMessage)
   check "server's HRR requested the wrong group"
-    (parsedRetry.selectedGroup == .x25519)
+    (parsedRetry.selectedGroup == some .x25519 && parsedRetry.cookie.isNone)
   check "server's HRR did not echo session ID"
     (parsedRetry.legacySessionIdEcho == emptyShareHello.legacySessionId)
 
@@ -623,7 +738,7 @@ def main : IO Unit := do
     (!Handshake.isHelloRetryRequest serverHello)
 
   let hrr ← unwrap "encode HelloRetryRequest"
-    (Handshake.encodeHelloRetryRequest (repeated 32 0xa5) .secp256r1
+    (Handshake.encodeHelloRetryRequest (repeated 32 0xa5) (some .secp256r1)
       (cipherSuite := Handshake.tlsChaCha20Poly1305Sha256))
   check "HRR discriminator failed" (Handshake.isHelloRetryRequest hrr)
   let parsedHrr ← unwrap "parse HelloRetryRequest"
@@ -632,5 +747,5 @@ def main : IO Unit := do
     (parsedHrr.legacySessionIdEcho == repeated 32 0xa5)
   check "HRR cipher suite was not retained"
     (parsedHrr.cipherSuite == Handshake.tlsChaCha20Poly1305Sha256)
-  check "HRR group was not retained" (parsedHrr.selectedGroup == .secp256r1)
+  check "HRR group was not retained" (parsedHrr.selectedGroup == some .secp256r1)
   check "message_hash handshake type is wrong" (Handshake.messageHashType == 254)

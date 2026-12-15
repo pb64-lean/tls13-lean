@@ -169,6 +169,180 @@ private def hex (encoded : String) : ByteArray :=
   | some bytes => bytes
   | none => panic! "invalid embedded test hex"
 
+private def retryMessage (label : String) (wire : ByteArray)
+    (ccsBefore ccsAfter : Bool) : IO Handshake.Message := do
+  let (decoder, records) ← recordResult (({} : Record.Decoder).feed wire)
+  let fragments := records.filter (·.contentType == .handshake)
+  expect s!"{label} framing" (decoder.buffered.isEmpty && !fragments.isEmpty)
+  let ccs : Array Record.ContentType := #[.changeCipherSpec]
+  expectEq s!"{label} record order" (records.map (·.contentType))
+    ((if ccsBefore then ccs else #[]) ++ Array.replicate fragments.size .handshake ++
+      (if ccsAfter then ccs else #[]))
+  for record in records do
+    if record.contentType == .changeCipherSpec then
+      expectEq s!"{label} CCS" record.fragment (ByteArray.mk #[1])
+  handshakeResult (Handshake.decode (fragments.foldl (fun acc r => acc ++ r.fragment) .empty))
+
+private def retryAgreement (label : String) (client : Client.State)
+    (flight : Server.State) (server : Server.State) : IO Unit := do
+  -- Derive the server exporter independently from its deferred ticket master
+  -- and exact transcript through Finished.
+  let some ticket := flight.pendingRequestedTicket
+    | throw (IO.userError s!"{label} missing server master secret")
+  let hash := server.suite.hash
+  let secret := TLS13.KeySchedule.deriveSecretFor hash ticket.master "exp master"
+    (hash.digest flight.transcript)
+  let context := ByteArray.mk #[0x7f, 0x00, 0xff]
+  let expected ← IO.ofExcept (TLS13.KeySchedule.exporterFor hash secret "EXPORTER-hrr"
+    (hash.digest .empty) (hash.digest context) 48)
+  let actual ← clientResult (Client.exportKeyingMaterial client "EXPORTER-hrr" 48 context)
+  expectEq s!"{label} exporter" actual expected
+  let sent ← clientResult (Client.sealApplication client "retry request".toUTF8)
+  let received ← serverResult (Server.feed server sent.wireBytes)
+  expectEq s!"{label} request" received.plaintext "retry request".toUTF8
+  let reply ← serverResult (Server.sealApplication received.state "retry reply".toUTF8)
+  let opened ← clientResult (Client.feed sent.state reply.wireBytes)
+  expectEq s!"{label} response" opened.plaintext "retry reply".toUTF8
+
+private def retryHandshake (clientConfig : Client.Config) (serverConfig : Server.Config)
+    (suite : CipherSuite) (request : Option Handshake.NamedGroup)
+    (cookie : Option ByteArray) : IO Unit := do
+  let label := s!"{repr suite} retry {repr request}, cookie size {(cookie.getD .empty).size}"
+  let selected := request.getD .x25519
+  let eager : Array Handshake.NamedGroup :=
+    match request with
+    | none => #[.x25519, .secp256r1]
+    | some .x25519 => #[]
+    | _ => #[.x25519]
+  let first ← clientResult (Client.start {clientConfig with initialKeyShareGroups := some eager})
+  let firstMsg ← retryMessage label first.wireBytes false false
+  let ch1 ← handshakeResult (Handshake.parseClientHello firstMsg)
+  expectEq s!"{label} CH1 shares" (ch1.keyShares.map (·.group)) eager
+  expect s!"{label} CH1 offer" (ch1.cookie.isNone && ch1.supportedGroups.contains selected)
+  let server := Server.start {serverConfig with
+    cipherSuites := [suite], retryCookie := cookie
+    requestClientCertificate := true, ticketConfig := some default}
+  let retry ← match selected with
+    | .secp256r1 | .secp384r1 | .secp521r1 => do
+      -- The default classical policy prefers X25519. Exercise a peer that
+      -- requests a NIST group via the same production HRR sender.
+      let (state, wireBytes) ← serverResult
+        (Server.sendHelloRetryRequest {server with suite} firstMsg ch1 selected)
+      pure ({state, wireBytes} : Server.Output)
+    | _ => serverResult (Server.feed server first.wireBytes)
+  let hrrMsg ← retryMessage label retry.wireBytes false true
+  let hrr ← handshakeResult (Handshake.parseHelloRetryRequest hrrMsg)
+  expectEq s!"{label} requested group" hrr.selectedGroup request
+  expectEq s!"{label} cookie" hrr.cookie cookie
+  expectEq s!"{label} HRR cipher" hrr.cipherSuite suite.code
+  let second ← clientResult (Client.feed first.state retry.wireBytes)
+  let secondMsg ← retryMessage label second.wireBytes (!ch1.legacySessionId.isEmpty) false
+  let ch2 ← handshakeResult (Handshake.parseClientHello secondMsg)
+  let synthetic := ByteArray.mk #[254, 0, 0, suite.hash.length.toUInt8] ++
+    suite.hash.digest ch1.encoded ++ hrr.encoded
+  expectEq s!"{label} server transcript" retry.state.transcript synthetic
+  expectEq s!"{label} client transcript" second.state.transcript (synthetic ++ ch2.encoded)
+  expect s!"{label} retry state" (second.state.phase == .waitingRetryServerHello &&
+    second.state.readKeys?.isNone && second.state.writeKeys?.isNone &&
+    retry.state.phase == .waitingSecondClientHello && retry.state.readKeys?.isNone &&
+    retry.state.writeKeys?.isNone)
+  expectEq s!"{label} cookie echo" ch2.cookie cookie
+  expectEq s!"{label} offered shares" second.state.offeredKeyShareGroups (ch2.keyShares.map (·.group))
+  match request with
+  | some group => expectEq s!"{label} CH2 sole share" ch2.keyShareGroupIds #[group.toUInt16]
+  | none => expectEq s!"{label} preserved shares" ch2.keyShares ch1.keyShares
+  let stable := fun (hello : Handshake.ClientHello) =>
+    hello.extensions.filter fun e => e.extensionType != Handshake.cookieExtension &&
+      (request.isNone || e.extensionType != Handshake.keyShareExtension)
+  expectEq s!"{label} unchanged extensions" (stable ch2) (stable ch1)
+  expectEq s!"{label} unchanged cipher offer" ch2.cipherSuites ch1.cipherSuites
+  expect s!"{label} unchanged legacy fields"
+    (ch2.legacyVersion == ch1.legacyVersion && ch2.random == ch1.random &&
+      ch2.legacySessionId == ch1.legacySessionId)
+
+  let flight ← serverResult (Server.feed retry.state second.wireBytes)
+  expectEq s!"{label} negotiated group" flight.state.groupSelected (some selected)
+  expectEq s!"{label} preserved SNI" flight.state.peerServerName (some "localhost")
+  expect s!"{label} cleared server retry state" (flight.state.expectedCookie?.isNone &&
+    flight.state.retryGroup?.isNone && flight.state.retryHello?.isNone)
+  let finished ← clientResult (Client.feed second.state flight.wireBytes)
+  for wire in [flight.wireBytes, finished.wireBytes] do
+    let (_, records) ← recordResult (({} : Record.Decoder).feed wire)
+    expect s!"{label} repeated compatibility CCS"
+      (!(records.any (·.contentType == .changeCipherSpec)))
+  let connected ← serverResult (Server.feed flight.state finished.wireBytes)
+  let client := finished.state
+  expect s!"{label} handshake" (client.connected && connected.state.connected &&
+    client.suite == suite && connected.state.suite == suite)
+  expectEq s!"{label} preserved ALPN" client.alpnSelected (some "h2")
+  expect s!"{label} cleared client ephemerals" (client.x25519Private.isEmpty &&
+    client.p256Private.isNone && client.p384Private.isNone && client.p521Private.isNone &&
+    client.mlkemKeys.isNone)
+  retryAgreement label client flight.state connected.state
+
+/-- Exercise both sides of cookie admission using the actual fragmented CH2.
+An impossible echo must fail before the server writes even a partial retry. -/
+private def retryCookieBoundary (client : Client.Config) (server : Server.Config)
+    (requested : Option Handshake.NamedGroup) (maximum : Nat) : IO Unit := do
+  let label := s!"cookie limit {maximum}, requested {repr requested}"
+  let first ← clientResult (Client.start client)
+  let start := fun size => Server.start {server with retryCookie := some (fill size 0x73)}
+  for size in [maximum + 1, 65420] do
+    let .error failure := Server.feedWithFailure (start size) first.wireBytes
+      | throw (IO.userError s!"{label} emitted HRR for {size} bytes")
+    let .invalidConfig _ := failure.error
+      | throw (IO.userError s!"{label} wrong failure for {size} bytes: {failure.error}")
+    expect s!"{label} oversized cookie emitted bytes or advanced state"
+      (failure.wireBytes.isEmpty && failure.state.phase == .waitingClientHello)
+  let retry ← serverResult (Server.feed (start maximum) first.wireBytes)
+  expectEq s!"{label} HRR group" retry.state.retryGroup? requested
+  let second ← clientResult (Client.feed first.state retry.wireBytes)
+  let ch2 ← retryMessage label second.wireBytes (!client.legacySessionId.isEmpty) false
+  expectEq s!"{label} CH2 body length" ch2.body.size 65536
+  let flight ← serverResult (Server.feed retry.state second.wireBytes)
+  expectEq s!"{label} CH2 accepted" flight.state.phase Server.Phase.waitingClientFinished
+
+private def retryMatrix (pem : String) (client : Client.Config) (server : Server.Config) :
+    IO Unit := do
+  -- A minimal X25519 offer has a 128-byte body before the six-byte cookie
+  -- framing. Deferring the share leaves exactly the same room in CH2.
+  let minimal : Client.Config := {
+    clientRandom := client.clientRandom, x25519Private := client.x25519Private }
+  let deferred := {minimal with initialKeyShareGroups := some #[]}
+  retryCookieBoundary minimal server none 65402
+  retryCookieBoundary deferred server (some .x25519) 65402
+  -- An extra advertised group costs two bytes. Replace an existing P-256
+  -- share with X25519, then exercise the largest (1216-byte) client share.
+  retryCookieBoundary {minimal with
+    p256Private := some ((fill 31 0).push 1)
+    initialKeyShareGroups := some #[.secp256r1]} server (some .x25519) 65400
+  retryCookieBoundary {deferred with mlkemSeed := some (fill 64 0x31)}
+    {server with mlkemEntropy := some (fill 32 0x41)} (some .x25519mlkem768) 64216
+  let trustStore ← x509Result (TLS13.X509.Chain.TrustStore.decodePEM pem)
+  let some cert := trustStore.anchors[0]? | throw (IO.userError "missing HRR trust anchor")
+  let scalar := fun width octet => (fill (width - 1) 0).push octet
+  let client := {client with
+    peerAuth := some {
+      trustStore, hostname := "localhost"
+      now := cert.tbsCertificate.validity.notBefore.unixSeconds + 1}
+    p256Private := some (scalar 32 1), p384Private := some (scalar 48 2)
+    p521Private := some (scalar 66 3), mlkemSeed := some (fill 64 0x31)}
+  let server := {server with
+    p256Private := some (scalar 32 4), p384Private := some (scalar 48 5)
+    p521Private := some (scalar 66 6)}
+  for suite in CipherSuite.all do
+    for group in [Handshake.NamedGroup.x25519, .secp256r1, .secp384r1, .secp521r1,
+        .x25519mlkem768] do
+      let entropy := if group == .x25519mlkem768 then some (fill 32 0x41) else none
+      retryHandshake client {server with mlkemEntropy := entropy} suite (some group) none
+    -- An existing classical share suffices for a cookie-only challenge even
+    -- if both peers support a deferred hybrid group.
+    retryHandshake client {server with mlkemEntropy := some (fill 32 0x41)}
+      suite none (some (ByteArray.mk #[0, 1, 2, 0xff]))
+    -- Both HRR and CH2 must span several records with this cookie.
+    retryHandshake {client with legacySessionId := .empty} server suite (some .x25519)
+      (some (fill 20000 0x73))
+
 def main : IO Unit := do
   let pem ← IO.FS.readFile (← resolveFixture "Test/Fixtures/Tls/server_cert.pem")
   let certificates ← x509Result (TLS13.X509.PEM.decodeCertificates pem)
@@ -193,6 +367,7 @@ def main : IO Unit := do
     signingKey := .ed25519 signingKey
     alpnProtocols := ["h2"]
   }
+  retryMatrix pem clientConfig serverConfig
 
   -- The client validates the selection against what this connection offered,
   -- rather than assuming the server picked its first/local default group.

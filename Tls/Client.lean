@@ -46,7 +46,7 @@ and must never be reused across connections (RFC 9846 §4.3.8). -/
 structure Config where
   clientRandom : ByteArray
   x25519Private : ByteArray
-  /-- Each configured NIST scalar contributes a first-flight share alongside X25519. -/
+  /-- Each configured scalar enables its group in supported_groups. -/
   p256Private : Option ByteArray := none
   p384Private : Option ByteArray := none
   p521Private : Option ByteArray := none
@@ -58,6 +58,9 @@ structure Config where
   /-- ALPN protocols to offer, in preference order (empty omits ALPN). -/
   alpnProtocols : Array String := #[]
   cipherSuites : Array CipherSuite := CipherSuite.all.toArray
+  /-- Send only this ordered subset of the configured groups in the first
+  key_share. The default sends all shares. An empty array invites a retry. -/
+  initialKeyShareGroups : Option (Array Handshake.NamedGroup) := none
   /-- Optional immutable client credentials; sent only after CertificateRequest.
   Capture an IdentityStore snapshot once before `start` to support rotation. -/
   identity : Option Identity := none
@@ -70,6 +73,7 @@ structure Config where
 start of waitingCertificate without introducing an additional record epoch. -/
 inductive Phase where
   | waitingServerHello
+  | waitingRetryServerHello
   | waitingEncryptedExtensions
   | waitingCertificate
   | waitingCertificateVerify
@@ -81,11 +85,17 @@ namespace Phase
 
 def render : Phase → String
   | .waitingServerHello => "ServerHello"
+  | .waitingRetryServerHello => "ServerHello (after HelloRetryRequest)"
   | .waitingEncryptedExtensions => "EncryptedExtensions"
   | .waitingCertificate => "Certificate"
   | .waitingCertificateVerify => "CertificateVerify"
   | .waitingServerFinished => "Finished"
   | .connected => "post-handshake message"
+
+/-- Neither plaintext ServerHello phase has installed traffic keys. -/
+@[expose] def awaitingHello : Phase → Bool
+  | .waitingServerHello | .waitingRetryServerHello => true
+  | _ => false
 
 end Phase
 
@@ -110,6 +120,7 @@ inductive Error where
   | peerClosedDuringHandshake
   | badCertificate (message : String)
   | illegalParameter (message : String)
+  | unsupportedExtension (extType : UInt16)
   | certificateVerifySchemeMismatch (algorithm : UInt16)
   | certificateVerifyFailed
   | finishedMismatch
@@ -152,6 +163,7 @@ def render : Error → String
   | .peerClosedDuringHandshake => "TLS peer sent close_notify during the handshake"
   | .badCertificate message => s!"TLS bad_certificate: {message}"
   | .illegalParameter message => s!"TLS illegal_parameter: {message}"
+  | .unsupportedExtension extType => s!"TLS unsupported_extension: {extType}"
   | .certificateVerifySchemeMismatch algorithm =>
       s!"TLS illegal_parameter: CertificateVerify scheme {algorithm} \
         is inconsistent with the leaf public key"
@@ -174,6 +186,7 @@ def fatalAlertDescription? : Error → Option UInt8
   | .invalidAlertLevel _ => some 47
   | .badCertificate _ => some 42
   | .illegalParameter _ => some 47
+  | .unsupportedExtension _ => some 110
   | .certificateVerifySchemeMismatch _ => some 47
   | .certificateVerifyFailed => some 51
   | .finishedMismatch => some 51
@@ -212,6 +225,11 @@ structure State where
   p521Private : Option ByteArray := none
   mlkemKeys : Option HaclStar.MLKEM768.KeyPair := none
   legacySessionId : ByteArray
+  /-- Preserve the original public keys and offer for byte-exact retry.
+  No private scalars or key-generation seeds are duplicated here. -/
+  initialHello? : Option Handshake.ClientHelloConfig := none
+  hrrCipherSuite? : Option CipherSuite := none
+  hrrSelectedGroup? : Option Handshake.NamedGroup := none
   /-- Exact cipher suites advertised by this connection's ClientHello. The
   ServerHello selection is checked against this list rather than against a
   hard-coded singleton, so adding suites does not weaken negotiation checks. -/
@@ -251,6 +269,9 @@ structure State where
 
 namespace State
 
+def offeredSupportedGroups (state : State) : Array Handshake.NamedGroup :=
+  (state.initialHello?.map Handshake.ClientHelloConfig.supportedGroups).getD #[]
+
 def connected (state : State) : Bool :=
   state.phase == .connected
 
@@ -283,6 +304,14 @@ private def liftHandshake {α : Type} (result : Except String α) : Except Error
   match result with
   | .ok value => .ok value
   | .error message => .error (.handshakeCodec message)
+
+private def liftServerHandshake {α : Type} (phase : Phase)
+    (result : Except Handshake.ServerHandshakeError α) : Except Error α :=
+  result.mapError fun
+    | .malformed reason => .handshakeCodec reason
+    | .illegalParameter reason => .illegalParameter reason
+    | .unsupportedExtension extType => .unsupportedExtension extType
+    | .unexpectedHandshake actual => .unexpectedHandshake phase actual
 
 private def liftRecord {α : Type} (result : Except Record.Error α) : Except Error α :=
   match result with
@@ -442,7 +471,7 @@ def start (config : Config) : Except Error Output := do
   let p384PublicKey ← largerPublicKey .p384 .secp384r1 config.p384Private
   let p521PublicKey ← largerPublicKey .p521 .secp521r1 config.p521Private
   let mlkemKeys ← hybridKeygen config.mlkemSeed
-  let hello ← liftHandshake <| Handshake.encodeClientHello {
+  let offer : Handshake.ClientHelloConfig := {
     random := config.clientRandom
     x25519PublicKey := publicKey
     p256PublicKey
@@ -453,7 +482,9 @@ def start (config : Config) : Except Error Output := do
     legacySessionId := config.legacySessionId
     alpnProtocols := config.alpnProtocols
     cipherSuites := config.cipherSuites
+    offeredKeyShareGroups := config.initialKeyShareGroups
   }
+  let hello ← liftHandshake (Handshake.encodeClientHello offer)
   let wireBytes ← liftRecord <| Record.encodePlaintext .handshake hello.encoded
   let state : State := {
     phase := .waitingServerHello
@@ -465,14 +496,8 @@ def start (config : Config) : Except Error Output := do
     mlkemKeys
     legacySessionId := config.legacySessionId
     offeredCipherSuites := config.cipherSuites.map CipherSuite.code
-    offeredKeyShareGroups :=
-      (if mlkemKeys.isSome then #[.x25519mlkem768] else #[]) ++
-      (if config.p256Private.isSome then
-        #[.x25519, .secp256r1]
-      else
-        #[.x25519]) ++
-      (if config.p384Private.isSome then #[.secp384r1] else #[]) ++
-      (if config.p521Private.isSome then #[.secp521r1] else #[])
+    initialHello? := some offer
+    offeredKeyShareGroups := config.initialKeyShareGroups.getD offer.supportedGroups
     offeredAlpnProtocols := config.alpnProtocols
     identity := config.identity
     peerAuth := config.peerAuth
@@ -499,6 +524,11 @@ private def checkServerHello (state : State) (hello : Handshake.ServerHello) :
   unless state.offeredCipherSuites.contains hello.cipherSuite do
     throw (.illegalParameter
       s!"server selected cipher suite {hello.cipherSuite} that the client did not offer")
+  if state.phase == .waitingRetryServerHello then
+    unless state.hrrCipherSuite? = CipherSuite.ofCode? hello.cipherSuite do
+      throw (.illegalParameter "ServerHello changed the HelloRetryRequest cipher suite")
+    unless state.hrrSelectedGroup? = none ∨ state.hrrSelectedGroup? = some hello.selectedGroup do
+      throw (.illegalParameter "ServerHello changed the HelloRetryRequest key-share group")
   unless state.offeredKeyShareGroups.contains hello.selectedGroup do
     throw (.illegalParameter
       s!"server selected key-share group {hello.selectedGroup.toUInt16} \
@@ -541,9 +571,9 @@ def keyExchange (state : State) (hello : Handshake.ServerHello) : Except Error B
 handshake epochs over its exact transcript. -/
 def acceptServerHello (state : State) (message : Handshake.Message) :
     Except Error State := do
-  unless state.phase == .waitingServerHello do
+  unless state.phase.awaitingHello do
     throw (.unexpectedHandshake state.phase message.msgType)
-  let hello ← liftHandshake (Handshake.parseServerHello message)
+  let hello ← liftServerHandshake state.phase (Handshake.parseServerHelloDetailed message)
   checkServerHello state hello
   let some suite := CipherSuite.ofCode? hello.cipherSuite
     | throw (.illegalParameter "server selected an unsupported TLS 1.3 cipher suite")
@@ -577,16 +607,77 @@ def acceptServerHello (state : State) (message : Handshake.Message) :
     writeKeys? := some writeKeys
   }
 
+private def hasPrivateKey (state : State) : Handshake.NamedGroup → Bool
+  | .x25519 => state.x25519Private.size == 32
+  | .secp256r1 => state.p256Private.isSome
+  | .secp384r1 => state.p384Private.isSome
+  | .secp521r1 => state.p521Private.isSome
+  | .x25519mlkem768 => state.mlkemKeys.isSome && state.x25519Private.size == 32
+
+private def checkRetry (state : State) (hrr : Handshake.HelloRetryRequest) :
+    Except Error Unit := do
+  unless hrr.legacySessionIdEcho == state.legacySessionId do
+    throw (.illegalParameter "HelloRetryRequest legacy_session_id_echo does not match ClientHello")
+  unless state.offeredCipherSuites.contains hrr.cipherSuite do
+    throw (.illegalParameter "HelloRetryRequest selected an unoffered cipher suite")
+  unless hrr.selectedGroup.isSome || hrr.cookie.isSome do
+    throw (.illegalParameter "HelloRetryRequest must request a change")
+  if let some group := hrr.selectedGroup then
+    unless state.offeredSupportedGroups.contains group && hasPrivateKey state group do
+      throw (.illegalParameter "HelloRetryRequest requested an unsupported group")
+    if state.offeredKeyShareGroups.contains group then
+      throw (.illegalParameter "HelloRetryRequest requested a share already sent in ClientHello")
+
+/-- RFC 8446 §4.1.4 permits one retry. A cookie alone leaves every share
+unchanged. A group request replaces the entire key_share vector. -/
+def acceptHelloRetryRequest (state : State) (message : Handshake.Message) :
+    Except Error (State × ByteArray) := do
+  unless state.phase == .waitingServerHello do
+    throw (.unexpectedHandshake state.phase Handshake.serverHelloType)
+  unless state.writeKeys?.isNone && state.readKeys?.isNone do
+    throw (.internalState "retry after traffic key installation")
+  let hrr ← liftServerHandshake state.phase (Handshake.parseHelloRetryRequestDetailed message)
+  checkRetry state hrr
+  let some suite := CipherSuite.ofCode? hrr.cipherSuite
+    | throw (.illegalParameter "HelloRetryRequest selected an unsupported cipher suite")
+  let some offer := state.initialHello?
+    | throw (.internalState "missing original ClientHello")
+  let groups := hrr.selectedGroup.map (fun g => #[g]) |>.getD state.offeredKeyShareGroups
+  let synthetic ← liftHandshake (Handshake.checkedMessageHash suite.hash state.transcript)
+  let ch2 ← liftHandshake (Handshake.encodeClientHello
+    { offer with offeredKeyShareGroups := some groups, cookie := hrr.cookie })
+  let helloWire ← liftRecord (Record.encodePlaintextHandshake ch2.encoded)
+  let compatibility ←
+    if state.legacySessionId.isEmpty then pure ByteArray.empty
+    else liftRecord (Record.encodePlaintext .changeCipherSpec (ByteArray.mk #[1]))
+  pure ({ state with
+    phase := .waitingRetryServerHello
+    handshakeBuffered := ByteArray.empty
+    transcript := synthetic ++ message.encoded ++ ch2.encoded
+    offeredKeyShareGroups := groups
+    hrrCipherSuite? := some suite
+    hrrSelectedGroup? := hrr.selectedGroup
+  }, compatibility ++ helloWire)
+
+/-- Dispatch a complete plaintext hello before installing any traffic keys. -/
+def acceptPlaintextHello (state : State) (message : Handshake.Message) :
+    Except Error (State × ByteArray) := do
+  if Handshake.isHelloRetryRequest message then
+    acceptHelloRetryRequest state message
+  else
+    let next ← acceptServerHello state message
+    pure (next, ByteArray.empty)
+
 private def feedPlaintextHandshake (state : State) (fragment : ByteArray) :
-    Except Error State := do
+    Except Error (State × ByteArray) := do
   if fragment.isEmpty then
     throw (.unexpectedRecord state.phase .handshake)
   let buffered := state.handshakeBuffered ++ fragment
   let some (message, rest) ← takeHandshake? buffered
-    | pure { state with handshakeBuffered := buffered }
+    | pure ({ state with handshakeBuffered := buffered }, ByteArray.empty)
   unless rest.isEmpty do
-    throw (.unexpectedHandshake .waitingServerHello (rest.get! 0))
-  acceptServerHello { state with handshakeBuffered := ByteArray.empty } message
+    throw (.unexpectedHandshake state.phase (rest.get! 0))
+  acceptPlaintextHello state message
 
 private def appendTranscript (state : State) (message : Handshake.Message) : State :=
   { state with transcript := state.transcript ++ message.encoded }
@@ -667,10 +758,9 @@ def completeServerHandshake (state : State) (message : Handshake.Message) :
   let (_, finishedWireBytes) ← sealClientFlight handshakeWriteKeys
     (authentication ++ clientFinished.encoded)
   -- A nonempty legacy session id opts into RFC 8446 appendix D.4's
-  -- middlebox-compatibility mode.  The dummy CCS is deliberately plaintext
-  -- and immediately precedes the client's encrypted second flight.
+  -- middlebox-compatibility mode. After a retry we already sent CCS before CH2.
   let compatibilityWireBytes ←
-    if state.legacySessionId.isEmpty then
+    if state.legacySessionId.isEmpty || state.hrrCipherSuite?.isSome then
       pure ByteArray.empty
     else
       liftRecord (Record.encodePlaintext .changeCipherSpec (ByteArray.empty.push 1))
@@ -690,6 +780,9 @@ def completeServerHandshake (state : State) (message : Handshake.Message) :
     p521Private := none
     mlkemKeys := none
     legacySessionId := ByteArray.empty
+    initialHello? := none
+    hrrCipherSuite? := none
+    hrrSelectedGroup? := none
     offeredCipherSuites := #[]
     offeredKeyShareGroups := #[]
     offeredAlpnProtocols := #[]
@@ -759,7 +852,7 @@ def sealFatalAlert (state : State) (description : UInt8) :
       let (next, wireBytes) ← liftRecord (Record.«seal» keys .alert fragment)
       pure { state := { closed with writeKeys? := some next }, wireBytes }
   | none =>
-      unless state.phase == .waitingServerHello do
+      unless state.phase.awaitingHello do
         throw (.internalState "missing write traffic keys")
       let wireBytes ← liftRecord (Record.encodePlaintext .alert fragment)
       pure { state := closed, wireBytes }
@@ -900,12 +993,13 @@ def processHandshakeBuffer (state : State) :
       takeHandshake?_size htake
     let state' := { state with handshakeBuffered := rest }
     match state'.phase with
-    | .waitingServerHello =>
+    | .waitingServerHello | .waitingRetryServerHello =>
         .error (.unexpectedHandshake state'.phase message.msgType)
     | .waitingEncryptedExtensions => do
         unless message.msgType == Handshake.encryptedExtensionsType do
           throw (.unexpectedHandshake state'.phase message.msgType)
-        let encryptedExtensions ← liftHandshake (Handshake.parseEncryptedExtensions message)
+        let encryptedExtensions ← liftServerHandshake state'.phase
+          (Handshake.parseEncryptedExtensionsDetailed message)
         let alpnSelected ← liftHandshake (Handshake.selectedAlpnProtocol encryptedExtensions)
         if let some protocol := alpnSelected then
           unless state'.offeredAlpnProtocols.contains protocol do
@@ -1087,11 +1181,11 @@ private def processProtectedRecord (state : State) (record : Record.RawRecord) :
 private def processRecord (state : State) (record : Record.RawRecord) :
     Except Error (State × ByteArray × ByteArray) := do
   match state.phase with
-  | .waitingServerHello =>
+  | .waitingServerHello | .waitingRetryServerHello =>
       match record.contentType with
       | .handshake =>
-          let state ← feedPlaintextHandshake state record.fragment
-          pure (state, ByteArray.empty, ByteArray.empty)
+          let (state, wireBytes) ← feedPlaintextHandshake state record.fragment
+          pure (state, ByteArray.empty, wireBytes)
       | .changeCipherSpec =>
           unless validCompatibilityChangeCipherSpec record.fragment do
             throw .invalidCompatibilityChangeCipherSpec
@@ -1157,7 +1251,7 @@ def feedWithFailure (initial : State) (chunk : ByteArray) :
 /--
 Incrementally consume arbitrary transport bytes. The returned plaintext is
 the concatenation of application-data records in wire order; `wireBytes`
-contains any generated client Finished or reciprocal KeyUpdate. Receiving
+contains any generated retry ClientHello, client Finished or reciprocal KeyUpdate. Receiving
 `close_notify` only closes the peer's write direction; call `closeNotify`
 explicitly when the local write direction should close. Use `feedWithFailure`
 when the caller can emit protocol-fatal alerts.

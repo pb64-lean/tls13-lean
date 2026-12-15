@@ -169,7 +169,7 @@ theorem server_signed_hellos_append {call : Signing.ServerCall} (source : Server
       canonical (serverHello_canonical emission) same
     exact ⟨initial.trans (congrArg Handshake.Message.encoded first).symm,
       first ▸ parsed, second⟩
-  · obtain ⟨hash, retryMessage, hashCanonical, hashType, retryTranscript⟩ :=
+  · obtain ⟨hash, retryMessage, hashCanonical, hashType, _, retryTranscript⟩ :=
       source.history.retry_prefix retryPhase
     have same : clientHello.encoded ++ (serverHello.encoded ++ following) =
         hash.encoded ++ (retryMessage.encoded ++ (message.encoded ++
@@ -193,6 +193,47 @@ theorem server_signed_hellos {call : Signing.ServerCall} (source : ServerSource 
   server_signed_hellos_append source emission clientCanonical serverCanonical clientType
     (following := following) (appended := ByteArray.empty)
     (by simpa only [ByteArray.append_empty] using transcript)
+
+/-- Match the actual signed hello prefix in either handshake shape. In the
+retry case, decoding the first two frames identifies both message_hash and
+HRR before the same argument identifies CH2 and the final ServerHello. -/
+private theorem signed_flight {config : Client.Config} {view : Client.State}
+    (client : ClientKeySource config view) {call : Signing.ServerCall}
+    (source : ServerSource call) (server : Signing.ServerEmission call)
+    {following appended : ByteArray}
+    (transcript : client.helloBefore.transcript ++ (client.helloMessage.encoded ++ following) =
+      server.transcript ++ appended) :
+    call.transcriptPrefix = client.helloBefore.transcript ∧
+      Handshake.parseClientHello client.flight.message = .ok call.hello ∧
+      client.helloMessage = server.hello := by
+  have canonical := Handshake.decode_canonical (Handshake.encodeClientHello_decode client.flight.encoded)
+  rcases client.flight.layout with direct | ⟨hash, retry, framed, kind, retryCanonical, layout⟩
+  · obtain ⟨body, frame⟩ := Handshake.encodeClientHello_frame client.flight.encoded
+    have ty := congrArg Handshake.Message.msgType (Handshake.frame_spec frame).2
+    rw [direct] at transcript ⊢
+    exact server_signed_hellos_append source server canonical client.helloCanonical ty transcript
+  · obtain ⟨message, framedHello, parsed, location, _⟩ := source.hello
+    rw [layout, server.transcriptEq] at transcript
+    rcases location with ⟨_, initial⟩ | ⟨retryPhase, prefixEq⟩
+    · rw [initial] at transcript
+      simp only [ByteArray.append_assoc] at transcript
+      have same := (canonical_prefix_unique framed framedHello transcript).1
+      have ty : message.msgType = Handshake.clientHelloType := by
+        unfold Handshake.parseClientHello at parsed
+        split at parsed
+        · exact eq_of_beq (by assumption)
+        · cases parsed
+      have different : Handshake.messageHashType ≠ Handshake.clientHelloType := by decide
+      exact False.elim (different (kind.symm.trans ((congrArg Handshake.Message.msgType same).trans ty)))
+    · obtain ⟨serverHash, serverRetry, hashFramed, _, retryFramed, bytes⟩ :=
+        source.history.retry_prefix retryPhase
+      rw [prefixEq, bytes] at transcript
+      simp only [ByteArray.append_assoc] at transcript
+      obtain ⟨hashEq, retryEq, rest⟩ := canonical_pair_unique framed retryCanonical hashFramed retryFramed transcript
+      obtain ⟨first, second, _⟩ := canonical_pair_unique canonical client.helloCanonical
+        framedHello (serverHello_canonical server) rest
+      refine ⟨?_, first ▸ parsed, second⟩
+      rw [prefixEq, bytes, layout, hashEq, retryEq, first]
 
 def clientPrivate (state : Client.State) (group : Handshake.NamedGroup) : ByteArray :=
   match group with
@@ -378,61 +419,58 @@ theorem client_exchange_input {before : Client.State} {hello : Handshake.ServerH
 theorem generated_client_share {config : Client.Config} {initial : Client.Output}
     {before : Client.State} {hello : Handshake.ClientHello}
     {group : Handshake.NamedGroup} {publicKey : ByteArray}
-    (source : Client.HelloSource config initial)
-    (initialView : Client.authenticationView before = Client.authenticationView initial.state)
-    (parsed : Handshake.parseClientHello source.hello = .ok hello)
+    (flight : Client.HelloFlight config initial before)
+    (parsed : Handshake.parseClientHello flight.message = .ok hello)
     (selected : ClientShare hello group publicKey) :
     PeerEphemeralPublic .native group (clientPrivate before group) publicKey := by
-  have shares := Handshake.encodeClientHello_parse_share source.encoded parsed group
+  have shares := Handshake.encodeClientHello_parse_share flight.encoded parsed group
   unfold ClientShare Server.clientShare? at selected
   rw [shares] at selected
-  have xprivate : before.x25519Private = config.x25519Private :=
-    (congrArg Client.State.x25519Private initialView).trans source.x25519Private
-  have p256private : before.p256Private = config.p256Private :=
-    (congrArg Client.State.p256Private initialView).trans source.p256Private
-  have p384private : before.p384Private = config.p384Private :=
-    (congrArg Client.State.p384Private initialView).trans source.p384Private
-  have p521private : before.p521Private = config.p521Private :=
-    (congrArg Client.State.p521Private initialView).trans source.p521Private
+  split at selected
+  case isFalse => cases selected
+  have xprivate := flight.x25519Private
+  have p256private := flight.p256Private
+  have p384private := flight.p384Private
+  have p521private := flight.p521Private
   cases group with
   | x25519 =>
     have equal := Option.some.inj selected
-    simpa only [PeerEphemeralPublic, clientPrivate, HaclStar.Model.native, xprivate] using equal
+    simpa only [PeerEphemeralPublic, clientPrivate, HaclStar.Model.native, xprivate, Client.originalOffer] using equal
   | secp256r1 =>
     cases privateSelected : config.p256Private with
     | none =>
-      have absent := source.p256Absent privateSelected
-      change source.p256Public = some publicKey at selected
+      have absent := flight.source.p256Absent privateSelected
+      change flight.source.p256Public = some publicKey at selected
       rw [absent] at selected
       cases selected
     | some privateKey =>
-      have generated := (source.p256Selected privateKey privateSelected).trans selected
+      have generated := (flight.source.p256Selected privateKey privateSelected).trans selected
       simpa only [PeerEphemeralPublic, clientPrivate, HaclStar.Model.native,
         p256private, privateSelected, Option.getD_some] using generated
   | secp384r1 =>
     cases privateSelected : config.p384Private with
     | none =>
-      have absent := source.p384Absent privateSelected
-      change source.p384Public = some publicKey at selected
+      have absent := flight.source.p384Absent privateSelected
+      change flight.source.p384Public = some publicKey at selected
       rw [absent] at selected
       cases selected
     | some privateKey =>
-      have generated := (source.p384Selected privateKey privateSelected).trans selected
+      have generated := (flight.source.p384Selected privateKey privateSelected).trans selected
       simpa only [PeerEphemeralPublic, clientPrivate, HaclStar.Model.native,
         p384private, privateSelected, Option.getD_some] using generated
   | secp521r1 =>
     cases privateSelected : config.p521Private with
     | none =>
-      have absent := source.p521Absent privateSelected
-      change source.p521Public = some publicKey at selected
+      have absent := flight.source.p521Absent privateSelected
+      change flight.source.p521Public = some publicKey at selected
       rw [absent] at selected
       cases selected
     | some privateKey =>
-      have generated := (source.p521Selected privateKey privateSelected).trans selected
+      have generated := (flight.source.p521Selected privateKey privateSelected).trans selected
       simpa only [PeerEphemeralPublic, clientPrivate, HaclStar.Model.native,
         p521private, privateSelected, Option.getD_some] using generated
   | x25519mlkem768 =>
-    change source.mlkemKeys.map (Hybrid.clientShare .native config.x25519Private) = some publicKey at selected
+    change flight.source.mlkemKeys.map (Hybrid.clientShare .native config.x25519Private) = some publicKey at selected
     obtain ⟨keys, present, equal⟩ := Option.map_eq_some_iff.mp selected
     simp only [PeerEphemeralPublic, clientPrivate, xprivate, HaclStar.Model.native]
     exact ⟨keys.publicKey, equal.symm⟩
@@ -442,10 +480,9 @@ theorem generated_client_share {config : Client.Config} {initial : Client.Output
 structure Pairing {config : Client.Config} {view : Client.State}
     (client : ClientKeySource config view) {call : Signing.ServerCall}
     (server : Signing.ServerEmission call) where
-  initialHello : Client.HelloSource config client.initial
   clientPublic : ByteArray
-  transcriptPrefix : call.transcriptPrefix = initialHello.hello.encoded
-  clientParsed : Handshake.parseClientHello initialHello.hello = .ok call.hello
+  transcriptPrefix : call.transcriptPrefix = client.helloBefore.transcript
+  clientParsed : Handshake.parseClientHello client.flight.message = .ok call.hello
   serverMessage : client.helloMessage = server.hello
   suite : client.finishedBefore.suite = call.before.suite
   group : client.hello.selectedGroup = call.group
@@ -457,6 +494,15 @@ structure Pairing {config : Client.Config} {view : Client.State}
     (serverPrivate call.before call.group) server.publicShare
   serverExchanged : DhResult .native call.group (serverPrivate call.before call.group)
     clientPublic server.sharedSecret
+
+/-- All witnesses for one client exchange agree on the parsed ClientHello,
+including its cookie and the precise key_share list. -/
+theorem Pairing.same_client_hello {config : Client.Config} {view : Client.State}
+    {client : ClientKeySource config view} {call₁ call₂ : Signing.ServerCall}
+    {server₁ : Signing.ServerEmission call₁} {server₂ : Signing.ServerEmission call₂}
+    (first : Pairing client server₁) (second : Pairing client server₂) :
+    call₁.hello = call₂.hello :=
+  Except.ok.inj (first.clientParsed.symm.trans second.clientParsed)
 
 def Pairing.pair {config : Client.Config} {view : Client.State}
     {client : ClientKeySource config view} {call : Signing.ServerCall}
@@ -490,16 +536,21 @@ theorem Pairing.hybrid_kem_inputs {config : Client.Config} {view : Client.State}
   simp only [ClientExchange, clientGroup] at exchanged
   obtain ⟨keys, retained, decapsulated⟩ := exchanged
   have initiallyRetained : client.initial.state.mlkemKeys = some keys :=
-    (congrArg Client.State.mlkemKeys client.initialView).symm.trans retained
-  obtain ⟨seed, configured, generated⟩ := paired.initialHello.mlkem_source initiallyRetained
-  have initialKeys := paired.initialHello.mlkemRetained.symm.trans initiallyRetained
+    client.flight.mlkemKeys.symm.trans retained
+  obtain ⟨seed, configured, generated⟩ := client.flight.source.mlkem_source initiallyRetained
+  have initialKeys := client.flight.source.mlkemRetained.symm.trans initiallyRetained
   have share := paired.selectedClient
   unfold ClientShare at share
   rw [hybrid] at share
   have parsedShare := Handshake.encodeClientHello_parse_share
-    paired.initialHello.encoded paired.clientParsed .x25519mlkem768
+    client.flight.encoded paired.clientParsed .x25519mlkem768
+  split at parsedShare
+  case isFalse =>
+    have absent : Server.clientShare? call.hello .x25519mlkem768 = none := parsedShare
+    rw [absent] at share
+    cases share
   change Server.clientShare? call.hello .x25519mlkem768 =
-    paired.initialHello.mlkemKeys.map (Hybrid.clientShare .native config.x25519Private) at parsedShare
+    client.flight.source.mlkemKeys.map (Hybrid.clientShare .native config.x25519Private) at parsedShare
   rw [initialKeys] at parsedShare
   have offered : paired.clientPublic = Hybrid.clientShare .native config.x25519Private keys :=
     (Option.some.inj (parsedShare.symm.trans share)).symm
@@ -543,7 +594,7 @@ theorem Pairing.accepted {model : HaclStar.Model} (corresponds : model.Correspon
   · obtain ⟨seed, keys, coins, configured, generated, retained, supplied, offered, encapsulated, decapsulated⟩ :=
       paired.hybrid_kem_inputs group
     have xprivate : client.helloBefore.x25519Private = config.x25519Private :=
-      (congrArg Client.State.x25519Private client.initialView).trans paired.initialHello.x25519Private
+      client.flight.x25519Private
     refine ⟨seed, keys, coins, ?_, ?_, ?_, ?_⟩
     · simpa only [corresponds.mlkemKeygen] using generated
     · simpa only [Hybrid.clientShare, HaclStar.Model.native, clientPrivate, group,
@@ -562,8 +613,8 @@ theorem Pairing.shared_eq {model : HaclStar.Model} {pairs : List DhPair}
 theorem Pairing.initial_transcript {config : Client.Config} {view : Client.State}
     {client : ClientKeySource config view} {call : Signing.ServerCall}
     {server : Signing.ServerEmission call} (paired : Pairing client server) :
-    client.initial.state.transcript = call.transcriptPrefix :=
-  paired.initialHello.transcript.trans paired.transcriptPrefix.symm
+    client.helloBefore.transcript = call.transcriptPrefix :=
+  paired.transcriptPrefix.symm
 
 theorem Pairing.peer_public {model : HaclStar.Model} (corresponds : model.Corresponds)
     {config : Client.Config} {view : Client.State} {client : ClientKeySource config view}
@@ -614,14 +665,12 @@ theorem client_server_pair_extended {config : Client.Config} {view : Client.Stat
     (transcript : client.finishedBefore.transcript ++ clientAppended =
       server.transcript ++ serverAppended) :
     Nonempty (Pairing client server) := by
-  obtain ⟨initialHello⟩ := Client.start_hello_source client.started
-  have layout : initialHello.hello.encoded ++ (client.helloMessage.encoded ++
+  have layout : client.helloBefore.transcript ++ (client.helloMessage.encoded ++
       (Client.transcriptMessages client.following ++ clientAppended)) =
         server.transcript ++ serverAppended := by
-    rw [client.transcript, initialHello.transcript] at transcript
+    rw [client.transcript] at transcript
     simpa only [ByteArray.append_assoc] using transcript
-  obtain ⟨prefixEq, parsed, message⟩ := server_signed_hellos_append source server
-    initialHello.canonical client.helloCanonical (clientHello_messageType initialHello) layout
+  obtain ⟨prefixEq, parsed, message⟩ := signed_flight client source server layout
   have serverParsed := client.helloParsed
   rw [message] at serverParsed
   obtain ⟨group, publicShare⟩ :=
@@ -631,8 +680,8 @@ theorem client_server_pair_extended {config : Client.Config} {view : Client.Stat
   have chosen := client.helloSuite
   rw [encodedSuite, CipherSuite.code_roundtrip] at chosen
   have suite := client.suiteRetained.trans (Option.some.inj chosen).symm
-  exact ⟨⟨initialHello, clientPublic, prefixEq, parsed, message, suite, group, publicShare,
-    selected, generated_client_share initialHello client.initialView parsed selected,
+  exact ⟨⟨clientPublic, prefixEq, parsed, message, suite, group, publicShare,
+    selected, generated_client_share client.flight parsed selected,
     generated, exchanged⟩⟩
 
 theorem client_server_pair {config : Client.Config} {view : Client.State}

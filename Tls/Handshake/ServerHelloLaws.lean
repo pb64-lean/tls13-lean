@@ -14,7 +14,7 @@ private theorem parseServerKeyShare_checked {g : NamedGroup} {k : ByteArray}
     parseServerKeyShare (appendUInt16 ByteArray.empty g.toUInt16 ++
         (appendUInt16 ByteArray.empty (UInt16.ofNat k.size) ++ k)) =
       (match checkKeyShareSize g k with
-      | .error error => .error error
+      | .error error => .error (.malformed error)
       | .ok () => .ok (g, k)) := by
   unfold parseServerKeyShare
   simp only [readUInt16_at' (W := appendUInt16 ByteArray.empty g.toUInt16 ++
@@ -182,7 +182,7 @@ theorem encodeServerHello_parsed_fields {random legacySessionIdEcho : ByteArray}
     cases hb with
     | head => rfl
     | tail _ hb => cases hb
-  unfold parseServerHello at parsed
+  unfold parseServerHello parseServerHelloDetailed at parsed
   rw [hty, if_pos (show (serverHelloType == serverHelloType) = true from rfl)] at parsed
   simp only [r1] at parsed
   rw [if_pos (beq_self_eq_true legacyTls12Version)] at parsed
@@ -200,29 +200,16 @@ theorem encodeServerHello_parsed_fields {random legacySessionIdEcho : ByteArray}
   simp only [r6, requireEnd_eval (context := "ServerHello") hend] at parsed
   rw [← hexts] at parsed
   simp only [parseExtensions_extensionsBytes _ hesz hedist,
-    show requireExtension
+    show serverKeyShareData
       [Extension.mk supportedVersionsExtension
           (appendUInt16 ByteArray.empty tls13Version),
         Extension.mk keyShareExtension
           (appendUInt16 ByteArray.empty group.toUInt16 ++
             (appendUInt16 ByteArray.empty (UInt16.ofNat keyExchange.size) ++
-              keyExchange))].toArray
-      supportedVersionsExtension "supported_versions" =
-      .ok (Extension.mk supportedVersionsExtension
-        (appendUInt16 ByteArray.empty tls13Version)) from rfl] at parsed
-  rw [if_pos (beq_self (appendUInt16 ByteArray.empty tls13Version))] at parsed
-  simp only [show requireExtension
-      [Extension.mk supportedVersionsExtension
-          (appendUInt16 ByteArray.empty tls13Version),
-        Extension.mk keyShareExtension
-          (appendUInt16 ByteArray.empty group.toUInt16 ++
-            (appendUInt16 ByteArray.empty (UInt16.ofNat keyExchange.size) ++
-              keyExchange))].toArray
-      keyShareExtension "key_share" =
-      .ok (Extension.mk keyShareExtension
-        (appendUInt16 ByteArray.empty group.toUInt16 ++
-          (appendUInt16 ByteArray.empty (UInt16.ofNat keyExchange.size) ++
-            keyExchange))) from rfl,
+              keyExchange))].toArray =
+      .ok (appendUInt16 ByteArray.empty group.toUInt16 ++
+        (appendUInt16 ByteArray.empty (UInt16.ofNat keyExchange.size) ++
+          keyExchange)) from rfl,
     parseServerKeyShare_checked hKXsz] at parsed
   cases checked : checkKeyShareSize group keyExchange with
   | error error => simp only [checked] at parsed; cases parsed
@@ -247,5 +234,21 @@ theorem encodeServerHello_parsed_suite {random legacySessionIdEcho : ByteArray}
     (h : encodeServerHello random legacySessionIdEcho group keyExchange cipherSuite = .ok msg)
     (parsed : parseServerHello msg = .ok hello) : hello.cipherSuite = cipherSuite :=
   (encodeServerHello_parsed_fields h parsed).2.2
+
+/-- Every accepted retry asks for at least one change, even if the peer
+used an extension order different from our encoder's. -/
+theorem parseHelloRetryRequest_changes {msg : Message} {hrr : HelloRetryRequest}
+    (parsed : parseHelloRetryRequest msg = .ok hrr) :
+    (hrr.selectedGroup.isSome || hrr.cookie.isSome) = true := by
+  unfold parseHelloRetryRequest Except.mapError parseHelloRetryRequestDetailed at parsed
+  repeat' first | split at parsed | cases parsed
+  rename_i detailed
+  repeat' first | split at detailed | cases detailed
+  rename_i extensions
+  unfold parseHrrExtensions at extensions
+  have reject (e : HelloRetryRequestError) : (throw e : Except HelloRetryRequestError Unit) = .error e := rfl
+  simp only [reject, Bind.bind, Except.bind] at extensions
+  repeat' first | split at extensions | cases extensions
+  assumption
 
 end Tls.Handshake

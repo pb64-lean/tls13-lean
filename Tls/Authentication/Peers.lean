@@ -231,6 +231,7 @@ structure Peer (config : Server.Config) (state : Server.State)
   signatureAlgorithm : verify.algorithm = Handshake.ed25519
   signatureChecked : Signature.verifyClientCertificateVerify leaf.tbsCertificate.subjectPublicKeyInfo
     (signatureBefore.suite.hash.digest signatureBefore.transcript) verify.signature signatureBefore.suite.hash = true
+  signatureSuite : signatureBefore.suite = certificateBefore.suite
   certificateTranscript : signatureBefore.transcript =
     certificateBefore.transcript ++ certificateMessage.encoded
   finishedTranscript : state.transcript = signatureBefore.transcript ++ signatureMessage.encoded
@@ -287,6 +288,7 @@ private theorem of_signature {config : Server.Config} {state signatureBefore sig
           nonempty certificateDecoded compatible validated =>
         have pending := congrArg Server.State.pendingClientCertificates certificateView
         have transcript := congrArg Server.State.transcript certificateView
+        have signatureSuite := congrArg Server.State.suite certificateView
         change signatureBefore.pendingClientCertificates = certificates at pending
         have selected' : certificates[0]? = some leaf := by simpa only [pending] using selected
         have size : 0 < certificates.size := by
@@ -324,6 +326,7 @@ private theorem of_signature {config : Server.Config} {state signatureBefore sig
           signatureParsed := parsed
           signatureAlgorithm := eq_of_beq algorithm
           signatureChecked := signature
+          signatureSuite
           certificateTranscript := transcript
           finishedTranscript, finishedExpected
           handshakeSecret := handshakeSecret.trans secretPresent

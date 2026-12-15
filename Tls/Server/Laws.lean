@@ -6,6 +6,7 @@ public import Tls.Record.Laws
 public import Tls.Signing.Laws
 public import TLS13.KeySchedule.Refinement
 import all Tls.Server
+import all Tls.Handshake
 import all Tls.Record
 import all Tls.Server.SessionLaws
 import all Tls.Record.Laws
@@ -105,8 +106,8 @@ private theorem byteArray_eq_of_beq {a b : ByteArray} (h : (a == b) = true) :
 /-- The actual retry validator retains the original legacy version even though
 that field does not select TLS 1.3 when supported_versions is present. -/
 theorem checkRetryClientHello_legacyVersion {first second : Handshake.ClientHello}
-    {group : Handshake.NamedGroup} {hash : TLS13.KeySchedule.Hash}
-    (checked : checkRetryClientHello first second group hash = .ok ()) :
+    {group : Option Handshake.NamedGroup} {hash : TLS13.KeySchedule.Hash} {cookie : Option ByteArray}
+    (checked : checkRetryClientHello first second group hash cookie = .ok ()) :
     second.legacyVersion = first.legacyVersion := by
   unfold checkRetryClientHello at checked
   obtain ⟨version, _⟩ := unless_ok checked
@@ -115,12 +116,55 @@ theorem checkRetryClientHello_legacyVersion {first second : Handshake.ClientHell
 /-- A changed retry legacy version fails before any later retry or binder
 checks, without normalizing either original ClientHello. -/
 theorem checkRetryClientHello_legacyVersion_changed (first second : Handshake.ClientHello)
-    (group : Handshake.NamedGroup) (hash : TLS13.KeySchedule.Hash)
+    (group : Option Handshake.NamedGroup) (hash : TLS13.KeySchedule.Hash) (cookie : Option ByteArray)
     (changed : second.legacyVersion ≠ first.legacyVersion) :
-    checkRetryClientHello first second group hash =
+    checkRetryClientHello first second group hash cookie =
       .error (.invalidRetryClientHello "legacy_version changed") := by
   simp [checkRetryClientHello, changed]
   rfl
+
+private theorem option_eq_of_beq {α : Type} [BEq α] {a b : Option α}
+    (sound : ∀ {x y : α}, (x == y) = true → x = y) (h : (a == b) = true) : a = b := by
+  cases a <;> cases b
+  · rfl
+  · cases h
+  · cases h
+  · exact congrArg some (sound h)
+
+private theorem extension_eq_of_beq {a b : Handshake.Extension} (h : (a == b) = true) :
+    a = b := by
+  cases a with
+  | mk code₁ data₁ =>
+    cases b with
+    | mk code₂ data₂ =>
+      change ((code₁ == code₂) && (data₁ == data₂)) = true at h
+      obtain ⟨code, data⟩ := Bool.and_eq_true_iff.mp h
+      rw [eq_of_beq code, byteArray_eq_of_beq data]
+
+/-- Successful CH2 validation enforces the exact cookie challenge, including
+its absence. A cookie-only challenge preserves the entire key_share extension,
+including unknown groups and every byte of their public values. -/
+theorem checkRetryClientHello_cookie {first second : Handshake.ClientHello}
+    {group : Option Handshake.NamedGroup} {hash : TLS13.KeySchedule.Hash} {cookie : Option ByteArray}
+    (checked : checkRetryClientHello first second group hash cookie = .ok ()) :
+    second.cookie = cookie ∧ (group = none →
+      second.extensions.find? (·.extensionType == Handshake.keyShareExtension) =
+        first.extensions.find? (·.extensionType == Handshake.keyShareExtension)) := by
+  unfold checkRetryClientHello at checked
+  simp only [pure_bind] at checked
+  repeat' obtain ⟨_, checked⟩ := unless_ok checked
+  obtain ⟨_, checked⟩ := if_throw_ok checked
+  obtain ⟨_, checked⟩ := if_throw_ok checked
+  obtain ⟨cookieMatch, checked⟩ := unless_ok checked
+  constructor
+  · exact option_eq_of_beq byteArray_eq_of_beq cookieMatch
+  · intro absent
+    subst group
+    dsimp only at checked
+    split at checked
+    · rename_i same
+      exact option_eq_of_beq extension_eq_of_beq same
+    · cases checked
 
 /-- **The retry comparison is a byte comparison.** RFC 8446 §4.1.2 requires a
 second ClientHello to repeat the first one unchanged except for a short list of
@@ -135,17 +179,18 @@ back to the wire, so the canonicity law is what this check rests on rather than
 a parallel result.
 
 The `hexts` hypothesis is where the permitted edits live: a client that replaces
-its `key_share`, drops `early_data`, updates a PSK binder or changes padding
+its `key_share`, echoes a cookie, drops `early_data`, updates a PSK binder or changes padding
 changes the extension list on purpose, and then the bodies legitimately differ —
 `checkRetryClientHello` still pins every *other* field, `retryStableExtensions`
 included. -/
 theorem checkRetryClientHello_body_eq {hash : TLS13.KeySchedule.Hash}
     {msg₁ msg₂ : Handshake.Message}
-    {ch₁ ch₂ : Handshake.ClientHello} {group : Handshake.NamedGroup}
+    {ch₁ ch₂ : Handshake.ClientHello} {group : Option Handshake.NamedGroup}
+    {cookie : Option ByteArray}
     (h₁ : Handshake.parseClientHello msg₁ = .ok ch₁)
     (h₂ : Handshake.parseClientHello msg₂ = .ok ch₂)
     (h13 : ch₁.offersTls13 = true)
-    (hcheck : checkRetryClientHello ch₁ ch₂ group hash = .ok ())
+    (hcheck : checkRetryClientHello ch₁ ch₂ group hash cookie = .ok ())
     (hexts : ch₁.extensions = ch₂.extensions) :
     msg₁.body = msg₂.body := by
   unfold checkRetryClientHello at hcheck
@@ -523,10 +568,11 @@ private theorem sendHelloRetryRequest_write {state next : State}
     (hnone : state.writeKeys? = none) : WriteEffect state next wire := by
   unfold sendHelloRetryRequest at h
   simp only [pure_bind] at h
+  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
   obtain ⟨retry, _, h⟩ := except_bind_ok_inv h
   obtain ⟨messageHash, _, h⟩ := except_bind_ok_inv h
   obtain ⟨retryWire, encoded, h⟩ := except_bind_ok_inv h
-  have retryStep := Record.Extends.plain (.handshake (liftRecord_ok encoded))
+  have retryStep := Record.encodePlaintextHandshake_write (liftRecord_ok encoded)
   split at h
   · obtain ⟨ccsWire, ccs, h⟩ := except_bind_ok_inv h
     cases h
@@ -855,6 +901,7 @@ private theorem sendHelloRetryRequest_wellFormed {state next : State}
     next.WellFormed := by
   unfold sendHelloRetryRequest at h
   simp only [pure_bind] at h
+  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
   obtain ⟨retry, _, h⟩ := except_bind_ok_inv h
   obtain ⟨messageHash, _, h⟩ := except_bind_ok_inv h
   obtain ⟨retryWire, _, h⟩ := except_bind_ok_inv h
@@ -1471,10 +1518,12 @@ private theorem checkSelectedHelloErrors {s : State} {hello : Handshake.ClientHe
     | (unfold selectResumption; check_errors)
 
 private theorem checkRetryErrors {first second : Handshake.ClientHello}
-    {group : Handshake.NamedGroup} {hash : TLS13.KeySchedule.Hash} :
-    ChecksErrors none (checkRetryClientHello first second group hash) := by
+    {group : Option Handshake.NamedGroup} {hash : TLS13.KeySchedule.Hash} {cookie : Option ByteArray} :
+    ChecksErrors none (checkRetryClientHello first second group hash cookie) := by
   unfold checkRetryClientHello
-  check_errors
+  simp only [pure_bind, bindThrow]
+  repeat' with_reducible apply ChecksErrors.ite
+  all_goals check_errors
 
 private theorem checkAcceptHelloErrors {s : State} {message : Handshake.Message} :
     ChecksErrors none (acceptClientHello s message) := by
@@ -1485,8 +1534,8 @@ private theorem checkAcceptHelloErrors {s : State} {message : Handshake.Message}
     | exact checkRetryErrors
     | exact checkSelectedHelloErrors
     | (unfold decodeClientHello; check_errors)
-    | (unfold sendHelloRetryRequest; check_errors)
-    | (unfold selectGroup; check_errors)
+    | (unfold sendHelloRetryRequest checkRetryCookie; check_errors)
+    | (unfold selectInitialGroup selectGroup; check_errors)
     | (unfold checkCommonOffers; check_errors)
 
 private theorem checkTakeErrors {buffer : ByteArray} :
@@ -2252,23 +2301,28 @@ theorem sendHelloRetryRequest_messageHash {state next : State}
     {group : Handshake.NamedGroup} {wire : ByteArray}
     (h : sendHelloRetryRequest state message hello group = .ok (next, wire)) :
     ∃ retry messageHash,
-      Handshake.encodeHelloRetryRequest hello.legacySessionId group state.suite.code = .ok retry ∧
+      Handshake.encodeHelloRetryRequest hello.legacySessionId (retryGroup? hello group)
+          state.suite.code state.retryCookie = .ok retry ∧
         Handshake.frame Handshake.messageHashType
             (state.suite.hash.digest message.encoded) = .ok messageHash ∧
         next.transcript = messageHash.encoded ++ retry.encoded ∧
+        next.transcript = Handshake.messageHash state.suite.hash message.encoded ++ retry.encoded ∧
         next.retryHello? = some hello := by
   unfold sendHelloRetryRequest at h
   simp only [pure_bind] at h
+  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
   obtain ⟨retry, hretry, h⟩ := except_bind_ok_inv h
-  obtain ⟨messageHash, hmh, h⟩ := except_bind_ok_inv h
+  obtain ⟨synthetic, hmh, h⟩ := except_bind_ok_inv h
   obtain ⟨retryWire, _, h⟩ := except_bind_ok_inv h
-  refine ⟨retry, messageHash, liftHandshake_ok hretry, liftHandshake_ok hmh, ?_, ?_⟩ <;>
-    (split at h
-     · obtain ⟨ccsWire, _, h⟩ := except_bind_ok_inv h
-       cases h
-       rfl
-     · cases h
-       rfl)
+  obtain ⟨hashEq, messageHash, frame, encoded, _⟩ :=
+    Handshake.checkedMessageHash_ok (liftHandshake_ok hmh)
+  refine ⟨retry, messageHash, liftHandshake_ok hretry, frame, ?_⟩
+  split at h
+  · obtain ⟨ccsWire, _, h⟩ := except_bind_ok_inv h
+    cases h
+    exact ⟨congrArg (· ++ retry.encoded) encoded, congrArg (· ++ retry.encoded) hashEq, rfl⟩
+  · cases h
+    exact ⟨congrArg (· ++ retry.encoded) encoded, congrArg (· ++ retry.encoded) hashEq, rfl⟩
 
 /-- **A KeyUpdate installs the structural §7.2 successor epoch**: the peer's
 new read traffic secret is derived from the old one by the RFC update step, and
@@ -2632,6 +2686,7 @@ theorem sendHelloRetryRequest_suite {state next : State} {message : Handshake.Me
   obtain ⟨_, _, called⟩ := except_bind_ok_inv called
   obtain ⟨_, _, called⟩ := except_bind_ok_inv called
   obtain ⟨_, _, called⟩ := except_bind_ok_inv called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
   split at called
   · obtain ⟨_, _, called⟩ := except_bind_ok_inv called
     cases called
@@ -2688,6 +2743,7 @@ theorem sendHelloRetryRequest_signing_preserved {state next : State}
       next.signatureSchemeSelected = state.signatureSchemeSelected := by
   unfold sendHelloRetryRequest at called
   simp only [pure_bind] at called
+  obtain ⟨_, _, called⟩ := except_bind_ok_inv called
   obtain ⟨_, _, called⟩ := except_bind_ok_inv called
   obtain ⟨_, _, called⟩ := except_bind_ok_inv called
   obtain ⟨_, _, called⟩ := except_bind_ok_inv called
@@ -3354,10 +3410,11 @@ private theorem sendHelloRetryRequest_epochs {H : CipherSuite → Spec.Hkdf} {st
     next.phase = .waitingSecondClientHello ∧ SpecEffect H state next wire [] := by
   unfold sendHelloRetryRequest at h
   simp only [pure_bind] at h
+  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
   obtain ⟨retry, _, h⟩ := except_bind_ok_inv h
   obtain ⟨messageHash, _, h⟩ := except_bind_ok_inv h
   obtain ⟨retryWire, encoded, h⟩ := except_bind_ok_inv h
-  have retryStep := Record.WithinEpoch.plain (H := H) (.handshake (liftRecord_ok encoded))
+  have retryStep := Record.encodePlaintextHandshake_epochs (H := H) (liftRecord_ok encoded)
   split at h
   · obtain ⟨ccsWire, ccs, h⟩ := except_bind_ok_inv h
     cases h
