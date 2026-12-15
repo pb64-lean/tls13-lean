@@ -53,6 +53,7 @@ to the same service, from a trusted local cache. -/
 structure ClientOptions where
   serverName : Option String := none
   alpnProtocols : Array String := #[]
+  requireAlpn : Bool := false
   cipherSuites : Array CipherSuite := CipherSuite.all.toArray
   groups : Array Handshake.NamedGroup := #[.x25519mlkem768, .x25519, .secp256r1]
   initialKeyShareGroups : Option (Array Handshake.NamedGroup) := none
@@ -436,6 +437,7 @@ def connect (transport : Transport) (peerAuth : Client.PeerAuthPolicy)
       clientSigningEntropy := entropy
       serverName := options.serverName
       alpnProtocols := options.alpnProtocols
+      requireAlpn := options.requireAlpn
       cipherSuites := options.cipherSuites
       initialKeyShareGroups := options.initialKeyShareGroups
       requestTickets := options.requestTickets

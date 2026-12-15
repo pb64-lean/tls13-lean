@@ -294,10 +294,19 @@ Used in sibling repositories including `lean-object-store`, `pg-lean`, `grpc-lea
 
 ### Peer verification and mutual TLS
 
+For services that require ALPN, set `alpnProtocols` and `requireAlpn := true`
+on `Tls.Client.Config` or `Tls.IO.ClientOptions`. The client checks the
+selection byte for byte in EncryptedExtensions, before sending any client
+credentials. By default the server may omit ALPN.
+
 Configure `Client.Config.peerAuth` and, for mutual TLS, `Client.Config.identity`
 and `Server.Config.clientAuth`. In a certificate handshake, `Client.start`
 without a peer policy checks CertificateVerify but supplies no chain or
 hostname assurance.
+With a policy, `Client.Error.peerChainVerification` and
+`Client.Error.peerHostnameVerification` carry the original X.509 failure
+even when the entire encrypted server flight arrives in one record.
+
 Both roles use the same `TLS13.X509.Chain.validate` path search, including
 DNS, IP, email and URI NameConstraints and RFC 9618 policy processing. Both
 certificate decoders preserve the same name and policy constraints.

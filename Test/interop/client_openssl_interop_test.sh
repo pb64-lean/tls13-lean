@@ -213,10 +213,12 @@ reject() {
   start_server ed25519 aes128 x25519 -WWW -msg
   start_client --groups x25519 --suites aes128 --expect-alert 42 "$@"
   finish
-  grep -Fqx "TLS_ERROR alert=42 msg=TLS bad_certificate: $reason" "$CLIENT_LOG" \
+  grep -Eqx "TLS_ERROR alert=42 msg=TLS bad_certificate: $reason" "$CLIENT_LOG" \
     || fail "wrong rejection reason"
   grep -Eq '^<<< .* fatal bad_certificate$' "$SERVER_LOG" || fail "missing fatal alert on wire"
   echo "[client] PASS alert 42 ($reason)"
 }
-reject 'server hostname verification failed' --cafile ../ca.pem --servername wrong.example
-reject 'server trust or purpose verification failed' --cafile ../other-ca.pem
+reject 'server hostname verification failed: certificate subjectAltName does not match the connection DNS name' \
+  --cafile ../ca.pem --servername wrong.example
+reject 'server trust verification failed: certificate [0-9]+ has no issuer in the presented chain or trust store' \
+  --cafile ../other-ca.pem

@@ -72,6 +72,8 @@ structure Config where
   serverName : Option String := none
   /-- ALPN protocols to offer, in preference order (empty omits ALPN). -/
   alpnProtocols : Array String := #[]
+  /-- Require a selection in EncryptedExtensions before disclosing client credentials. -/
+  requireAlpn : Bool := false
   cipherSuites : Array CipherSuite := CipherSuite.all.toArray
   /-- Send only this ordered subset of the configured groups in the first
   key_share. The default sends all shares. An empty array invites a retry. -/
@@ -145,7 +147,10 @@ inductive Error where
   | peerAlert (level description : UInt8)
   | peerClosedDuringHandshake
   | badCertificate (message : String)
+  | peerChainVerification (failure : TLS13.X509.Chain.Failure)
+  | peerHostnameVerification (failure : TLS13.X509.Hostname.Failure)
   | illegalParameter (message : String)
+  | noApplicationProtocol
   | unsupportedExtension (extType : UInt16)
   | certificateVerifySchemeMismatch (algorithm : UInt16)
   | certificateVerifyFailed
@@ -190,7 +195,13 @@ def render : Error → String
       s!"TLS peer sent alert level {level}, description {description}"
   | .peerClosedDuringHandshake => "TLS peer sent close_notify during the handshake"
   | .badCertificate message => s!"TLS bad_certificate: {message}"
+  | .peerChainVerification failure =>
+      s!"TLS bad_certificate: server trust verification failed: {failure}"
+  | .peerHostnameVerification failure =>
+      s!"TLS bad_certificate: server hostname verification failed: {failure}"
   | .illegalParameter message => s!"TLS illegal_parameter: {message}"
+  | .noApplicationProtocol =>
+      "TLS no_application_protocol: server did not negotiate a required ALPN protocol"
   | .unsupportedExtension extType => s!"TLS unsupported_extension: {extType}"
   | .certificateVerifySchemeMismatch algorithm =>
       s!"TLS illegal_parameter: CertificateVerify scheme {algorithm} \
@@ -212,8 +223,9 @@ def fatalAlertDescription? : Error → Option UInt8
   | .recordLayer error => some error.fatalAlertDescription
   | .invalidCompatibilityChangeCipherSpec => some 10
   | .invalidAlertLevel _ => some 47
-  | .badCertificate _ => some 42
+  | .badCertificate _ | .peerChainVerification _ | .peerHostnameVerification _ => some 42
   | .illegalParameter _ => some 47
+  | .noApplicationProtocol => some 120
   | .unsupportedExtension _ => some 110
   | .certificateVerifySchemeMismatch _ => some 47
   | .certificateVerifyFailed => some 51
@@ -273,6 +285,7 @@ structure State where
   offeredKeyShareGroups : Array Handshake.NamedGroup := #[]
   /-- ALPN protocol IDs advertised by this connection's ClientHello. -/
   offeredAlpnProtocols : Array String := #[]
+  requireAlpn : Bool := false
   identity : Option Identity := none
   clientSigningEntropy : Signing.Entropy := {}
   peerAuth : Option PeerAuthPolicy := none
@@ -506,7 +519,9 @@ def finishedVerifyData (trafficSecret transcriptHash : ByteArray)
 private def emptyTranscriptHash (hash : TLS13.KeySchedule.Hash) : ByteArray :=
   hash.digest ByteArray.empty
 
-private def checkIdentity (config : Config) : Except Error Unit := do
+private def checkConfig (config : Config) : Except Error Unit := do
+  if config.requireAlpn && config.alpnProtocols.isEmpty then
+    throw (.illegalParameter "requireAlpn requires at least one offered ALPN protocol")
   if let some identity := config.identity then
     unless identity.purpose == .clientAuth do
       throw (.badCertificate "client identity has the wrong certificate purpose")
@@ -597,7 +612,7 @@ def exportResumptionTickets (state : State) (nowNanos : Int) : Array ResumptionT
 /-- Create ClientHello and initial state from fresh caller-provided entropy.
 Credentials require an explicit server-verification policy. -/
 def start (config : Config) : Except Error Output := do
-  checkIdentity config
+  checkConfig config
   unless config.clientRandom.size == 32 do
     throw (.invalidEntropy "ClientHello random" 32 config.clientRandom.size)
   unless config.x25519Private.size == 32 do
@@ -656,6 +671,7 @@ def start (config : Config) : Except Error Output := do
     nowNanos := config.nowNanos
     offeredKeyShareGroups := config.initialKeyShareGroups.getD offer.supportedGroups
     offeredAlpnProtocols := config.alpnProtocols
+    requireAlpn := config.requireAlpn
     identity := config.identity
     clientSigningEntropy := config.clientSigningEntropy
     peerAuth := config.peerAuth
@@ -923,10 +939,10 @@ private def verifyServerIdentity (state : State) :
         (state.peerCertificates.extract 1 state.peerCertificates.size) policy.trustStore
         10 128 .serverAuth policy.requireExplicitPurpose with
       | .ok verified => pure verified
-      | .error _ => throw (.badCertificate "server trust or purpose verification failed")
+      | .error failure => throw (.peerChainVerification failure)
     match TLS13.X509.Hostname.verifyHostname policy.hostname verified.leaf with
     | .ok () => pure (some verified)
-    | .error _ => throw (.badCertificate "server hostname verification failed")
+    | .error failure => throw (.peerHostnameVerification failure)
 
 private def sealClientFlight (keys : Record.TrafficKeys) (flight : ByteArray)
     (offset : Nat := 0) (wire : ByteArray := ByteArray.empty) :
@@ -1202,6 +1218,18 @@ private theorem acceptKeyUpdate_buffered {state next : State}
                     rfl
                   · rw [sendKeyUpdateResponse_buffered h]
 
+/-- Compare opaque wire IDs against the exact bytes offered in ClientHello. -/
+private def checkSelectedAlpn (state : State) (ee : Handshake.EncryptedExtensions) :
+    Except Error (Option String) := do
+  match ← liftHandshake (Handshake.selectedAlpnProtocolBytes ee) with
+  | none =>
+      if state.requireAlpn then throw .noApplicationProtocol
+      pure none
+  | some selectedBytes =>
+      match state.offeredAlpnProtocols.find? (·.toUTF8 == selectedBytes) with
+      | some matched => pure (some matched)
+      | none => throw (.illegalParameter "server selected an ALPN protocol that the client did not offer")
+
 private def postExtensionsPhase (resumed : Bool) : Phase :=
   if resumed then .waitingServerFinished else .waitingCertificate
 
@@ -1232,11 +1260,7 @@ def processHandshakeBuffer (state : State) :
         let encryptedExtensions ← liftServerHandshake state'.phase
           (Handshake.parseEncryptedExtensionsForOffer message
             (state'.initialHello?.any (·.serverName.isSome)) (!state'.offeredAlpnProtocols.isEmpty))
-        let alpnSelected ← liftHandshake (Handshake.selectedAlpnProtocol encryptedExtensions)
-        if let some protocol := alpnSelected then
-          unless state'.offeredAlpnProtocols.contains protocol do
-            throw (.illegalParameter
-              s!"server selected ALPN protocol {protocol} that the client did not offer")
+        let alpnSelected ← checkSelectedAlpn state' encryptedExtensions
         processHandshakeBuffer (appendTranscript
           { state' with phase := postExtensionsPhase state'.resumed, alpnSelected } message)
     | .waitingCertificate => do

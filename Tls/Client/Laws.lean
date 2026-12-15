@@ -489,13 +489,9 @@ private theorem processHandshakeBuffer_write {state next : State} {wire : ByteAr
     · cases h
     · obtain ⟨_, h⟩ := unless_ok h
       obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-      obtain ⟨alpn, _, h⟩ := except_bind_ok_inv h
-      split at h
-      · obtain ⟨_, h⟩ := unless_ok h
-        have hw := processHandshakeBuffer_write h
-        exact hw
-      · have hw := processHandshakeBuffer_write h
-        exact hw
+      obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+      have hw := processHandshakeBuffer_write h
+      exact hw
     · split at h
       · obtain ⟨_, h⟩ := if_throw_ok h
         obtain ⟨_, _, h⟩ := except_bind_ok_inv h
@@ -1438,13 +1434,9 @@ private theorem processHandshakeBuffer_wellFormed {state next : State}
     · cases h
     · obtain ⟨_, h⟩ := unless_ok h
       obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-      obtain ⟨alpn, _, h⟩ := except_bind_ok_inv h
-      split at h
-      · obtain ⟨_, h⟩ := unless_ok h
-        apply processHandshakeBuffer_wellFormed h
-        cases state.resumed <;> simp [State.WellFormed, appendTranscript, postExtensionsPhase, Phase.awaitingHello]
-      · apply processHandshakeBuffer_wellFormed h
-        cases state.resumed <;> simp [State.WellFormed, appendTranscript, postExtensionsPhase, Phase.awaitingHello]
+      obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+      apply processHandshakeBuffer_wellFormed h
+      cases state.resumed <;> simp [State.WellFormed, appendTranscript, postExtensionsPhase, Phase.awaitingHello]
     · split at h
       · obtain ⟨_, h⟩ := if_throw_ok h
         obtain ⟨_, _, h⟩ := except_bind_ok_inv h
@@ -2949,13 +2941,9 @@ theorem processHandshakeBuffer_keySchedule {H : CipherSuite → Spec.Hkdf} (hi :
     · cases h
     · obtain ⟨_, h⟩ := unless_ok h
       obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-      obtain ⟨alpn, _, h⟩ := except_bind_ok_inv h
-      split at h
-      · obtain ⟨_, h⟩ := unless_ok h
-        have hw := processHandshakeBuffer_keySchedule hi h
-        exact hw
-      · have hw := processHandshakeBuffer_keySchedule hi h
-        exact hw
+      obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+      have hw := processHandshakeBuffer_keySchedule hi h
+      exact hw
     · split at h
       · obtain ⟨_, h⟩ := if_throw_ok h
         obtain ⟨_, _, h⟩ := except_bind_ok_inv h
@@ -3445,17 +3433,11 @@ private theorem processHandshakeBuffer_epochs {H : CipherSuite → Spec.Hkdf} (h
         rw [show state.phase = Phase.waitingEncryptedExtensions from hph]; rfl
       obtain ⟨_, h⟩ := unless_ok h
       obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-      obtain ⟨alpn, _, h⟩ := except_bind_ok_inv h
-      split at h
-      · obtain ⟨_, h⟩ := unless_ok h
-        have hw := processHandshakeBuffer_epochs hi h
-        apply SpecEffect.buffer (a := state) hw rfl
-        · cases state.resumed <;> simp [appendTranscript, postExtensionsPhase, hph, writeEpochLabel]
-        · cases state.resumed <;> simp [State.writeGeneration, appendTranscript, postExtensionsPhase, hph]
-      · have hw := processHandshakeBuffer_epochs hi h
-        apply SpecEffect.buffer (a := state) hw rfl
-        · cases state.resumed <;> simp [appendTranscript, postExtensionsPhase, hph, writeEpochLabel]
-        · cases state.resumed <;> simp [State.writeGeneration, appendTranscript, postExtensionsPhase, hph]
+      obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+      have hw := processHandshakeBuffer_epochs hi h
+      apply SpecEffect.buffer (a := state) hw rfl
+      · cases state.resumed <;> simp [appendTranscript, postExtensionsPhase, hph, writeEpochLabel]
+      · cases state.resumed <;> simp [State.writeGeneration, appendTranscript, postExtensionsPhase, hph]
     · rename_i hph
       have hph' : writeEpochLabel state.phase = Spec.Label.cHsTraffic := by
         rw [show state.phase = Phase.waitingCertificate from hph]; rfl
@@ -4174,13 +4156,9 @@ private theorem processHandshakeBuffer_phase_ne {state next : State}
     · cases h
     · obtain ⟨_, h⟩ := unless_ok h
       obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-      obtain ⟨alpn, _, h⟩ := except_bind_ok_inv h
-      split at h
-      · obtain ⟨_, h⟩ := unless_ok h
-        exact processHandshakeBuffer_phase_ne h (by
-          cases state.resumed <;> simp [appendTranscript, postExtensionsPhase, Phase.awaitingHello])
-      · exact processHandshakeBuffer_phase_ne h (by
-          cases state.resumed <;> simp [appendTranscript, postExtensionsPhase, Phase.awaitingHello])
+      obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+      exact processHandshakeBuffer_phase_ne h (by
+        cases state.resumed <;> simp [appendTranscript, postExtensionsPhase, Phase.awaitingHello])
     · split at h
       · obtain ⟨_, h⟩ := if_throw_ok h
         obtain ⟨_, _, h⟩ := except_bind_ok_inv h
@@ -4395,13 +4373,9 @@ private theorem processHandshakeBuffer_established {H : CipherSuite → Spec.Hkd
     · cases h
     · obtain ⟨_, h⟩ := unless_ok h
       obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-      obtain ⟨alpn, _, h⟩ := except_bind_ok_inv h
-      split at h
-      · obtain ⟨_, h⟩ := unless_ok h
-        have hw := processHandshakeBuffer_established hi h
-        exact hw
-      · have hw := processHandshakeBuffer_established hi h
-        exact hw
+      obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+      have hw := processHandshakeBuffer_established hi h
+      exact hw
     · split at h
       · obtain ⟨_, h⟩ := if_throw_ok h
         obtain ⟨_, _, h⟩ := except_bind_ok_inv h

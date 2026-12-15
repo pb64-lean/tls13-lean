@@ -7,6 +7,7 @@ public import Tls.Authentication.Bytes
 import all Tls.Client
 import all Tls.Client.Laws
 import all Tls.Client.CertificateLaws
+import all Tls.Handshake
 
 set_option backward.do.legacy true
 
@@ -214,6 +215,33 @@ private theorem feedPlaintextHandshake_authentication {config : Config}
   · exact .retry history retry framed
   · exact .hello history hello framed
 
+/-- A byte-exact match recovers the same string as the UTF-8 compatibility API. -/
+private theorem checkSelectedAlpn_ok {state : State} {ee : Handshake.EncryptedExtensions}
+    {alpn : Option String} (h : checkSelectedAlpn state ee = .ok alpn) :
+    Handshake.selectedAlpnProtocol ee = .ok alpn := by
+  unfold checkSelectedAlpn at h
+  obtain ⟨selected, parsed, h⟩ := except_bind_ok_inv h
+  unfold Handshake.selectedAlpnProtocol
+  rw [liftHandshake_ok parsed]
+  cases selected with
+  | none =>
+    obtain ⟨_, h⟩ := if_throw_ok h
+    cases h
+    rfl
+  | some bytes =>
+    dsimp only at h
+    split at h
+    · rename_i matched found
+      cases h
+      have matchesBytes := Array.find?_some found
+      have same : matched.toUTF8 = bytes := ByteArray.ext (eq_of_beq matchesBytes)
+      have decoded : String.fromUTF8? matched.toUTF8 = some matched := by
+        rw [String.toUTF8_eq_toByteArray, String.fromUTF8?, dite_eq_left matched.isValidUTF8]
+        rfl
+      simp only [← same, bind, Except.bind, decoded]
+      rfl
+    · cases h
+
 private theorem processHandshakeBuffer_authentication {config : Config}
     {state next : State} {wire : ByteArray}
     (h : processHandshakeBuffer state = .ok (next, wire))
@@ -238,11 +266,8 @@ private theorem processHandshakeBuffer_authentication {config : Config}
       have advanced := AuthenticationHistory.extensions adjusted phase
         (Handshake.parseEncryptedExtensions_of_detailed
           (Handshake.parseEncryptedExtensionsDetailed_of_offer (liftServerHandshake_ok he)))
-        (liftHandshake_ok ha) canonical
-      split at h
-      · obtain ⟨_, h⟩ := unless_ok h
-        exact processHandshakeBuffer_authentication h advanced
-      · exact processHandshakeBuffer_authentication h advanced
+        (checkSelectedAlpn_ok ha) canonical
+      exact processHandshakeBuffer_authentication h advanced
     · rename_i phase
       split at h
       · obtain ⟨_, h⟩ := if_throw_ok h

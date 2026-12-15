@@ -1234,8 +1234,8 @@ theorem parseEncryptedExtensions_of_detailed {msg : Message} {ee : EncryptedExte
   rw [parseEncryptedExtensions, h]
   rfl
 
-/-- The single ALPN protocol a server selected (from EncryptedExtensions), if any. -/
-def selectedAlpnProtocol (ee : EncryptedExtensions) : Except String (Option String) := do
+/-- The server selects a single nonempty, opaque protocol ID (RFC 7301 §3.1). -/
+def selectedAlpnProtocolBytes (ee : EncryptedExtensions) : Except String (Option ByteArray) := do
   match findExtension? ee.extensions alpnExtension with
   | none => pure none
   | some ext =>
@@ -1247,6 +1247,13 @@ def selectedAlpnProtocol (ee : EncryptedExtensions) : Except String (Option Stri
       if name.isEmpty then
         throw "ALPN selected protocol must not be empty"
       lr.requireEnd "ALPN ProtocolNameList"
+      pure (some name)
+
+/-- Decode the selected ALPN protocol as UTF-8 for callers using string IDs. -/
+def selectedAlpnProtocol (ee : EncryptedExtensions) : Except String (Option String) := do
+  match ← selectedAlpnProtocolBytes ee with
+  | none => pure none
+  | some name =>
       match String.fromUTF8? name with
       | some s => pure (some s)
       | none => throw "ALPN protocol name is not valid UTF-8"

@@ -365,23 +365,89 @@ private def closeWithGarbage (client : Client.State) (server : Server.State) : I
       together.plaintext.isEmpty && together.wireBytes.isEmpty)
       "close_notify failed to discard trailing bytes"
 
-private def committedRecords (policy : Client.PeerAuthPolicy) (certificate : ByteArray) : IO Unit := do
+private def requiredAlpn (policy : Client.PeerAuthPolicy) (server : Server.Config) : IO Unit := do
+  let .error (.illegalParameter "requireAlpn requires at least one offered ALPN protocol") :=
+      Client.start { config with requireAlpn := true }
+    | throw (IO.userError "allowed required ALPN without an offer")
+  let identity ← result (Identity.createWithKey server.certificateChain server.signingKey
+    .clientAuth policy.now)
+  let cfg := { config with identity := some identity, alpnProtocols := #["postgresql"] }
+  let started ← result (Client.startAuthenticated { cfg with requireAlpn := true } policy)
+  let server := Server.start { server with clientAuth := some {
+    trustStore := policy.trustStore, now := policy.now, requireExplicitPurpose := false } }
+  let flight ← result (Server.feed server started.wireBytes)
+  let .error failure := Client.feedWithFailure started.state flight.wireBytes
+    | throw (IO.userError "accepted mTLS without required ALPN")
+  let .noApplicationProtocol := failure.error
+    | throw (IO.userError s!"wrong missing ALPN failure {failure.error}")
+  check (failure.error.fatalAlertDescription? == some 120 && failure.wireBytes.isEmpty)
+    "wrong missing ALPN alert or disclosed client credentials"
+
+  -- With ALPN optional, the same flight really does solicit a signed client certificate.
+  let optional ← result (Client.startAuthenticated cfg policy)
+  let response ← result (Client.feed optional.state flight.wireBytes)
+  let done ← result (Server.feed flight.state response.wireBytes)
+  check done.state.clientCertificateVerified "expected optional ALPN to permit mTLS"
+
+  -- The decision must already be final with only EncryptedExtensions available.
+  let some (hello, _) ← result (Record.decodeStep flight.wireBytes)
+    | throw (IO.userError "missing ServerHello record")
+  let accepted ← result (Client.feed started.state hello.encode)
+  let some keys := accepted.state.readKeys? | throw (IO.userError "missing server handshake keys")
+  let absent ← result (Handshake.encodeEncryptedExtensions none)
+  let (_, wire) ← result (Record.«seal» keys .handshake absent.encoded)
+  let .error .noApplicationProtocol := Client.feed accepted.state wire
+    | throw (IO.userError "missing ALPN was not rejected at EncryptedExtensions")
+  let selected ← result (Handshake.encodeEncryptedExtensions (some "postgresql"))
+  let (_, wire) ← result (Record.«seal» keys .handshake selected.encoded)
+  let matched ← result (Client.feed accepted.state wire)
+  check (matched.state.alpnSelected == some "postgresql") "lost required ALPN selection"
+
+  let alpn := Handshake.Extension.mk Handshake.alpnExtension ⟨#[0, 2, 1, 0xff]⟩
+  let ee ← result (Handshake.frame Handshake.encryptedExtensionsType
+    (← result (Handshake.encodeVector16 (Handshake.extensionsBytes [alpn]))))
+  let parsed ← result (Handshake.parseEncryptedExtensions ee)
+  check ((← result (Handshake.selectedAlpnProtocolBytes parsed)) == some (ByteArray.mk #[0xff]) &&
+    !(Handshake.selectedAlpnProtocol parsed).isOk) "incorrect opaque ALPN decoding"
+  let (_, wire) ← result (Record.«seal» keys .handshake ee.encoded)
+  let .error rejected := Client.feed accepted.state wire
+    | throw (IO.userError "accepted unoffered opaque ALPN")
+  let .illegalParameter _ := rejected
+    | throw (IO.userError s!"wrong opaque ALPN failure {rejected}")
+  check (rejected.fatalAlertDescription? == some 47) "wrong opaque ALPN alert"
+
+private def committedRecords (policy : Client.PeerAuthPolicy) (certificate : TLS13.X509.Certificate) :
+    IO Unit := do
   let started ← result (Client.startAuthenticated config policy)
-  let server := Server.start {
+  let server : Server.Config := {
     serverRandom := ⟨Array.replicate 32 0x33⟩
     x25519Private := ⟨Array.replicate 32 0x44⟩
-    certificateChain := #[certificate]
+    certificateChain := #[certificate.encoded]
     signingKey := .ed25519 (HaclStar.Hex.decode!
       "471761974da12938977eca1b40cc0ea3d6e9c52897648a1661681e88fd31f4be")
   }
-  let flight ← result (Server.feed server started.wireBytes)
-  -- Keep the ClientHello identical but require a different verified identity.
-  let wrong ← result (Client.startAuthenticated { config with serverName := some "localhost" }
-    { policy with hostname := "other.test" })
-  let .error rejected := Client.feedWithFailure wrong.state flight.wireBytes
-    | throw (IO.userError "wrong server identity accepted")
-  check (rejected.error.fatalAlertDescription? == some 42 && rejected.wireBytes.isEmpty)
-    "verification did not fail before client Finished"
+  requiredAlpn policy server
+  let flight ← result (Server.feed (Server.start server) started.wireBytes)
+  let (_, records) ← result (({} : Record.Decoder).feed flight.wireBytes)
+  check (records.map (·.contentType) == #[.handshake, .applicationData])
+    "expected ServerHello followed by a single encrypted handshake record"
+  -- Keep ClientHello identical. The entire protected flight fails atomically,
+  -- so the typed error is the only source of peer certificate diagnostics.
+  let reject (badPolicy : Client.PeerAuthPolicy) : IO Client.Error := do
+    let wrong ← result (Client.startAuthenticated { config with serverName := some policy.hostname }
+      badPolicy)
+    let .error failure := Client.feedWithFailure wrong.state flight.wireBytes
+      | throw (IO.userError "wrong server identity accepted")
+    check (failure.error.fatalAlertDescription? == some 42 && failure.wireBytes.isEmpty &&
+      failure.state.peerCertificates.isEmpty) "incorrect coalesced verification failure"
+    pure failure.error
+  let .peerHostnameVerification .dnsSubjectAltNameMismatch ←
+      reject { policy with hostname := "other.test" }
+    | throw (IO.userError "lost DNS SAN mismatch")
+  let .peerChainVerification (.unknownIssuer serial) ←
+      reject { policy with trustStore := { anchors := #[] } }
+    | throw (IO.userError "lost unknown issuer failure")
+  check (serial == certificate.tbsCertificate.serialNumber) "wrong unknown issuer serial number"
 
   -- One transport read commits Finished and a reciprocal KeyUpdate, then
   -- fails authentication. The server must open both responses and the final
@@ -389,9 +455,7 @@ private def committedRecords (policy : Client.PeerAuthPolicy) (certificate : Byt
   let some keys := flight.state.writeKeys? | throw (IO.userError "missing server write keys")
   let update ← result (Handshake.encodeKeyUpdate .updateRequested)
   let (_, request) ← result (Record.«seal» keys .handshake update.encoded)
-  let some (hello, _) ← result (Record.decodeStep flight.wireBytes)
-    | throw (IO.userError "missing ServerHello record")
-  let accepted ← framingFailure "ServerHello" started.state flight.state hello.encode
+  let accepted ← framingFailure "ServerHello" started.state flight.state records[0]!.encode
   check (accepted.state.phase == .waitingEncryptedExtensions && accepted.state.writeKeys?.isSome &&
     accepted.wireBytes.isEmpty) "ServerHello did not install handshake keys"
   let finished ← framingFailure "Finished" started.state flight.state flight.wireBytes
@@ -433,4 +497,4 @@ def main (args : List String) : IO Unit := do
   retryFailures
   fragmentedRetry
   authenticatedStart policy
-  committedRecords policy cert.encoded
+  committedRecords policy cert
