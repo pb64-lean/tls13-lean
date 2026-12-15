@@ -194,6 +194,33 @@ sh_test(
     ],
 )
 
+# Manual, one-shot loopback client for the OpenSSL s_server gate below.
+lean_binary(
+    name = "tls_external_client",
+    srcs = ["TlsExternalClient.lean"],
+    data = glob(["Fixtures/Identity/*.pem", "Fixtures/Identity/*.der"]),
+    deps = ["//Tls:engine"],
+)
+
+# Client interoperability gate: the client above against `openssl s_server`
+# for every suite, group, server certificate type, KeyUpdate and client
+# authentication, comparing exporters with SSL_export_keying_material.
+# Tagged manual like external_interop_test: it needs loopback TCP and openssl.
+#   bazel test //Test:client_interop_test --test_output=streamed
+sh_test(
+    name = "client_interop_test",
+    size = "medium",
+    srcs = ["interop/client_interop_test.sh"],
+    data = [
+        ":tls_external_client",
+    ] + glob(["Fixtures/Identity/*.pem", "Fixtures/Identity/*.der"]),
+    tags = [
+        "local",
+        "manual",
+        "requires-network-tools",
+    ],
+)
+
 # Pure-Lean strictness checks for the X.509 input boundary. The negative corpus
 # covers BER-only encodings, malformed OIDs, and ambiguous/noncanonical armor.
 lean_test(

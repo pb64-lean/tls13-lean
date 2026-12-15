@@ -1,0 +1,45 @@
+name: lake
+
+# Optional Lake build on GitHub-hosted runners: checks that `lake build` and
+# `lake test` keep working for projects that depend on tls13-lean through Lake.
+# Bazel (ci.yml, on the self-hosted runners) stays the authoritative build and
+# runs the proof-assurance audits; this job does not.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lake-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lake:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build
+        run: lake build && lake build tls_external_server tls_external_client
+      - name: Test
+        run: lake test
+      # Not hermetic: the client against the runner's openssl s_server over
+      # loopback (Test/interop/client_interop_test.sh).
+      - name: Client against openssl s_server
+        if: runner.os == 'Linux'
+        run: |
+          openssl version
+          Test/interop/client_interop_test.sh .lake/build/bin/tls_external_client
