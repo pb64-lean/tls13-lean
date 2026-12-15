@@ -116,6 +116,19 @@ private def finish (initial : Client.Output) (flight : Server.Output)
   let accepted ← result (Client.feed sent.state replied.wireBytes)
   check (accepted.plaintext == response) "ECDHE response plaintext changed"
 
+private def restrictedOffer : IO Unit := do
+  let config : Client.Config := {
+    clientRandom := bytes 32 17, x25519Private := bytes 32 34
+    offerX25519 := false, p256Private := some (scalar 32 1) }
+  let hello ← clientHello (← result (Client.start config))
+  check (hello.supportedGroups == #[.secp256r1] && hello.keyShareGroupIds == #[Handshake.secp256r1Group])
+    "P-256 only offer included an unrequested group"
+  for invalid in [{ config with p256Private := none },
+                  { config with initialKeyShareGroups := some #[.x25519] }] do
+    match Client.start invalid with
+    | .error (.handshakeCodec _) => pure ()
+    | _ => throw (IO.userError "accepted an empty group list or a disabled key share")
+
 private def handshakeMatrix (certificate : ByteArray) : IO Unit := do
   for suite in CipherSuite.all do
     let original ← result (Client.start (clientConfig suite))
@@ -320,6 +333,7 @@ def main (args : List String) : IO Unit := do
   let [certificatePath] := args | throw (IO.userError "expected Ed25519 certificate fixture")
   let chain ← result (TLS13.X509.PEM.decodeCertificates (← IO.FS.readFile certificatePath))
   let certificate ← need chain[0]?
+  restrictedOffer
   handshakeMatrix certificate
   selectionCases certificate
   retryCases certificate

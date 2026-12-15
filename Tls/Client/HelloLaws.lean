@@ -287,6 +287,8 @@ private theorem supportedGroupsClientExtension_spec {cfg : ClientHelloConfig}
   unfold supportedGroupsClientExtension at encoded
   simp only [pure_bind] at encoded
   split at encoded
+  · cases encoded
+  split at encoded
   · split at encoded
     · obtain ⟨data, _, encoded⟩ := bind_ok_ex encoded
       exact ⟨data, (encodeExtension_eq encoded).2⟩

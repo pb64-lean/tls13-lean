@@ -63,3 +63,10 @@ input_file smokeCert where
 lean_exe «tls13-lake-smoke» where
   root := `Test.LakeSmoke
   needs := #[smokeCert]
+
+lean_exe «tls13-external-client» where
+  root := `Test.TlsExternalClient
+
+lean_exe «tls13-external-server» where
+  root := `Test.TlsExternalServer
+  needs := #[smokeCert]

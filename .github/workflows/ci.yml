@@ -20,3 +20,58 @@ permissions:
 jobs:
   test:
     uses: pb64-lean/.github/.github/workflows/bazel-ci.yml@main
+
+  lake-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: .lake/build/third_party/archives
+          key: lake-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain', 'scripts/build_lake_native.sh') }}
+      - name: Install the pinned Lean toolchain
+        shell: bash
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh |
+            sh -s -- -y --no-modify-path --default-toolchain "$(cat lean-toolchain)"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build and smoke test
+        run: |
+          lake build
+          lake exe tls13-lake-smoke
+      - name: Build and smoke test with the scalar backend
+        env:
+          TLS13_FORCE_SCALAR: "1"
+        run: |
+          lake build
+          lake exe tls13-lake-smoke
+      - name: Restore the default backend and build the interop harnesses
+        run: lake build tls13-lake-smoke tls13-external-client tls13-external-server
+      - name: Run live loopback interoperability tests
+        env:
+          TLS_CLIENT_BIN: .lake/build/bin/tls13-external-client
+          TLS_SERVER_BIN: .lake/build/bin/tls13-external-server
+        run: |
+          openssl version
+          curl --version
+          Test/interop/client_openssl_interop_test.sh
+          Test/interop/external_interop_test.sh
+
+  lake-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install the pinned Lean toolchain
+        shell: bash
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh |
+            sh -s -- -y --no-modify-path --default-toolchain "$(cat lean-toolchain)"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build and smoke test
+        run: |
+          lake build
+          lake exe tls13-lake-smoke

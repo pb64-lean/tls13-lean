@@ -184,6 +184,13 @@ private def retryFailures : IO Unit := do
     "failed to seal a plaintext fatal alert after HRR"
   let .error (.peerAlert 2 10) := Client.feed retried.state alert.wireBytes
     | throw (IO.userError "ignored a plaintext fatal alert after HRR")
+  -- When both arrive together, the caller must discard the pending CH2.
+  let .error peer := Client.feedWithFailure started.state (wire ++ alert.wireBytes)
+    | throw (IO.userError "ignored a fatal alert coalesced with HRR")
+  let .peerAlert 2 10 := peer.error
+    | throw (IO.userError s!"wrong coalesced HRR alert failure {peer.error}")
+  check (peer.wireBytes == retried.wireBytes && peer.error.fatalAlertDescription?.isNone)
+    "expected a pending CH2 and no reply to the peer alert"
   let badCcs ← result (Record.encodePlaintext .changeCipherSpec (ByteArray.mk #[0]))
   let .error .invalidCompatibilityChangeCipherSpec := Client.feed retried.state badCcs
     | throw (IO.userError "accepted an invalid compatibility CCS after HRR")

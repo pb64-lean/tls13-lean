@@ -46,6 +46,8 @@ and must never be reused across connections (RFC 9846 §4.3.8). -/
 structure Config where
   clientRandom : ByteArray
   x25519Private : ByteArray
+  /-- Advertise standalone X25519. The scalar is also used for hybrid shares. -/
+  offerX25519 : Bool := true
   /-- Each configured scalar enables its group in supported_groups. -/
   p256Private : Option ByteArray := none
   p384Private : Option ByteArray := none
@@ -474,6 +476,7 @@ def start (config : Config) : Except Error Output := do
   let offer : Handshake.ClientHelloConfig := {
     random := config.clientRandom
     x25519PublicKey := publicKey
+    offerX25519 := config.offerX25519
     p256PublicKey
     p384PublicKey
     p521PublicKey

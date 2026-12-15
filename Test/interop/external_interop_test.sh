@@ -1,263 +1,204 @@
 #!/usr/bin/env bash
-# External-client interoperability gate for the tls13-lean server.
-#
-# Drives the one-shot loopback harness (Test:tls_external_server) with real,
-# independently implemented TLS 1.3 clients and asserts that every handshake
-# completes and (for HTTP clients) that the HTTP/1.1 200 body arrives:
-#
-#   1. openssl s_client, default groups (covers tolerance of a hybrid
-#      X25519MLKEM768 key share on OpenSSL >= 3.5)     -> X25519
-#   2. openssl s_client -groups P-384:X25519 (first-flight share is only
-#      P-384, which the server does not implement)     -> HelloRetryRequest
-#   3. curl HTTPS GET                                  -> HTTP/1.1 200 "OK"
-#   4. curl HTTPS GET against a server reading the transport 7 bytes at a
-#      time (record fragmentation/coalescing at arbitrary boundaries)
-#   5. go crypto/tls GET, default config (hybrid + X25519 shares)
-#   6. go crypto/tls GET restricted to {X25519MLKEM768, P-256} so the only
-#      first-flight share is one the server does not implement -> HRR to P-256
-#
-# openssl and curl are required on PATH. The Go cases are skipped with a
-# notice when no `go` binary is available (e.g. run
-# `nix shell nixpkgs#go -c bazel test //Test:external_interop_test ...`).
-#
-# The gate is tagged manual/local: it binds loopback TCP ports and shells out
-# to host tools, so it is excluded from the hermetic //... wildcard. Set
-# TLS_INTEROP_PORT to pin the first port (each case increments from there);
-# by default a random high port is chosen per case.
+# Drive the one-shot Lean TLS server with OpenSSL, curl, optional Go, and the
+# Lean client. Run under Bazel or from a checkout with Lake-built binaries.
+set -euo pipefail
 
-set -u
+if [[ -n ${TEST_SRCDIR:-} ]]; then
+  cd "${TEST_SRCDIR}/${TEST_WORKSPACE:-_main}"
+else
+  cd "$(dirname "$0")/../.."
+fi
 
-FAILURES=0
-SERVER_PID=""
-SERVER_LOG=""
-
-note() { echo "[interop] $*"; }
-
-fail() {
-  echo "[interop] FAIL: $*" >&2
-  FAILURES=$((FAILURES + 1))
+harness() {
+  local role=$1
+  if [[ -n ${TEST_SRCDIR:-} ]]; then
+    echo "Test/tls_external_${role}"
+  elif [[ -x .lake/build/bin/tls13-external-${role} ]]; then
+    echo ".lake/build/bin/tls13-external-${role}"
+  else
+    echo "bazel-bin/Test/tls_external_${role}"
+  fi
 }
+
+SERVER_BIN=${TLS_SERVER_BIN:-$(harness server)}
+CLIENT_BIN=${TLS_CLIENT_BIN:-$(harness client)}
+echo "[interop] server=$SERVER_BIN client=$CLIENT_BIN"
+CERT=Test/Fixtures/Tls/server_cert.pem
+IDENTITY=Test/Fixtures/Identity
+for tool in "$SERVER_BIN" "$CLIENT_BIN" openssl curl timeout; do
+  command -v "$tool" >/dev/null || { echo "missing executable: $tool" >&2; exit 1; }
+done
+
+WORK=$(mktemp -d "${TEST_TMPDIR:-${TMPDIR:-/tmp}}/tls-server.XXXXXXXX")
+PORT=${TLS_INTEROP_PORT:-$((20000 + RANDOM % 40000))}
+SERVER_PID=""
+SERVER_LOG="$WORK/server.log"
+CLIENT_LOG="$WORK/client.log"
+unset TLS13_TEST_SUITES TLS13_TEST_CLIENT_CA TLS13_TEST_RETRY_COOKIE
 
 cleanup() {
-  if [[ -n "${SERVER_PID}" ]] && kill -0 "${SERVER_PID}" 2>/dev/null; then
-    kill "${SERVER_PID}" 2>/dev/null || true
-    wait "${SERVER_PID}" 2>/dev/null || true
+  local rc=$?
+  if [[ -n $SERVER_PID ]]; then
+    kill "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
   fi
+  if (( rc )); then
+    echo '--- server log ---' >&2
+    cat "$SERVER_LOG" >&2 || true
+    echo '--- client log ---' >&2
+    cat "$CLIENT_LOG" >&2 || true
+  fi
+  rm -rf "$WORK"
 }
 trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 
-# --- Locate inputs (bazel runfiles first, then a repo-root invocation). ---
-runfile() {
-  local rel="$1"
-  if [[ -n "${TEST_SRCDIR:-}" && -e "${TEST_SRCDIR}/_main/${rel}" ]]; then
-    echo "${TEST_SRCDIR}/_main/${rel}"
-  elif [[ -e "${rel}" ]]; then
-    echo "${rel}"
-  elif [[ -e "bazel-bin/${rel}" ]]; then
-    echo "bazel-bin/${rel}"
-  else
-    echo ""
-  fi
-}
-
-SERVER_BIN="$(runfile Test/tls_external_server)"
-CERT="$(runfile Test/Fixtures/Tls/server_cert.pem)"
-GO_SRC="$(runfile Test/interop/goclient/main.go)"
-[[ -x "${SERVER_BIN}" ]] || { echo "server harness not found" >&2; exit 1; }
-[[ -f "${CERT}" ]] || { echo "certificate fixture not found" >&2; exit 1; }
-command -v openssl >/dev/null || { echo "openssl not on PATH" >&2; exit 1; }
-command -v curl >/dev/null || { echo "curl not on PATH" >&2; exit 1; }
-
-# The harness reads Test/Fixtures/Tls/server_cert.pem relative to its CWD, so
-# run it from the directory that contains that relative path (the runfiles
-# root under bazel test, the repository root otherwise).
-SERVER_BIN="$(cd "$(dirname "${SERVER_BIN}")" && pwd)/$(basename "${SERVER_BIN}")"
-CERT="$(cd "$(dirname "${CERT}")" && pwd)/$(basename "${CERT}")"
-SERVER_CWD="$(cd "$(dirname "${CERT}")/../../.." && pwd)"
-[[ -z "${GO_SRC}" ]] || GO_SRC="$(cd "$(dirname "${GO_SRC}")" && pwd)/$(basename "${GO_SRC}")"
-
-WORK="${TEST_TMPDIR:-$(mktemp -d)}"
-mkdir -p "${WORK}"
-PORT="${TLS_INTEROP_PORT:-$(( 20000 + RANDOM % 40000 ))}"
-
-# Start one single-connection server instance; echoes nothing, sets
-# SERVER_PID/SERVER_LOG, retries on bind failure with the next port.
+# A TCP readiness probe would consume this server's only connection.
 start_server() {
-  local readsize="${1:-}"
-  local attempt
-  for attempt in 1 2 3 4 5; do
+  local readsize=$1 attempt i
+  for ((attempt=0; attempt<5; ++attempt)); do
     PORT=$((PORT + 1))
-    SERVER_LOG="${WORK}/server-${PORT}.log"
-    if [[ -n "${readsize}" ]]; then
-      (cd "${SERVER_CWD}" && exec "${SERVER_BIN}" "${PORT}" "${readsize}") \
-        >"${SERVER_LOG}" 2>&1 &
-    else
-      (cd "${SERVER_CWD}" && exec "${SERVER_BIN}" "${PORT}") \
-        >"${SERVER_LOG}" 2>&1 &
-    fi
+    : >"$SERVER_LOG"
+    timeout 30 "$SERVER_BIN" "$PORT" "$readsize" >"$SERVER_LOG" 2>&1 &
     SERVER_PID=$!
-    local i
-    for i in $(seq 1 50); do
-      if grep -q "^READY " "${SERVER_LOG}" 2>/dev/null; then
-        return 0
-      fi
-      if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
-        break  # bind failure or crash: retry on the next port
-      fi
-      sleep 0.1
+    for ((i=0; i<100; ++i)); do
+      if grep -Fqx "READY 127.0.0.1:$PORT" "$SERVER_LOG"; then return 0; fi
+      if ! kill -0 "$SERVER_PID" 2>/dev/null; then break; fi
+      sleep 0.05
     done
-    kill "${SERVER_PID}" 2>/dev/null || true
-    wait "${SERVER_PID}" 2>/dev/null || true
-  done
-  echo "server harness failed to start; last log:" >&2
-  cat "${SERVER_LOG}" >&2 || true
-  exit 1
-}
-
-# Wait (bounded) for the one-shot server to finish its connection.
-finish_server() {
-  local i
-  for i in $(seq 1 100); do
-    kill -0 "${SERVER_PID}" 2>/dev/null || break
-    sleep 0.1
-  done
-  kill "${SERVER_PID}" 2>/dev/null || true
-  wait "${SERVER_PID}" 2>/dev/null || true
-  SERVER_PID=""
-}
-
-server_negotiated() {
-  grep -q "^NEGOTIATED " "${SERVER_LOG}"
-}
-
-server_saw_hrr() {
-  grep -q "waitingSecondClientHello" "${SERVER_LOG}"
-}
-
-dump_case() {
-  local name="$1" clientlog="$2"
-  echo "--- ${name}: server log ---" >&2
-  cat "${SERVER_LOG}" >&2 || true
-  echo "--- ${name}: client log ---" >&2
-  cat "${clientlog}" >&2 || true
-}
-
-# --- Case 1: openssl s_client, default groups. ---
-run_openssl() {
-  local name="$1"; shift
-  local log="${WORK}/${name}.log"
-  start_server
-  timeout 30 openssl s_client -connect "127.0.0.1:${PORT}" -tls1_3 \
-    -CAfile "${CERT}" -servername localhost -verify_return_error -brief \
-    "$@" </dev/null >"${log}" 2>&1
-  local rc=$?
-  finish_server
-  if [[ ${rc} -ne 0 ]] \
-      || ! grep -q "TLS_CHACHA20_POLY1305_SHA256" "${log}" \
-      || ! server_negotiated; then
-    dump_case "${name}" "${log}"
-    fail "${name}: openssl handshake did not complete (rc=${rc})"
-    return 1
-  fi
-  return 0
-}
-
-if run_openssl openssl-default; then
-  note "PASS openssl default groups ($(grep '^NEGOTIATED' "${SERVER_LOG}"))"
-fi
-
-# --- Case 2: openssl forced HelloRetryRequest (share only for P-384). ---
-if run_openssl openssl-hrr -groups P-384:X25519; then
-  if server_saw_hrr; then
-    note "PASS openssl HelloRetryRequest ($(grep '^NEGOTIATED' "${SERVER_LOG}"))"
-  else
-    dump_case openssl-hrr "${WORK}/openssl-hrr.log"
-    fail "openssl-hrr: handshake completed without exercising HelloRetryRequest"
-  fi
-fi
-
-# --- Case 3/4: curl fetches the page (default and 7-byte transport reads). ---
-run_curl() {
-  local name="$1" readsize="${2:-}"
-  local log="${WORK}/${name}.log"
-  start_server "${readsize}"
-  local body
-  body="$(timeout 30 curl -sS --fail --cacert "${CERT}" \
-    --connect-to "localhost:${PORT}:127.0.0.1:${PORT}" \
-    "https://localhost:${PORT}/" 2>"${log}")"
-  local rc=$?
-  finish_server
-  if [[ ${rc} -ne 0 || "${body}" != "OK" ]] || ! server_negotiated; then
-    dump_case "${name}" "${log}"
-    fail "${name}: curl fetch failed (rc=${rc}, body=${body@Q})"
-    return 1
-  fi
-  return 0
-}
-
-if run_curl curl-default; then
-  note "PASS curl HTTP/1.1 200 ($(grep '^NEGOTIATED' "${SERVER_LOG}"))"
-fi
-if run_curl curl-fragmented 7; then
-  note "PASS curl with 7-byte server transport reads"
-fi
-
-# --- Case 5/6: Go crypto/tls (skipped without a go toolchain). ---
-if [[ -n "${GO_SRC}" ]] && command -v go >/dev/null; then
-  export GOCACHE="${WORK}/gocache" GOPATH="${WORK}/gopath" \
-    HOME="${HOME:-${WORK}/home}" GOFLAGS=""
-  export GOTOOLCHAIN=local GOPROXY=off
-  mkdir -p "${GOCACHE}" "${GOPATH}" "${HOME}"
-
-  run_go() {
-    local name="$1"; shift
-    local log="${WORK}/${name}.log"
-    start_server
-    timeout 120 go run "${GO_SRC}" -addr "127.0.0.1:${PORT}" \
-      -cafile "${CERT}" "$@" >"${log}" 2>&1
-    local rc=$?
-    finish_server
-    if [[ ${rc} -ne 0 ]] || ! grep -q "^GO-OK" "${log}" \
-        || ! server_negotiated; then
-      dump_case "${name}" "${log}"
-      fail "${name}: Go client failed (rc=${rc})"
+    # Retry a busy loopback port only. Propagate all other startup failures.
+    if ! grep -Eiq 'address already in use|EADDRINUSE' "$SERVER_LOG"; then
+      echo "server failed to start" >&2
       return 1
     fi
-    return 0
-  }
+    wait "$SERVER_PID" || true
+    SERVER_PID=""
+  done
+  echo "no free loopback port" >&2
+  return 1
+}
 
-  if run_go go-default; then
-    note "PASS go crypto/tls default ($(grep '^NEGOTIATED' "${SERVER_LOG}"))"
+# Check both exit statuses, including late failures after NEGOTIATED.
+run_case() {
+  local name=$1 mode=$2 readsize=$3 client_rc=0 server_rc=0
+  shift 3
+  echo "[interop] $name"
+  : >"$CLIENT_LOG"
+  start_server "$readsize"
+  "$@" >"$CLIENT_LOG" 2>&1 || client_rc=$?
+  wait "$SERVER_PID" || server_rc=$?
+  SERVER_PID=""
+  if (( client_rc || server_rc )); then
+    echo "$name failed (client=$client_rc server=$server_rc)" >&2
+    return 1
   fi
-  if run_go go-hrr -hrr; then
-    if server_saw_hrr; then
-      note "PASS go crypto/tls HelloRetryRequest ($(grep '^NEGOTIATED' "${SERVER_LOG}"))"
-    else
-      dump_case go-hrr "${WORK}/go-hrr.log"
-      fail "go-hrr: handshake completed without exercising HelloRetryRequest"
-    fi
-  fi
-else
-  note "SKIP go crypto/tls cases: no go binary on PATH"
-fi
-
-# Independent client authentication: OpenSSL constructs CertificateVerify and
-# Finished; the Lean server checks purpose, chain and proof of possession.
-export TLS13_TEST_CLIENT_CA="${SERVER_CWD}/Test/Fixtures/Identity/root.pem"
-if run_openssl openssl-mtls \
-    -cert "${SERVER_CWD}/Test/Fixtures/Identity/client.pem" \
-    -key "${SERVER_CWD}/Test/Fixtures/Identity/client-key.pem" \
-    -cert_chain "${TLS13_TEST_CLIENT_CA}"; then
-  if grep -q '^CLIENT_CERTIFICATES 2$' "${SERVER_LOG}"; then
-    note "PASS openssl mutual TLS with explicit clientAuth EKU"
+  grep '^NEGOTIATED ' "$SERVER_LOG"
+  if [[ $mode == http ]]; then
+    grep -E '^APP_RECV_BYTES [1-9][0-9]*$' "$SERVER_LOG"
   else
-    fail "openssl-mtls: authenticated chain not retained"
+    grep -qx 'APP_RECV_BYTES 0' "$SERVER_LOG"
   fi
-fi
-unset TLS13_TEST_CLIENT_CA
+}
 
-if [[ ${FAILURES} -ne 0 ]]; then
-  echo "[interop] ${FAILURES} case(s) failed" >&2
-  exit 1
-fi
-note "all cases passed"
+openssl_client() {
+  timeout 20 openssl s_client -connect "127.0.0.1:$PORT" -tls1_3 -brief \
+    -CAfile "$CERT" -servername localhost -verify_hostname localhost -verify_return_error "$@"
+}
+
+# Handshake-only clients send close_notify immediately after Finished.
+run_case openssl-default handshake 16384 openssl_client </dev/null
+grep -q 'TLS_CHACHA20_POLY1305_SHA256' "$CLIENT_LOG"
+run_case openssl-hrr handshake 16384 openssl_client -groups P-384:X25519 </dev/null
+grep -qx 'HRR cookie=false share=true' "$SERVER_LOG"
+
+openssl_http() {
+  printf 'GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' |
+    openssl_client -ign_eof -alpn http/1.1 >"$WORK/response"
+}
+
+# Restrict only the server. OpenSSL must report the forced suite and get the body.
+check_suite() {
+  TLS13_TEST_SUITES=$1 run_case "openssl-$1" http 16384 openssl_http
+  grep -Fq "$2" "$CLIENT_LOG"
+  grep -q '^HTTP/1.1 200 OK' "$WORK/response"
+  grep -qx 'OK' "$WORK/response"
+}
+check_suite aes128 TLS_AES_128_GCM_SHA256
+check_suite aes256 TLS_AES_256_GCM_SHA384
+check_suite chacha20 TLS_CHACHA20_POLY1305_SHA256
+
+curl_client() {
+  timeout 20 curl --noproxy '*' --http1.1 -sS --fail --cacert "$CERT" \
+    --connect-to "localhost:$PORT:127.0.0.1:$PORT" "https://localhost:$PORT/"
+}
+run_case curl-default http 16384 curl_client
+[[ $(cat "$CLIENT_LOG") == OK ]]
+run_case curl-fragmented http 7 curl_client
+[[ $(cat "$CLIENT_LOG") == OK ]]
+
+# The forced retry client uses the X25519MLKEM768 constant from Go 1.24.
+run_go_cases() {
+  if ! command -v go >/dev/null; then
+    echo '[interop] SKIP go crypto/tls cases: go not on PATH'
+    return 0
+  fi
+  export GOTOOLCHAIN=local GOPROXY=off
+  local version pattern='^(devel )?go([1-9][0-9]*)\.(0|[1-9][0-9]*)(\.[0-9]+|(beta|rc)[0-9]+)?(-.+)?$'
+  version=$(go env GOVERSION) || { echo 'go env GOVERSION failed' >&2; exit 1; }
+  if [[ ! $version =~ $pattern ]]; then
+    echo "unexpected go env GOVERSION output: $version" >&2
+    exit 1
+  fi
+  if (( BASH_REMATCH[2] == 1 && BASH_REMATCH[3] < 24 )); then
+    echo "[interop] SKIP go crypto/tls cases: $version is older than Go 1.24"
+    return 0
+  fi
+
+  # Compile once, outside the one-shot server's timeout.
+  export GOCACHE="$WORK/gocache" GOPATH="$WORK/gopath" GOFLAGS=""
+  timeout 120 go build -o "$WORK/goclient" Test/interop/goclient/main.go
+  go_client() {
+    timeout 20 "$WORK/goclient" -addr "127.0.0.1:$PORT" -cafile "$CERT" "$@"
+  }
+  run_case go-default http 16384 go_client
+  grep -qx 'GO-OK' "$CLIENT_LOG"
+  run_case go-hrr http 16384 go_client -hrr
+  grep -qx 'GO-OK' "$CLIENT_LOG"
+  grep -qx 'HRR cookie=false share=true' "$SERVER_LOG"
+}
+run_go_cases
+
+TLS13_TEST_CLIENT_CA="$IDENTITY/root.pem" run_case openssl-mtls handshake 16384 \
+  openssl_client -cert "$IDENTITY/client.pem" -key "$IDENTITY/client-key.pem" \
+    -cert_chain "$IDENTITY/root.pem" </dev/null
+grep -qx 'CLIENT_CERTIFICATES 2' "$SERVER_LOG"
+
+lean_client() {
+  timeout 20 "$CLIENT_BIN" --port "$PORT" --cafile "$CERT" \
+    --http-get / --expect $'\r\n\r\nOK' --alpn http/1.1 "$@"
+}
+check_loopback() {
+  grep -q "^CONNECTED .*alpn=http/1.1 hrr=$1" "$CLIENT_LOG"
+  grep -E '^APP_RECV_BYTES [1-9][0-9]*$' "$CLIENT_LOG"
+  grep -qx 'CLOSED_OK' "$CLIENT_LOG"
+}
+
+run_case lean-default http 16384 lean_client
+check_loopback false
+
+# Advertise groups but defer every share until the retry.
+run_case lean-empty-shares http 16384 lean_client \
+  --suites aes256 --groups x25519,p256 --initial-shares none
+check_loopback true
+grep -qx 'HRR cookie=false share=true' "$SERVER_LOG"
+
+# An X25519 share is already present, so only the cookie can force this retry.
+TLS13_TEST_RETRY_COOKIE=loopback-cookie run_case lean-cookie-hrr http 7 lean_client --read-size 7
+check_loopback true
+grep -qx 'HRR cookie=true share=false' "$SERVER_LOG"
+
+TLS13_TEST_CLIENT_CA="$IDENTITY/root.pem" run_case lean-mtls http 16384 lean_client \
+  --client-cert "$IDENTITY/client.pem" --client-key "$IDENTITY/client-key.pem"
+check_loopback false
+grep -qx 'CLIENT_CERTIFICATES 1' "$SERVER_LOG"
+echo '[interop] all cases passed'

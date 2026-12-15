@@ -17,6 +17,7 @@ namespace Tls.Client
   {
     random := config.clientRandom
     x25519PublicKey := HaclStar.X25519.base config.x25519Private
+    offerX25519 := config.offerX25519
     p256PublicKey := p256Public
     p384PublicKey := p384Public
     p521PublicKey := p521Public

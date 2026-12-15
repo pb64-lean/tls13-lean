@@ -1,21 +1,15 @@
 import Std.Async.TCP
 import Std.Time
+import HaclStar.Hex
 import Tls.Server
 
 /-!
-A deliberately small, one-shot socket shell around the sans-I/O TLS server.
-It exists for manual interoperability gates against independently implemented
-TLS 1.3 clients (OpenSSL and Go), not as a hermetic unit test.
-
-Run with a loopback port and, optionally, a deliberately small socket read
-size for transport-fragmentation testing:
-
-```
-bazel run //Test:tls_external_server -- 8443
-bazel run //Test:tls_external_server -- 8443 257
-```
-
-The certificate and private key are public test fixtures.
+One-shot loopback TLS server for the external interop gate.
+Run `bazel run //Test:tls_external_server -- PORT [READ-SIZE]`.
+TLS13_TEST_SUITES accepts aes128, aes256, chacha20 (comma-separated), or all.
+TLS13_TEST_RETRY_COOKIE forces a retry with the supplied UTF-8 cookie.
+TLS13_TEST_CLIENT_CA requires client authentication against a PEM trust store.
+The credentials and deterministic ephemerals are public test fixtures.
 -/
 
 open Std
@@ -29,33 +23,7 @@ private def resolveFixture (path : String) : IO String := do
 private def fill (count : Nat) (octet : UInt8) : ByteArray :=
   ByteArray.mk (Array.replicate count octet)
 
-private def hexNibble? (char : Char) : Option UInt8 :=
-  if '0' ≤ char ∧ char ≤ '9' then
-    some (UInt8.ofNat (char.toNat - '0'.toNat))
-  else if 'a' ≤ char ∧ char ≤ 'f' then
-    some (UInt8.ofNat (char.toNat - 'a'.toNat + 10))
-  else if 'A' ≤ char ∧ char ≤ 'F' then
-    some (UInt8.ofNat (char.toNat - 'A'.toNat + 10))
-  else
-    none
-
-private def decodeHex : List Char → ByteArray → Option ByteArray
-  | [], output => some output
-  | [_], _ => none
-  | high :: low :: rest, output =>
-      match hexNibble? high, hexNibble? low with
-      | some high, some low =>
-          decodeHex rest (output.push (high * 16 + low))
-      | _, _ => none
-
-private def hex (encoded : String) : ByteArray :=
-  match decodeHex encoded.toList ByteArray.empty with
-  | some bytes => bytes
-  | none => panic! "invalid embedded test hex"
-
-/-- Print one audit line and flush immediately: stdout is block-buffered when
-redirected to a file, and the interop gate script waits for the READY line
-before connecting. -/
+/-- The interop script waits for READY on redirected stdout. -/
 private def logLine (line : String) : IO Unit := do
   IO.println line
   (← IO.getStdout).flush
@@ -64,35 +32,90 @@ private def sendBytes (client : TCP.Socket.Client) (bytes : ByteArray) : IO Unit
   unless bytes.isEmpty do
     (client.send bytes).block
 
-private def sendFatalAlert (client : TCP.Socket.Client)
-    (failure : Server.Failure) : IO Unit := do
-  if let some description := failure.error.fatalAlertDescription? then
-    match Server.sealFatalAlert failure.state description with
-    | .ok output => sendBytes client output.wireBytes
-    | .error _ => pure ()
+private def feed (client : TCP.Socket.Client) (state : Server.State)
+    (chunk : ByteArray) : IO Server.Output := do
+  match Server.feedWithFailure state chunk with
+  | .error failure =>
+      match failure.error with
+      | .peerAlert _ _ | .clientFlightFailed _ (.peerAlert _ _) =>
+          -- Discard all pending records on a peer alert (RFC 9846 §6.2).
+          pure ()
+      | _ =>
+          -- Already sealed records consume sequence numbers before a local alert.
+          sendBytes client failure.wireBytes
+          if let .ok alert := Server.sealFailureAlert failure.state failure.error then
+            sendBytes client alert.wireBytes
+      throw (IO.userError s!"TLS server: {failure.error}")
+  | .ok output =>
+      sendBytes client output.wireBytes
+      return output
 
-private partial def completeHandshake (client : TCP.Socket.Client)
-    (readSize : UInt64) (state : Server.State)
-    (auditDecoder : Record.Decoder := {}) : IO Server.State := do
-  if state.connected then
-    pure state
-  else
+/-- The gate sends a single GET, with no body or pipelining. -/
+private def validRequest (request : String) : Bool := Id.run do
+  let [head, ""] := request.splitOn "\r\n\r\n" | return false
+  let line :: headers := head.splitOn "\r\n" | return false
+  let ["GET", path, "HTTP/1.1"] := line.splitOn " " | return false
+  unless path.startsWith "/" && path.toList.all (fun c => c > ' ' && c ≤ '~') do
+    return false
+  let mut hasHost := false
+  for header in headers do
+    let name := (header.takeWhile (· != ':')).toString
+    unless !name.isEmpty && header.contains ':' &&
+        name.toList.all (fun c => c.isAlphanum || c == '-') &&
+        header.toList.all (fun c => c == '\t' || (c ≥ ' ' && c ≤ '~')) do
+      return false
+    let value := (header.drop (name.length + 1)).trimAscii
+    match name.toLower with
+    | "host" =>
+      if hasHost || value.isEmpty then return false
+      hasHost := true
+    | "content-length" => if value != "0" then return false
+    | "transfer-encoding" => return false
+    | _ => pure ()
+  return hasHost
+
+#guard validRequest "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
+#guard !validRequest "garbage\r\n\r\n"
+#guard !validRequest "GET / HTTP/1.1\r\nHost: localhost\r\n"
+#guard !validRequest "GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\n"
+
+private def serve (client : TCP.Socket.Client) (readSize : UInt64)
+    (config : Server.Config) : IO Unit := do
+  let mut state := Server.start config
+  let mut request := ByteArray.empty
+  -- Finished, application records and close_notify can share one TCP read.
+  while !state.peerClosed do
     let some chunk ← (client.recv? readSize).block
-      | throw (IO.userError "client closed during TLS handshake")
-    let (auditDecoder, records) ←
-      match auditDecoder.feed chunk with
-      | .ok decoded => pure decoded
-      | .error error => throw (IO.userError s!"record audit decoder: {error}")
-    logLine s!"RECV phase={repr state.phase} tcp_bytes={chunk.size} records={records.size}"
-    for record in records do
-      logLine s!"RECORD type={repr record.contentType} fragment_bytes={record.fragment.size}"
-    match Server.feedWithFailure state chunk with
-    | .error failure =>
-        sendFatalAlert client failure
-        throw (IO.userError s!"TLS server: {failure.error}")
-    | .ok output =>
-        sendBytes client output.wireBytes
-        completeHandshake client readSize output.state auditDecoder
+      | throw (IO.userError s!"unexpected EOF in {repr state.phase}")
+    let output ← feed client state chunk
+    if state.phase == .waitingClientHello && output.state.phase == .waitingSecondClientHello then
+      logLine s!"HRR cookie={output.state.expectedCookie?.isSome} share={output.state.retryGroup?.isSome}"
+    if !state.connected && output.state.connected then
+      logLine s!"NEGOTIATED suite={repr output.state.suite} group={repr output.state.groupSelected}"
+      logLine s!"CLIENT_CERTIFICATES {output.state.peerCertificates.size}"
+    state := output.state
+    unless output.plaintext.isEmpty do
+      request := request ++ output.plaintext
+      if request.size > 65536 then throw (IO.userError "HTTP request too large")
+      let some text := String.fromUTF8? request
+        | throw (IO.userError "invalid HTTP request encoding")
+      if text.contains "\r\n\r\n" then break
+
+  logLine s!"APP_RECV_BYTES {request.size}"
+  if request.isEmpty then
+    -- A handshake-only s_client </dev/null sends close_notify without HTTP.
+    if state.alpnSelected == some "http/1.1" then
+      throw (IO.userError "peer closed without sending the negotiated HTTP request")
+  else
+    unless (String.fromUTF8? request).any validRequest do
+      throw (IO.userError "invalid or incomplete HTTP/1.1 GET")
+    let response :=
+      "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK".toUTF8
+    let responded ← IO.ofExcept (Server.sealApplication state response)
+    sendBytes client responded.wireBytes
+    state := responded.state
+  let closed ← IO.ofExcept (Server.closeNotify state)
+  sendBytes client closed.wireBytes
 
 private def parseArgs (args : List String) : IO (UInt16 × UInt64) := do
   let (encodedPort, encodedReadSize) ←
@@ -106,36 +129,39 @@ private def parseArgs (args : List String) : IO (UInt16 × UInt64) := do
     throw (IO.userError s!"TCP port out of range: {encodedPort}")
   let some readSize := encodedReadSize.toNat?
     | throw (IO.userError s!"invalid read size: {encodedReadSize}")
-  unless readSize > 0 do
-    throw (IO.userError "read size must be positive")
+  unless readSize > 0 && readSize < UInt64.size do
+    throw (IO.userError "read size out of range")
   pure (UInt16.ofNat port, UInt64.ofNat readSize)
+
+private def testSuites : IO (List CipherSuite) := do
+  let suites := (← IO.getEnv "TLS13_TEST_SUITES").getD "all"
+  if suites == "all" then return CipherSuite.all
+  (suites.splitOn ",").mapM fun
+    | "aes128" => pure .aes128GcmSha256
+    | "aes256" => pure .aes256GcmSha384
+    | "chacha20" => pure .chacha20Poly1305Sha256
+    | name => throw (IO.userError s!"unknown TLS13_TEST_SUITES entry: {name}")
 
 def main (args : List String) : IO Unit := do
   let (port, readSize) ← parseArgs args
   let pem ← IO.FS.readFile (← resolveFixture "Test/Fixtures/Tls/server_cert.pem")
-  let certificateDer ←
-    match TLS13.X509.PEM.decodeCertificates pem with
-    | .error error => throw (IO.userError s!"could not decode test certificate: {error}")
-    | .ok certificates =>
-        match certificates[0]? with
-        | some certificate => pure certificate
-        | none => throw (IO.userError "test certificate PEM contained no certificate")
+  let certificateChain ← IO.ofExcept (TLS13.X509.PEM.decodeCertificates pem)
   let config : Server.Config := {
     serverRandom := fill 32 0x33
     x25519Private := fill 32 0x44
     p256Private := some (fill 32 0x45)
-    certificateChain := #[certificateDer]
+    certificateChain
     signingKey := .ed25519
-      (hex "471761974da12938977eca1b40cc0ea3d6e9c52897648a1661681e88fd31f4be")
+      (HaclStar.Hex.decode! "471761974da12938977eca1b40cc0ea3d6e9c52897648a1661681e88fd31f4be")
     alpnProtocols := ["http/1.1"]
+    cipherSuites := ← testSuites
+    retryCookie := (← IO.getEnv "TLS13_TEST_RETRY_COOKIE").map String.toUTF8
   }
   let config ← match ← IO.getEnv "TLS13_TEST_CLIENT_CA" with
     | none => pure config
     | some path => do
       let pem ← IO.FS.readFile path
-      let trustStore ← match TLS13.X509.Chain.TrustStore.decodePEM pem with
-        | .ok store => pure store
-        | .error error => throw (IO.userError error)
+      let trustStore ← IO.ofExcept (TLS13.X509.Chain.TrustStore.decodePEM pem)
       let now := (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.toInt
       pure { config with clientAuth := some { trustStore, now } }
 
@@ -149,24 +175,6 @@ def main (args : List String) : IO Unit := do
 
   let client ← listener.accept.block
   try
-    let connected ← completeHandshake client readSize (Server.start config)
-    logLine s!"NEGOTIATED suite={connected.cipherSuiteSelected} group={repr connected.groupSelected}"
-    logLine s!"CLIENT_CERTIFICATES {connected.peerCertificates.size}"
-    if connected.peerClosed then
-      logLine "peer closed immediately after the handshake"
-    else
-      -- A tiny response lets curl exercise the same TLS endpoint without
-      -- turning this interoperability harness into a full HTTP server.
-      let response :=
-        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK".toUTF8
-      let responded ←
-        match Server.sealApplication connected response with
-        | .error error => throw (IO.userError s!"TLS application response: {error}")
-        | .ok output =>
-            sendBytes client output.wireBytes
-            pure output.state
-      match Server.closeNotify responded with
-      | .error error => throw (IO.userError s!"TLS close_notify: {error}")
-      | .ok output => sendBytes client output.wireBytes
+    serve client readSize config
   finally
     try (client.shutdown).block catch _ => pure ()

@@ -17,3 +17,82 @@ permissions:
 jobs:
   scan:
     uses: pb64-lean/.github/.github/workflows/assurance.yml@main
+
+  admit-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Reject standalone admit tactics
+        shell: python3 {0}
+        run: |
+          from pathlib import Path
+          import re
+
+          # Lex qualified names as a unit. A leading tactic focus dot is a
+          # separate token, so "by .admit" still exposes the tactic.
+          ident = r"(?:[^\W\d][\w'!?]*|«[^»]*»)"
+          code = re.compile(
+              r'\s+|--[^\n]*|/-|r(?P<hashes>#*)"|'
+              r"'(?:[^'\\]|\\(?:x..|u....|.))'|"
+              rf"{ident}(?:\.{ident})*|.", re.DOTALL
+          )
+          comment = re.compile(r"/-|-/")
+
+          def admit_offsets(text):
+              pos = 0
+              previous = None
+              modes = ["code"]
+              while pos < len(text):
+                  # Each interpolation re-enters code until its matching brace.
+                  # Strings and further interpolations can nest inside it.
+                  if modes[-1] != "code":
+                      char = text[pos]
+                      pos += 1
+                      if char == "\\":
+                          pos += 1
+                      elif char == '"':
+                          modes.pop()
+                      elif char == "{" and modes[-1] == "interpolated":
+                          modes.append("code")
+                      continue
+
+                  token = code.match(text, pos)
+                  value = token[0]
+                  pos = token.end()
+                  if value.isspace() or value.startswith("--"):
+                      continue
+                  if value == "/-":
+                      depth = 1
+                      for marker in comment.finditer(text, pos):
+                          depth += 1 if marker[0] == "/-" else -1
+                          if depth == 0:
+                              pos = marker.end()
+                              break
+                      else:
+                          raise ValueError("unterminated block comment")
+                      continue
+                  if token["hashes"] is not None:
+                      end = '"' + token["hashes"]
+                      pos = text.index(end, pos) + len(end)
+                  elif value == '"':
+                      modes.append("interpolated" if previous in ("s!", "m!", "f!") else "string")
+                  elif value == "{" and len(modes) > 1:
+                      modes.append("code")
+                  elif value == "}" and len(modes) > 1:
+                      modes.pop()
+                  elif value == "by.admit" or (value == "admit" and previous != "def"):
+                      yield token.start()
+                  previous = value
+
+          failed = False
+          for path in Path(".").rglob("*.lean"):
+              if path.is_symlink() or not path.is_file():
+                  continue
+              text = path.read_text(encoding="utf-8")
+              for offset in admit_offsets(text):
+                  line = text.count("\n", 0, offset) + 1
+                  print(f"{path}:{line}: forbidden admit tactic")
+                  failed = True
+          raise SystemExit(failed)

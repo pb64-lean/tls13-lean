@@ -552,6 +552,8 @@ configured groups and preferences. -/
 structure ClientHelloConfig where
   random : ByteArray
   x25519PublicKey : ByteArray
+  /-- Allow hybrid-only or NIST-only offers without an X25519 fallback. -/
+  offerX25519 : Bool := true
   p256PublicKey : Option ByteArray := none
   p384PublicKey : Option ByteArray := none
   p521PublicKey : Option ByteArray := none
@@ -613,9 +615,10 @@ def keyShareEntriesBytes : List (UInt16 × ByteArray) → ByteArray
     cfg.p384PublicKey.toList.map (.secp384r1, ·) ++
     cfg.p521PublicKey.toList.map (.secp521r1, ·)
 
-/-- Advertise all configured groups even when some shares are deferred. -/
+/-- Advertise all enabled groups even when some shares are deferred. -/
 @[expose] def ClientHelloConfig.supportedGroups (cfg : ClientHelloConfig) : Array NamedGroup :=
-  (cfg.configuredShares.map Prod.fst).toArray
+  let groups := cfg.configuredShares.map Prod.fst
+  (if cfg.offerX25519 then groups else groups.erase .x25519).toArray
 
 private def ClientHelloConfig.allKeyShares (cfg : ClientHelloConfig) : List (UInt16 × ByteArray) :=
   cfg.configuredShares.map fun entry => (entry.1.toUInt16, entry.2)
@@ -623,7 +626,7 @@ private def ClientHelloConfig.allKeyShares (cfg : ClientHelloConfig) : List (UIn
 /-- Whether the current flight includes a configured share with this code. -/
 @[expose] def ClientHelloConfig.offersKeyShareId (cfg : ClientHelloConfig) (id : UInt16) : Bool :=
   match cfg.offeredKeyShareGroups with
-  | none => true
+  | none => cfg.offerX25519 || id != x25519Group
   | some groups => groups.any (fun g => g.toUInt16 == id)
 
 def ClientHelloConfig.keyShares (cfg : ClientHelloConfig) : List (UInt16 × ByteArray) :=
@@ -632,6 +635,8 @@ def ClientHelloConfig.keyShares (cfg : ClientHelloConfig) : List (UInt16 × Byte
 private def supportedGroupsClientExtension (cfg : ClientHelloConfig) :
     Except String ByteArray := do
   let groups := cfg.supportedGroups.map NamedGroup.toUInt16
+  if groups.isEmpty then
+    throw "ClientHello must support at least one group"
   if let some offered := cfg.offeredKeyShareGroups then
     unless isOrderedSubset (offered.map NamedGroup.toUInt16) groups do
       throw "key_share groups must be a unique ordered subset of supported_groups"

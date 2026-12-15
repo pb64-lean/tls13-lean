@@ -42,8 +42,9 @@ bazel test //...
 # Exercise the portable scalar fallbacks (BearSSL AES-GCM + scalar SHA-256) on x86_64
 bazel test --define tls13_force_scalar=true //HaclStar:haclstar_assurance //Test:aes_gcm_test //Test:hacl_kat_test //Test:tls_cipher_suite_test //Test:tls_handshake_test
 
-# Run live loopback interoperability tests against host OpenSSL, curl, and Go crypto/tls
-bazel test //Test:external_interop_test --test_output=streamed
+# Run the two live loopback gates explicitly
+bazel test //Test:client_openssl_interop_test --test_output=all
+bazel test //Test:external_interop_test --test_output=all
 ```
 
 ### Using from Bazel (`MODULE.bazel`)
@@ -82,6 +83,39 @@ The [build script](scripts/build_lake_native.sh) verifies the same four SHA-256 
 To share downloads or build offline, set `TLS13_LAKE_ARCHIVE_CACHE` to a directory containing the archives. Lake looks there first, then in `.lake/build/third_party/archives`. It accepts the URL basename or the archive's top-level directory name plus `.tar.gz`. Missing files download to the configured cache or the local directory by default. A hash mismatch stops the build.
 
 Lake uses the host toolchain. **Bazel remains authoritative for hermetic builds and the three [exact assurance audits](#exact-assurance-audits)** covering 402 theorems.
+
+## Live TLS interoperability
+
+Both gates are tagged `manual` and `local`, so `bazel test //...` stays offline. They use loopback TCP, Bash 4+, GNU `timeout` and OpenSSL 3. The client gate needs OpenSSL 3.5+ for `openssl list -tls-groups -tls1_3`. The server tests also require curl and run the Go cases when Go 1.24+ is on `PATH`. A failed group or Go version probe fails the corresponding gate.
+
+**`//Test:client_openssl_interop_test`** drives `//Test:tls_external_client` against `openssl s_server`. It tests every pairing of the three cipher suites with fresh Ed25519, P-256 and RSA-2048 server certificates. It checks HTTP responses with 7-byte reads, X25519 and all three NIST groups, SHA-256 and SHA-384 HelloRetryRequest, and hybrid exchange and retry when OpenSSL supports X25519MLKEM768. It also compares 32 exporter bytes with OpenSSL, exchanges data after OpenSSL requests a KeyUpdate, authenticates an Ed25519 client and checks fatal alert 42 for the wrong hostname and an unrelated CA.
+
+**`//Test:external_interop_test`** drives `//Test:tls_external_server` with OpenSSL `s_client` under each cipher suite, curl and optional Go `crypto/tls`. The server validates HTTP/1.1 requests before replying. The gate tests fragmented reads, group retries and mTLS, and connects both Lean harnesses for HTTP, empty initial shares, cookie-only retry and mTLS.
+
+To use the same scripts with Lake, run these commands from the repository root. The scripts detect the Lake binaries automatically. Set `TLS_CLIENT_BIN` and `TLS_SERVER_BIN` to override their paths.
+
+```sh
+lake build tls13-external-client tls13-external-server
+Test/interop/client_openssl_interop_test.sh
+Test/interop/external_interop_test.sh
+```
+
+For a single connection, start `.lake/build/bin/tls13-external-server 8443` in one terminal and run the client in another.
+
+```sh
+.lake/build/bin/tls13-external-client --port 8443 \
+  --cafile Test/Fixtures/Tls/server_cert.pem --servername localhost \
+  --suites aes256 --groups x25519,p256 --initial-shares none \
+  --alpn http/1.1 --http-get / --expect OK
+```
+
+The client verifies the certificate chain and hostname against the supplied PEM anchors and the system clock. Only the explicit `--insecure-no-verify` switch disables verification, and it cannot be used with client credentials. For mTLS, supply `--client-cert` with a PEM chain and `--client-key` with an unencrypted Ed25519 PKCS#8 key (PEM or DER). The server uses public test credentials and fixed ephemeral keys. Keep it on loopback.
+
+Use `--groups` to select the advertised groups and `--initial-shares` to send a subset on the first flight. The example defers all shares to force a retry. In the library, `Client.Config.offerX25519` defaults to `true`. Set it to `false` for NIST-only or hybrid-only offers. The server harness accepts `TLS13_TEST_SUITES` (comma-separated `aes128`, `aes256`, `chacha20` or `all`), `TLS13_TEST_RETRY_COOKIE` (cookie text) and `TLS13_TEST_CLIENT_CA` (PEM trust anchors for required client authentication).
+
+## Continuous integration
+
+On pushes to `main`, manual runs and the weekly schedule, [CI](.github/workflows/ci.yml) runs the shared Bazel workflow and builds the project with Lake on GitHub-hosted Linux and macOS. Both platforms use the Lean version in `lean-toolchain` and run the native smoke test. Linux repeats it with `TLS13_FORCE_SCALAR=1`, restores the default backend and runs both live gates. The separate [assurance workflow](.github/workflows/assurance.yml) runs on pull requests and pushes to `main`, combining the shared static scan with a check for standalone `admit` tactics.
 
 ---
 
@@ -127,7 +161,7 @@ The native code targets **Linux and macOS on both `x86_64` and `arm64`**. The sh
 | `HaclStar/` | 16 Lean modules (`Aead`, `AesGcm`, `ConstantTime`, `Curve25519`, `ECDH`, `ECDSA`, `Hex`, `Hkdf`, `Hmac`, `MLKEM768`, `Model`, `P256`, `Pbkdf2`, `RSA`, `Sha256`, `Signature`) and `shim/` (C adapters and headers) |
 | `TLS13/` | RFC 8446 §7.1 / §7.5 key schedule (`KeySchedule`, `Spec`, `Refinement`) and X.509 stack (`DER`, `PEM`, `Time`, `OID`, `Certificate`, `Chain`, `Hostname`, `RSA`, `Signature`, `ChannelBinding`, `PeerIP`, `PeerURI`, `PeerNames`, `PeerPolicies`, `PeerQuote`, `PeerUnicode`) |
 | `Tls/` | Record layer (`Record`), cipher suites (`CipherSuite`), signing (`Signing`), hybrid PQ (`Hybrid`), session tickets (`SessionTicket`), handshake codecs (`Handshake`), `Client` and `Server` engines, `Identity`, `PeerCertificate`, `PeerTrust`, and `Authentication/` proofs |
-| `Test/` | 33 hermetic test suites, fixtures (`Test/Fixtures/`), loopback harness (`TlsExternalServer.lean`), and manual `external_interop_test` |
+| `Test/` | 33 hermetic test suites, fixtures (`Test/Fixtures/`), native smoke test, and client and server loopback harnesses |
 | `third_party/` | Bazel overlays (`hacl`, `bearssl`, `fiat_crypto`, `mlkem_native`) and Vale SHA-NI dispatch patch |
 | `docs/` | [docs/workload-identity.md](docs/workload-identity.md); see also [AUTHENTICATION.md](AUTHENTICATION.md) |
 
@@ -195,7 +229,6 @@ Beyond the Lean protocol proofs themselves, the TCB consists of: `HaclStar/shim/
 | **TLS 1.3 protocol & engines** | `tls_record_test`, `tls_client_test`, `tls_handshake_test`, `tls_cipher_suite_test`, `tls_signing_test`, `tls_rsa_test`, `tls_ecdsa_test`, `tls_p224_test`, `tls_key_exchange_test`, `tls_session_test`, `tls_peer_certificate_test`, `tls_server_interop_test`, `workload_identity_test`, `exporter_test` (RFC 8446 §7.5 against OpenSSL) |
 | **X.509 & PKIX** | `x509_der_test`, `x509_certificate_test`, `x509_chain_test`, `x509_signature_test`, `x509_hostname_test`, `x509_channel_binding_test`, `peer_ip_test`, `peer_uri_test` (2,946 Go vectors), `peer_trust_test`, `peer_policies_test` |
 | **Assurance audits** | `//HaclStar:haclstar_assurance`, `//TLS13:tls13_assurance`, `//Tls:tls_assurance` |
-| **Manual external interop** | `//Test:external_interop_test` — drives `//Test:tls_external_server` over loopback TCP with host OpenSSL `s_client`, `curl` (including 7-byte fragmented reads), mTLS, and Go `crypto/tls` |
 
 ---
 
