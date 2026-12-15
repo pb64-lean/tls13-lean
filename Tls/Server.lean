@@ -242,6 +242,7 @@ def fatalAlertDescription? : Error → Option UInt8
   | .recordLayer error => some error.fatalAlertDescription
   | .unexpectedHandshake _ _ => some 10     -- unexpected_message
   | .unexpectedRecord _ _ => some 10
+  | .invalidCompatibilityChangeCipherSpec => some 10
   | .interleavedHandshake | .controlRecordLimit => some 10
   | .invalidAlertLength 0 => some 10
   | .invalidAlertLength _ => some 50

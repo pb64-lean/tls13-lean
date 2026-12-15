@@ -6,6 +6,15 @@ set -euo pipefail
 output=$1
 lean_include=$2
 third_party=$3
+# The sanitizer runner uses the same pins, translation units and include paths.
+# Its portable build excludes assembly, which C sanitizers cannot instrument.
+cflags=(-O2 -fPIC)
+portable=0
+if [[ ${4:-} == --portable ]]; then
+    shift 4
+    cflags=(-fPIC "$@")
+    portable=1
+fi
 root=$(cd "$(dirname "$0")/.." && pwd)
 archives="$third_party/archives"
 cache=${TLS13_LAKE_ARCHIVE_CACHE:-$archives}
@@ -92,7 +101,7 @@ unpack mlkem_native \
 compile() {
     local source=$1 base=${1##*/}
     shift
-    "$cc" -O2 -fPIC "$@" -c "$source" -o "$work/${base%.*}.o"
+    "$cc" "${cflags[@]}" "$@" -c "$source" -o "$work/${base%.*}.o"
 }
 
 # Mirror third_party/*/*.BUILD. The deps' include paths and defines also
@@ -105,7 +114,7 @@ hacl=(
 if [[ ${TLS13_FORCE_SCALAR:-0} == 1 ]]; then
     hacl+=(-DTLS13_HACL_FORCE_SCALAR)
 fi
-if [[ $arch == x86_64 ]]; then
+if [[ $arch == x86_64 && $portable == 0 ]]; then
     hacl+=(-DTLS13_HACL_SHA_NI -DTLS13_HACL_VALE_AESGCM)
     compile "$work/hacl/vale/sha256-x86_64-$os.S" "${hacl[@]}"
     compile "$work/hacl/vale/aesgcm-x86_64-$os.S" "${hacl[@]}"

@@ -38,13 +38,25 @@ namespace CipherSuite
 
 def all : List CipherSuite := [.chacha20Poly1305Sha256, .aes128GcmSha256, .aes256GcmSha384]
 
+-- Apply the TLS AES-GCM plaintext and ciphertext limits to ChaCha as well.
+-- Record enforces the tighter wire and content limits.
+def boundedEncrypt (encrypt : ByteArray → ByteArray → ByteArray → ByteArray → ByteArray)
+    (key nonce aad plaintext : ByteArray) : ByteArray :=
+  if plaintext.size > HaclStar.AesGcm.maxPlaintextBytes then .empty
+  else encrypt key nonce aad plaintext
+
+def boundedDecrypt (decrypt : ByteArray → ByteArray → ByteArray → ByteArray → Option ByteArray)
+    (key nonce aad ciphertext : ByteArray) : Option ByteArray :=
+  if ciphertext.size > HaclStar.AesGcm.maxPlaintextBytes + HaclStar.AesGcm.tagBytes then none
+  else decrypt key nonce aad ciphertext
+
 def encrypt : CipherSuite → ByteArray → ByteArray → ByteArray → ByteArray → ByteArray
-  | .chacha20Poly1305Sha256 => HaclStar.ChaCha20Poly1305.encrypt
+  | .chacha20Poly1305Sha256 => boundedEncrypt HaclStar.ChaCha20Poly1305.encrypt
   | .aes128GcmSha256 => HaclStar.AesGcm.encrypt .aes128
   | .aes256GcmSha384 => HaclStar.AesGcm.encrypt .aes256
 
 def decrypt : CipherSuite → ByteArray → ByteArray → ByteArray → ByteArray → Option ByteArray
-  | .chacha20Poly1305Sha256 => HaclStar.ChaCha20Poly1305.decrypt
+  | .chacha20Poly1305Sha256 => boundedDecrypt HaclStar.ChaCha20Poly1305.decrypt
   | .aes128GcmSha256 => HaclStar.AesGcm.decrypt .aes128
   | .aes256GcmSha384 => HaclStar.AesGcm.decrypt .aes256
 

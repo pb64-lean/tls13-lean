@@ -3,6 +3,28 @@ package(default_visibility = ["//visibility:public"])
 load("@rules_lean//lean:defs.bzl", "lean_binary", "lean_test")
 
 lean_test(
+    name = "wycheproof_test",
+    srcs = ["WycheproofTest.lean"],
+    env = {"LEAN_ABORT_ON_PANIC": "1"},
+    deps = ["//Tls:engine"],
+)
+
+lean_test(
+    name = "fuzz_property_test",
+    srcs = ["FuzzPropertyTest.lean"],
+    env = {"LEAN_ABORT_ON_PANIC": "1"},
+    args = [
+        "$(rootpath :Fixtures/Tls/server_cert.pem)",
+        "$(rootpath :Fixtures/Identity/client-key.pem)",
+    ],
+    data = [
+        "Fixtures/Tls/server_cert.pem",
+        "Fixtures/Identity/client-key.pem",
+    ],
+    deps = ["//Tls:engine"],
+)
+
+lean_test(
     name = "tls_session_test",
     srcs = ["TlsSessionTest.lean"],
     deps = ["//Tls:engine"],

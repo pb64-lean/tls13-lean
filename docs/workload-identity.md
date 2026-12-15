@@ -5,7 +5,16 @@ TLS, also set `Tls.Client.Config.identity` and `Tls.Server.Config.clientAuth`.
 Once the handshake completes, use `state.verifiedPeerChain?` for authorization.
 With `Tls.IO`, pass a `peerAuth` policy to `connect` and a server identity
 and optional `clientAuth` policy to the `accept` resolver. Both connection
-handles expose `conn.verifiedPeerChain?`.
+handles expose `conn.verifiedPeerChain?`. The runtime gives a single owner
+exclusive use of the transport. All handle copies share that owner's state.
+
+`Tls.IO.connect` takes client credentials in `ClientOptions.identity`.
+`Tls.IO.accept` passes the first ClientHello to the resolver. Use
+`hello.serverName` and `hello.alpnProtocolBytes` to choose a server identity,
+client trust store and ticket keys together. Treat these routing hints as
+unauthenticated. The default server profile is `Tls.CompatProfile.strict`
+(RFC 9846). The opt-in `Tls.CompatProfile.go124` relaxes specific wire checks
+and leaves SAN-only hostname verification in place.
 
 ## Credentials and rotation
 
@@ -26,7 +35,8 @@ P-256, P-384, P-521, RSA and RSA-PSS. SEC1 accepts the same three NIST
 curves. PKCS#1 accepts two-prime RSA keys and retains the CRT components.
 PKCS#8 attribute values must use supported universal DER types with at most
 32 levels of nesting. The loader checks the values before discarding them.
-PEM keys require a matching closing boundary on its own line.
+The loader accepts one unencrypted PEM block of at most 32 KiB with its
+closing boundary on a separate line. The decoded DER limit is 16 KiB.
 For example, the following function checks a server identity at a Unix
 timestamp in seconds.
 
@@ -43,12 +53,13 @@ Both constructors check strict DER, dates, digital-signature KeyUsage, endpoint
 purpose and key correspondence. Ed25519 signs a local challenge. For ECDSA the
 derived public point must equal the leaf point. For RSA the modulus and public
 exponent must both match, and the modulus must be 2048–8192 bits. The private
-exponent must satisfy `1 < d < n`. If CRT components are supplied, the loader
-checks their encoding, ranges and `p * q == n`. These structural checks do
-not establish full RSA key consistency. The native RSA operation also verifies
-the public image of each signature. Peer trust requires separate path validation.
+exponent must satisfy `1 < d < n`. For supplied CRT components, the identity
+constructor checks encoding, ranges and `p * q == n`. The PKCS#1 loader
+additionally checks the exponent congruences, reduced exponents and CRT
+inverse. It does not test primality. The native RSA operation verifies the
+public image of each signature. Peer trust requires separate path validation.
 
-Create an `IdentityStore` from a validated identity and capture one
+Use `Tls.IdentityStore.create` with a validated identity and capture one
 `store.snapshot` per handshake. Pass `snapshot.identity` to the client.
 For a serverAuth identity, use `snapshot.identity.certificateChain` and
 `snapshot.identity.signingKey` in the same server configuration.
@@ -57,7 +68,27 @@ For a serverAuth identity, use `snapshot.identity.certificateChain` and
 `store.rotate` publishes an already validated pair under a mutex and increments
 the generation. Validate replacements before rotation. In-flight connections
 keep their original snapshots. Callers own renewal, file watching and secret
-storage. The Lean heap has no private-key zeroization guarantee.
+storage. Neither Lean-managed heap copies nor upstream non-RSA HACL\*
+stack frames have a physical zeroization guarantee.
+
+For example, this resolver selects a server credential snapshot by SNI and
+requires a client certificate with explicit clientAuth EKU. The application
+still needs to authorize the verified client for the requested operation.
+
+```lean
+import Tls.Runtime
+
+def acceptWorkload (transport : Tls.IO.Transport) (store : Tls.IdentityStore)
+    (trust : TLS13.X509.Chain.TrustStore) : IO Tls.IO.ServerConnection :=
+  Tls.IO.accept transport fun hello => do
+    unless hello.serverName == some "api.example.test" do
+      throw (IO.userError "unknown server name")
+    let snapshot ← store.snapshot
+    let now := (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.toInt
+    return {
+      identity := snapshot.identity
+      clientAuth := some { trustStore := trust, now } }
+```
 
 ## Signature selection and entropy
 
@@ -98,9 +129,11 @@ Supply parsed anchors and a current Unix timestamp in seconds. Use
 system bundles, `decodePEMResilient` loads only top-level certificates. It
 reports framing errors and skipped certificates in input order, and fails
 if no certificate loads. Review the diagnostics before relying on the
-resulting trust set.
+resulting trust set. Both `PeerAuthPolicy.now` and `ClientAuthPolicy.now` come
+from the caller, including when using `Tls.IO`.
 
-Both TLS roles use `Chain.validate`. The bounded search checks issuer
+Both TLS roles use `Chain.validate` with a depth budget of 10 and at most
+128 issuer attempts. The search checks issuer
 signatures over retained DER, CA authority, validity, KeyUsage, EKU,
 path length, critical extensions, name constraints and the
 [RFC 9618 policy graph](https://www.rfc-editor.org/rfc/rfc9618).
@@ -111,8 +144,10 @@ anchor. Each CertificatePolicies or PolicyMappings extension is limited to
 256 entries. Self-issued intermediates are exempt from constraints on their own
 names and from the path-length count. Their constraints still apply below them.
 
-Both certificate decoders retain the same path extensions, including the
-original extension bytes. DNS constraints permit the named domain and its
+The authenticated client and server use `Certificate.decode` for the chain.
+The request-only server uses `Certificate.decodePeer`, which accepts a broader
+syntax, including longer serial numbers. Both decoders retain the same path
+extensions and their original bytes. DNS constraints permit the named domain and its
 descendants. A wildcard SAN must fit within a permitted subtree when present
 and cannot cover an excluded DNS subtree. A constrained URI SAN must include
 a scheme and a DNS host. URI subtrees contain only a domain, without a
@@ -122,7 +157,10 @@ leading period requires at least one additional label. See
 
 For clients, call `Tls.Client.startAuthenticated config peerAuth` or set
 `config.peerAuth` before `start`. The policy requires a hostname. DNS names
-match only dNSName SANs. Use ASCII IDNA A-labels for internationalized names.
+match only dNSName SANs. By default, `PeerAuthPolicy.requireExplicitPurpose`
+is false. When EKU is present, it must allow serverAuth or anyExtendedKeyUsage.
+Set the flag to true to require explicit serverAuth. Use ASCII IDNA A-labels
+for internationalized names.
 Canonical dotted-decimal IPv4 and RFC 4291 IPv6 match only iPAddress SANs.
 The standalone `TLS13.X509.Hostname.verifyHostnameWithProfile .libpq` opts
 into legacy IPv4 spellings and DNS Common Name fallback when SAN is absent.
@@ -151,27 +189,42 @@ wire list. Use its `leaf`, `path` and `anchor` only on an established connection
 Client-side wire certificates may be visible during the handshake. Server-side
 pending fields are internal handshake state. Neither supplies authorization.
 
-PSK resumption authenticates the new Finished using a cached credential.
-Keep resumption tickets secret, protect their integrity and scope them to
-the original service and policy. The authenticated client validates the
-cached chain at the current time. A server configured with `clientAuth`
-requires a new handshake with certificate authentication. Request-only
+PSK-DHE resumption combines a cached credential with fresh key exchange.
+The client recomputes the binder after a HelloRetryRequest, including a
+cookie-only retry. Keep resumption tickets secret, protect their integrity
+and scope them to the original service and policy. Use a separate
+`Tls.SessionTicket.KeyRing` for each server authentication policy.
+`ServerAcceptConfig.ticketKeys?` enables AES-256-GCM tickets. Its first key
+issues new tickets and older keys allow decryption during rotation.
+The authenticated client validates the cached chain at the current time.
+A server configured with `clientAuth` requires a new handshake with
+certificate authentication. Request-only
 servers issue identity-bearing tickets only after client Finished verifies.
 Restoration rechecks the leaf's validity interval, the active compatibility
 profile and the current RSA size policy.
 
-The default server `ClientAuthPolicy` requires a certificate and explicit
-clientAuth EKU. Set `required := false` to allow an empty list. An invalid
-presented certificate still fails. Set `requireExplicitPurpose := false` to
+Servers default to `clientAuth := none`. When configured, `ClientAuthPolicy`
+defaults to requiring a certificate and explicit clientAuth EKU.
+Set `required := false` to allow an empty list. An invalid presented
+certificate still fails. Set `requireExplicitPurpose := false` to
 allow absent EKU or anyExtendedKeyUsage. Request-only mode and `clientAuth`
 are mutually exclusive. Certificate issuance, trust distribution, revocation
 and mapping a verified peer to application permissions remain caller-owned.
+The verifier does not check CRLs, OCSP status or Certificate Transparency.
 
 ## Tests and proofs
 
-Run `bazel test //Test:private_key_test //Test:workload_identity_test //Test:x509_chain_test` for
-multi-key handshakes, Finished publication, trust, rotation and mixed-decoder
-path tests. The keys under `Test/Fixtures` are public test data. After replacing
+Run the following tests for multi-key handshakes, Finished publication,
+trust, rotation, malformed keys and certificates, and parser mutation coverage.
+
+```sh
+bazel test //Test:private_key_test //Test:workload_identity_test //Test:x509_chain_test \
+  //Test:wycheproof_test //Test:fuzz_property_test --lockfile_mode=error
+```
+
+See the [test suite](../README.md#test-suite) for the complete target counts,
+live OpenSSL/Go/curl interoperability gates and native ASan/UBSan checks.
+The keys under `Test/Fixtures` are public test data. After replacing
 the Ed25519 credentials with `Test/Fixtures/Identity/regenerate.sh`, also run
 `python3 Test/Fixtures/PKIX/regenerate.py` to reissue dependent fixtures.
 

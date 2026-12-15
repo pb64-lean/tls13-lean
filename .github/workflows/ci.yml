@@ -41,6 +41,10 @@ jobs:
         run: |
           lake build
           lake exe tls13-lake-smoke
+      - name: Run portable C shim tests under ASan and UBSan
+        env:
+          TLS13_LAKE_ARCHIVE_CACHE: .lake/build/third_party/archives
+        run: bash scripts/run_shim_sanitizers.sh
       - name: Build and smoke test with the scalar backend
         env:
           TLS13_FORCE_SCALAR: "1"

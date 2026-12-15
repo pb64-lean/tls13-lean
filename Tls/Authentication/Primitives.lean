@@ -26,12 +26,12 @@ def expandFor (model : Model) : TLS13.KeySchedule.Hash → ByteArray → ByteArr
   | .sha384 => model.expand384
 
 def encryptFor (model : Model) : Tls.CipherSuite → ByteArray → ByteArray → ByteArray → ByteArray → ByteArray
-  | .chacha20Poly1305Sha256 => model.encrypt
+  | .chacha20Poly1305Sha256 => Tls.CipherSuite.boundedEncrypt model.encrypt
   | .aes128GcmSha256 => model.aesEncrypt .aes128
   | .aes256GcmSha384 => model.aesEncrypt .aes256
 
 def decryptFor (model : Model) : Tls.CipherSuite → ByteArray → ByteArray → ByteArray → ByteArray → Option ByteArray
-  | .chacha20Poly1305Sha256 => model.decrypt
+  | .chacha20Poly1305Sha256 => Tls.CipherSuite.boundedDecrypt model.decrypt
   | .aes128GcmSha256 => model.aesDecrypt .aes128
   | .aes256GcmSha384 => model.aesDecrypt .aes256
 

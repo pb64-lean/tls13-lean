@@ -3,7 +3,8 @@
 The opt-in Bazel target `//Tls:authentication` proves conditional peer
 authentication and application-data origin for the executable client and server.
 Import `Tls.Authentication.Session` for the composed contracts. Shipping clients
-and servers need only `//Tls:tls`.
+and servers can depend on `//Tls:engine` for the implementation or `//Tls:tls`
+for the implementation and protocol laws.
 
 For a single signature registry covering the whole run, use
 `Session.client_run_authenticated_shared` or
@@ -19,7 +20,7 @@ and arbitrary record or handshake fragmentation. Each delivery retains the
 actual successful record opening, handshake source, and receiving-key generation.
 The histories preserve authentication across KeyUpdate and directional closure.
 
-Both shared contracts require `RunDeliveries`. It matches each event’s pre-open
+Both shared contracts produce a `RunDeliveries` witness. It matches each event’s pre-open
 state and ciphertext to a replay of the run in record order. An application
 record with an empty fragment still contributes one event. In both roles,
 `start_run_deliveries_exact` constructs the history and `RunDeliveries.unique`
@@ -31,6 +32,11 @@ trust anchor and satisfies the time, critical-extension, issuer-signature, CA,
 path-length, key-usage, purpose, name-constraint and policy checks.
 Server evidence uses `Config.clientAuth`. Required authentication produces
 peer evidence. Optional authentication permits an empty certificate list.
+Both TLS roles call `TLS13.X509.Chain.validate` with a depth budget of 10 and
+an issuer-attempt budget of 128. The same path checks enforce NameConstraints
+and RFC 9618 policies. Only the standalone hostname API exposes the `.libpq`
+fallback. Neither CRL/OCSP revocation nor Certificate Transparency is enforced.
+
 Both histories keep `verifiedPeerChain?` empty until the peer's Finished
 verifies. An empty list or a request-only presentation supplies no PKIX claim.
 
@@ -63,9 +69,16 @@ credential cache and bind tickets to their originating service and trust
 policy. The shared signature registry contracts require corresponding
 signature evidence.
 
+On the server, `Tls.SessionTicket.authenticatedConfig` uses a
+`SessionTicket.KeyRing` for AES-256-GCM authentication and encryption of
+tickets. The listener must scope each ring to one service and trust policy.
+The server skips PSK resumption and ticket issuance under `clientAuth`.
+A request-only identity restored from a ticket is still unverified.
+The server's SNI and ALPN routing inputs precede authentication.
+
 ## Assumptions
 
-The model describes a finite symbolic execution. Its parameters include:
+The model describes a finite symbolic execution with these inputs and assumptions.
 
 - Configured trust anchors, validation time, hostname and purpose, credential
   ownership, and uncompromised signing keys.
@@ -78,7 +91,7 @@ The model describes a finite symbolic execution. Its parameters include:
 - Agreement and secrecy of the actual DH queries, and secrecy preservation by
   the finite HKDF calls used to derive Finished and application keys.
 - Finished-MAC integrity, transcript binding, and separation of registered
-  Finished keys; AEAD integrity and separation of registered directional epochs.
+  Finished keys, plus AEAD integrity and separation of registered directional epochs.
 - Honest source registrations and a prior prefix of the application's seal
   schedule. Principal and session labels are supplied by that execution model.
 
@@ -89,11 +102,17 @@ of that message.
 
 The run proofs thread returned states within each invocation. The application
 must enforce ownership across invocations and associate its operations with the
-registered revisions. The pure API permits state copying; the origin contracts
-do not assert cross-invocation anti-replay or enforce that ownership discipline.
-The `Tls.IO` shell serializes state transitions, orders ciphertext delivery
-under a separate write lock and invalidates all aliases on fatal errors.
-The locks and transport behavior are outside the pure run proofs.
+registered revisions. The pure API permits state copying. Cross-invocation
+replay prevention and ownership remain application responsibilities.
+
+`Tls.IO` gives one owner exclusive access to each transport and TLS state.
+It serializes state transitions, orders ciphertext delivery under a separate
+write lock and invalidates all aliases on fatal errors. It draws fresh inputs
+from `HaclStar.Random` and uses RFC 6979 for ECDSA. Before each nonempty
+application fragment it checks `TrafficKeys.shouldRekey` and proactively sends
+KeyUpdate at the threshold. AES-GCM has a hard limit of 2^24 records per
+directional key. The locks, transport and OS entropy source lie outside the
+pure run proofs.
 
 The paired session contracts cover Ed25519, NIST ECDSA and RSA-PSS signing
 in both roles. Each signing event records its actual scheme. The single-signing
@@ -103,17 +122,27 @@ evidence. An external peer implementation must
 supply its own source correspondence and session/key registration evidence.
 
 `HaclStar.Model.Corresponds` relates the model's byte functions to the existing
-FFI bindings. It is separate from cryptographic security assumptions and does
-not verify the C shims. These are conditional kernel proofs, not a computational
-security reduction or a confidentiality or timing theorem.
+FFI bindings. `encryptFor_corresponds` and `decryptFor_corresponds` include
+the TLS cipher suite's payload bounds. These correspondences do not verify
+the C implementations. The conditional proofs establish no computational
+security reduction, confidentiality, timing or physical zeroization guarantee.
+Lean-managed secret copies and upstream non-RSA HACL\* stack frames can
+outlive the logical lifetime of a secret.
 
 ## Assurance
 
-The three Bazel assurance targets audit the complete first-party import closure,
-pin principal theorem statements, and allow only Lean's standard axioms. The
-native boundary comprises 35 pinned extern declarations in `HaclStar`,
-including HMAC-SHA512 and the OS randomness source.
+The [three exact audits](README.md#exact-assurance-audits) cover **87 production
+Lean modules** and **453 pinned principal theorem statements**. In namespace
+order `HaclStar`, `TLS13`, `Tls`, the module counts are 17, 25 and 45, and
+the theorem counts are 33, 64 and 356. All **35** `@[extern]` declarations
+belong to `HaclStar`. Only `propext`, `Classical.choice` and `Quot.sound`
+are allowed. The production sources have no `sorry`, `admit` or `partial`.
 
-Run `bazel test //...` for the hermetic tests and proof audits. The separate
-`//Test:external_interop_test` gate exercises OpenSSL, curl, Go, fragmented reads,
-HelloRetryRequest, and mutual TLS; Go must be on the test's `PATH` to run all cases.
+Of **43 Bazel test targets**, `bazel test //... --lockfile_mode=error` runs
+38 hermetic tests and the 3 audits. These tests include Wycheproof-inspired
+negative vectors and deterministic SplitMix64 mutation tests. The 2 manual
+gates, `//Test:client_openssl_interop_test` and `//Test:external_interop_test`,
+use loopback connections with OpenSSL, curl and, when available, Go 1.24+.
+The [portable ASan/UBSan harness](README.md#native-sanitizers) separately
+exercises all 35 native entry points. These runtime checks complement the
+kernel proofs and do not change their assumptions.
