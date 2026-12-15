@@ -40,6 +40,9 @@ bazel test --define tls13_force_scalar=true //HaclStar:haclstar_assurance //Test
 
 # Run live loopback interoperability tests against host OpenSSL, curl, and Go crypto/tls
 bazel test //Test:external_interop_test --test_output=streamed
+
+# Run the client against host OpenSSL s_server (suites, groups, certificate types, KeyUpdate, mTLS, exporter)
+bazel test //Test:client_interop_test --test_output=streamed
 ```
 
 ### Optional Lake build
@@ -112,7 +115,7 @@ Every native primitive compiles cleanly across **Linux and macOS on both `x86_64
 | `HaclStar/` | 16 Lean modules (`Aead`, `AesGcm`, `ConstantTime`, `Curve25519`, `ECDH`, `ECDSA`, `Hex`, `Hkdf`, `Hmac`, `MLKEM768`, `Model`, `P256`, `Pbkdf2`, `RSA`, `Sha256`, `Signature`) and `shim/` (~2,020 lines of C/H adapters) |
 | `TLS13/` | RFC 8446 §7.1 / §7.5 key schedule (`KeySchedule`, `Spec`, `Refinement`) and X.509 stack (`DER`, `PEM`, `Time`, `OID`, `Certificate`, `Chain`, `Hostname`, `RSA`, `Signature`, `ChannelBinding`, `PeerIP`, `PeerURI`, `PeerNames`, `PeerPolicies`, `PeerQuote`, `PeerUnicode`) |
 | `Tls/` | Record layer (`Record`), cipher suites (`CipherSuite`), signing (`Signing`), hybrid PQ (`Hybrid`), session tickets (`SessionTicket`), handshake codecs (`Handshake`), `Client` and `Server` engines, `Identity`, `PeerCertificate`, `PeerTrust`, and `Authentication/` proofs |
-| `Test/` | 32 hermetic test suites, fixtures (`Test/Fixtures/`), loopback harness (`TlsExternalServer.lean`), and manual `external_interop_test` |
+| `Test/` | 32 hermetic test suites, fixtures (`Test/Fixtures/`), loopback harnesses (`TlsExternalServer.lean`, `TlsExternalClient.lean`), and manual `external_interop_test` and `client_interop_test` |
 | `third_party/` | Bazel overlays (`hacl`, `bearssl`, `fiat_crypto`, `mlkem_native`) and Vale SHA-NI dispatch patch |
 | `docs/` | [docs/workload-identity.md](docs/workload-identity.md); see also [AUTHENTICATION.md](AUTHENTICATION.md) |
 
@@ -172,6 +175,7 @@ Beyond the Lean protocol proofs themselves, the TCB consists of: `HaclStar/shim/
 | **X.509 & PKIX** | `x509_der_test`, `x509_certificate_test`, `x509_chain_test`, `x509_signature_test`, `x509_hostname_test`, `x509_channel_binding_test`, `peer_ip_test`, `peer_uri_test` (2,946 Go vectors), `peer_trust_test`, `peer_policies_test` |
 | **Assurance audits** | `//HaclStar:haclstar_assurance`, `//TLS13:tls13_assurance`, `//Tls:tls_assurance` |
 | **Manual external interop** | `//Test:external_interop_test` — drives `//Test:tls_external_server` over loopback TCP with host OpenSSL `s_client`, `curl` (including 7-byte fragmented reads), mTLS, and Go `crypto/tls` |
+| **Client interop** | `//Test:client_interop_test` — drives `//Test:tls_external_client` against host OpenSSL `s_server`: every suite × group, ECDSA/RSA/Ed25519 server certificates, KeyUpdate, mTLS, and the RFC 8446 exporter against `SSL_export_keying_material`; also a step of the Lake workflow |
 
 ---
 

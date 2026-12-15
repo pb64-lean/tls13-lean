@@ -295,6 +295,10 @@ lean_exe pbkdf2_test where root := `Test.Pbkdf2Test
 /-- The manual loopback server of `//Test:tls_external_server`. -/
 lean_exe tls_external_server where root := `Test.TlsExternalServer
 
+/-- The one-shot client of `//Test:tls_external_client`, which
+`Test/interop/client_interop_test.sh` runs against `openssl s_server`. -/
+lean_exe tls_external_client where root := `Test.TlsExternalClient
+
 /-- Each test executable and its arguments, as in `Test/BUILD.bazel`. -/
 def tests : Array (String × Array String) := #[
   ("tls_session_test", #["Test/Fixtures/Tls/server_cert.pem"]),

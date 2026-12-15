@@ -33,6 +33,13 @@ jobs:
             | sh -s -- -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: Build
-        run: lake build && lake build tls_external_server
+        run: lake build && lake build tls_external_server tls_external_client
       - name: Test
         run: lake test
+      # Not hermetic: the client against the runner's openssl s_server over
+      # loopback (Test/interop/client_interop_test.sh).
+      - name: Client against openssl s_server
+        if: runner.os == 'Linux'
+        run: |
+          openssl version
+          Test/interop/client_interop_test.sh .lake/build/bin/tls_external_client
