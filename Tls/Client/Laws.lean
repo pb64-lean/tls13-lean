@@ -429,9 +429,37 @@ private theorem processHandshakeBuffer_write {state next : State} {wire : ByteAr
       | exact hbuf
 
 
+/-- A HelloRetryRequest changes only the transcript, the narrowed offer and the
+retry flag: it installs no key and leaves the phase at `waitingServerHello`. -/
+theorem acceptHelloRetryRequest_shape {state next : State} {message : Handshake.Message}
+    {wire : ByteArray} (h : acceptHelloRetryRequest state message = .ok (next, wire)) :
+    state.phase = .waitingServerHello ∧
+      next = { state with
+        handshakeBuffered := ByteArray.empty
+        transcript := next.transcript
+        offeredCipherSuites := next.offeredCipherSuites
+        offeredKeyShareGroups := next.offeredKeyShareGroups
+        helloRetried := true } := by
+  unfold acceptHelloRetryRequest at h
+  simp only [pure_bind] at h
+  obtain ⟨phase, h⟩ := unless_ok h
+  have waiting : state.phase = .waitingServerHello := by
+    cases hp : state.phase
+    · rfl
+    all_goals rw [hp] at phase; cases phase
+  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+  split at h
+  · obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+    obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+    obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+    cases h
+    exact ⟨waiting, rfl⟩
+  · cases h
+
 private theorem feedPlaintextHandshake_write {state next : State}
-    {fragment : ByteArray}
-    (h : feedPlaintextHandshake state fragment = .ok next) :
+    {fragment wire : ByteArray}
+    (h : feedPlaintextHandshake state fragment = .ok (next, wire)) :
     WriteEffect state next := by
   unfold feedPlaintextHandshake at h
   simp only [pure_bind] at h
@@ -439,8 +467,13 @@ private theorem feedPlaintextHandshake_write {state next : State}
   obtain ⟨framed, _, h⟩ := except_bind_ok_inv h
   split at h
   · split at h
-    · have hw := acceptServerHello_write h
-      exact hw
+    · split at h
+      · obtain ⟨_, shape⟩ := acceptHelloRetryRequest_shape h
+        rw [shape]
+        exact Record.Extends.refl _
+      · obtain ⟨_, accepted, h⟩ := except_bind_ok_inv h
+        cases h
+        exact acceptServerHello_write accepted
     · cases h
   · cases h; exact Record.Extends.refl _
 
@@ -500,7 +533,7 @@ private theorem processRecord_write {state next : State}
       | (obtain ⟨_, h⟩ := unless_ok h
          cases h
          exact Record.Extends.refl _)
-      | (obtain ⟨stateP, hfp, h⟩ := except_bind_ok_inv h
+      | (obtain ⟨⟨stateP, wireP⟩, hfp, h⟩ := except_bind_ok_inv h
          cases h
          have hw := feedPlaintextHandshake_write hfp
          exact hw)
@@ -1046,8 +1079,8 @@ theorem completeServerHandshake_clears_ephemerals {state next : State}
     cases h; exact ⟨rfl, rfl, rfl, rfl, rfl⟩
 
 private theorem feedPlaintextHandshake_wellFormed {state next : State}
-    {fragment : ByteArray}
-    (h : feedPlaintextHandshake state fragment = .ok next)
+    {fragment wire : ByteArray}
+    (h : feedPlaintextHandshake state fragment = .ok (next, wire))
     (hinv : state.WellFormed) : next.WellFormed := by
   unfold feedPlaintextHandshake at h
   simp only [pure_bind] at h
@@ -1055,7 +1088,17 @@ private theorem feedPlaintextHandshake_wellFormed {state next : State}
   obtain ⟨framed, _, h⟩ := except_bind_ok_inv h
   split at h
   · split at h
-    · exact acceptServerHello_wellFormed h
+    · split at h
+      · obtain ⟨waiting, shape⟩ := acceptHelloRetryRequest_shape h
+        have keys := hinv.2 waiting
+        rw [shape]
+        refine ⟨fun connected => ?_, fun _ => keys⟩
+        change state.phase = .connected at connected
+        rw [waiting] at connected
+        cases connected
+      · obtain ⟨_, accepted, h⟩ := except_bind_ok_inv h
+        cases h
+        exact acceptServerHello_wellFormed accepted
     · cases h
   · cases h
     exact hinv
@@ -1178,7 +1221,7 @@ private theorem processRecord_wellFormed {state next : State}
       | (obtain ⟨_, h⟩ := unless_ok h
          cases h
          exact hinv)
-      | (obtain ⟨stateP, hfp, h⟩ := except_bind_ok_inv h
+      | (obtain ⟨⟨stateP, wireP⟩, hfp, h⟩ := except_bind_ok_inv h
          cases h
          exact feedPlaintextHandshake_wellFormed hfp hinv)
       | (obtain ⟨_, h⟩ := unless_ok h
@@ -3017,8 +3060,8 @@ private theorem processHandshakeBuffer_epochs {H : CipherSuite → Spec.Hkdf} (h
       | exact hbuf
 
 private theorem feedPlaintextHandshake_epochs {H : CipherSuite → Spec.Hkdf} (hi : ∀ suite, ImplementsFor suite.hash (H suite))
-    {state next : State} {fragment : ByteArray}
-    (h : feedPlaintextHandshake state fragment = .ok next)
+    {state next : State} {fragment wire : ByteArray}
+    (h : feedPlaintextHandshake state fragment = .ok (next, wire))
     (hinv : state.WellFormed) : SpecEffect H state next := by
   unfold feedPlaintextHandshake at h
   simp only [pure_bind] at h
@@ -3026,9 +3069,15 @@ private theorem feedPlaintextHandshake_epochs {H : CipherSuite → Spec.Hkdf} (h
   obtain ⟨framed, _, h⟩ := except_bind_ok_inv h
   split at h
   · split at h
-    · have hw := acceptServerHello_epochs hi h
-        (wellFormed_transfer hinv rfl (.inl rfl) (.inl rfl) rfl rfl rfl rfl)
-      exact SpecEffect.of_eq hw rfl rfl
+    · split at h
+      · obtain ⟨_, shape⟩ := acceptHelloRetryRequest_shape h
+        rw [shape]
+        exact SpecEffect.within rfl (Record.WithinEpoch.refl _)
+      · obtain ⟨_, accepted, h⟩ := except_bind_ok_inv h
+        cases h
+        have hw := acceptServerHello_epochs hi accepted
+          (wellFormed_transfer hinv rfl (.inl rfl) (.inl rfl) rfl rfl rfl rfl)
+        exact SpecEffect.of_eq hw rfl rfl
     · cases h
   · cases h; exact SpecEffect.within rfl (Record.WithinEpoch.refl _)
 
@@ -3094,7 +3143,7 @@ private theorem processRecord_epochs {H : CipherSuite → Spec.Hkdf} (hi : ∀ s
       | (obtain ⟨_, h⟩ := unless_ok h
          cases h
          exact SpecEffect.within rfl (Record.WithinEpoch.refl _))
-      | (obtain ⟨stateP, hfp, h⟩ := except_bind_ok_inv h
+      | (obtain ⟨⟨stateP, wireP⟩, hfp, h⟩ := except_bind_ok_inv h
          cases h
          have hw := feedPlaintextHandshake_epochs hi hfp hinv
          exact hw)

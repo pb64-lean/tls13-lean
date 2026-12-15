@@ -57,6 +57,15 @@ lean_test(
 )
 
 lean_test(
+    name = "tls_client_hrr_test",
+    srcs = ["TlsClientHrrTest.lean"],
+    deps = ["//Tls:engine"],
+    args = ["$(rootpath :Fixtures/Tls/server_cert.pem)"],
+    data = ["Fixtures/Tls/server_cert.pem"],
+    size = "small",
+)
+
+lean_test(
     name = "tls_p224_test",
     srcs = ["TlsP224Test.lean"],
     deps = ["//Tls:engine"],

@@ -25,7 +25,10 @@ empty certificate and disabled authentication makes no client-identity claim.
 
 Canonical CertificateVerify transcripts select actual registered signing calls.
 Canonical ClientHello and ServerHello encodings identify the generated public
-shares and successful DH operations. Finished integrity binds the complete
+shares and successful DH operations, with or without a HelloRetryRequest: a
+client retry transcript starts with the synthetic `message_hash` and can only
+match the server's retry transcript, and the second ClientHello carries a share
+of the scalars `start` generated (`Client.HelloOrigin`). Finished integrity binds the complete
 transcript. The resulting application-key derivation, including each
 `traffic upd` generation, determines the receiving key's peer, role, session,
 and epoch. AEAD integrity then identifies the source of delivered plaintext.

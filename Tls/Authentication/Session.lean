@@ -265,16 +265,14 @@ theorem ClientAuthentication.finished_key_eq_server {config : Client.Config} {vi
     {call : Signing.ServerCall} (emission : ServerFinishedEmission call)
     (sameShared : source.shared = emission.signing.sharedSecret)
     (sameHello : source.helloMessage = emission.signing.hello)
-    (samePrefix : source.initial.state.transcript = call.transcriptPrefix)
+    (samePrefix : source.helloBefore.transcript = call.transcriptPrefix)
     (sameSuite : source.finishedBefore.suite = call.before.suite)
     (principal session : Nat) :
     authentication.finished.query.key = (emission.event principal session).key := by
   rw [authentication.finished_derivation]
-  have sourcePrefix := congrArg Client.State.transcript source.initialView
-  change source.helloBefore.transcript = source.initial.state.transcript at sourcePrefix
   have suite := source.suiteRetained.symm.trans sameSuite
   simp only [serverFinishedDerivation, KeyDerivation.label, KeyDerivation.suite,
-    handshakeDerivation, sourcePrefix, samePrefix, sameShared, sameHello, suite]
+    handshakeDerivation, samePrefix, sameShared, sameHello, suite]
   rw [suite]
   rfl
 
@@ -416,8 +414,8 @@ theorem paired_finished_agreement {model : HaclStar.Model} (ffi : model.Correspo
   have unknownShared := context.dhIntegrity _ context.dhQueried
     (source.dhQuery_accepted ffi _ (paired_peer_generated ffi paired))
     context.exchange.independentInputs context.localSecret context.peerSecret
-  have samePrefix : source.initial.state.transcript = call.transcriptPrefix :=
-    paired.initialHello.transcript.trans paired.transcriptPrefix.symm
+  have samePrefix : source.helloBefore.transcript = call.transcriptPrefix :=
+    paired.hello_transcript
   have finishedKey := authentication.finished_key_eq_server emission shared
     paired.serverMessage samePrefix paired.suite principal session
   have finishedSecret := authentication.finished_secret ffi unknownShared context.finishedHkdf

@@ -14,14 +14,14 @@ A sans-I/O **TLS 1.3 (RFC 9846)** implementation in **Lean 4** — record layer,
 | Area | Supported |
 | --- | --- |
 | **Cipher suites** | `TLS_AES_128_GCM_SHA256` (`0x1301`), `TLS_AES_256_GCM_SHA384` (`0x1302`), `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`) |
-| **Key exchange** | `X25519`, `secp256r1` (P-256), `secp384r1` (P-384), `secp521r1` (P-521), post-quantum hybrid `X25519MLKEM768`, server `HelloRetryRequest` with synthetic `message_hash` |
+| **Key exchange** | `X25519`, `secp256r1` (P-256), `secp384r1` (P-384), `secp521r1` (P-521), post-quantum hybrid `X25519MLKEM768`, `HelloRetryRequest` with synthetic `message_hash` in both engines (the client's `Config.deferredGroups` advertises groups without a first-flight share; it also answers a cookie-only retry) |
 | **Handshake signatures** | `Ed25519`, `ECDSA` (P-256/SHA-256, P-384/SHA-384, P-521/SHA-512), `RSA-PSS` (`rsa_pss_rsae_sha{256,384,512}` signing & verification; `rsa_pss_pss_sha256` verification) |
 | **Extensions & lifecycle** | `server_name` (SNI), `supported_versions`, `supported_groups`, `key_share`, `signature_algorithms`, `ALPN`, GREASE tolerance, `KeyUpdate` (with RFC 9846 `2^48 - 1` send-epoch cap), directional `close_notify` |
 | **Resumption** | Server-side PSK-DHE resumption and `NewSessionTicket` via caller-supplied ticket codec (`Tls.SessionTicket`) |
 | **Client auth & mTLS** | Strict workload-identity mTLS ([docs/workload-identity.md](docs/workload-identity.md)), plus opt-in request-only client-certificate possession mode (`CertificateRequest` / `CertificateVerify`) |
 | **X.509 & PKIX** | Strict DER + RFC 7468 PEM, exact TBS byte retention, strict RFC 5280 chain + hostname + RFC 5929 `tls-server-end-point` channel binding, plus `Tls.PeerTrust` (bounded multi-path search, policy graphs, DNS/IP/URI/email name constraints, P-224/P-256/P-384/P-521/Ed25519/RSA verification) |
 
-**Out of scope:** 0-RTT early data, client-side `HelloRetryRequest`, client-side PSK resumption, post-handshake client authentication, server-side TLS exporters (the client has the RFC 8446 §7.5 exporter, `Tls.Client.exportKeyingMaterial`), CRL/OCSP revocation, and TLS 1.2 protocol state machines (though `HaclStar.ECDSA.signHandshakeDigest` / `verifyHandshakeDigest` expose bounded SHA-1/SHA-2 digest primitives for downstream TLS 1.2 callers).
+**Out of scope:** 0-RTT early data, client-side PSK resumption, post-handshake client authentication, server-side TLS exporters (the client has the RFC 8446 §7.5 exporter, `Tls.Client.exportKeyingMaterial`), CRL/OCSP revocation, and TLS 1.2 protocol state machines (though `HaclStar.ECDSA.signHandshakeDigest` / `verifyHandshakeDigest` expose bounded SHA-1/SHA-2 digest primitives for downstream TLS 1.2 callers).
 
 *(RFC 9846 obsoletes RFC 8446; compatibility identifiers such as `rfc8446` and `masterSecret` remain where they name unchanged wire labels or RFC 8448 vectors.)*
 
@@ -154,7 +154,7 @@ Beyond the Lean protocol proofs themselves, the TCB consists of: `HaclStar/shim/
 | Group | Targets |
 | --- | --- |
 | **Native crypto KATs & edge cases** | `hacl_kat_test`, `aes_gcm_test` (Vale + BearSSL), `rsa_test` (raw & CRT, blinding, faults), `nist_ec_test` (P-224/256/384/521 ECDSA & ECDH), `mlkem768_test` (FIPS 203 ACVP + implicit rejection), `pbkdf2_test`, `tls_ecdh_primitive_test`, `tls_mlkem_primitive_test` (100 Go vectors), `tls_p224_primitive_test` |
-| **TLS 1.3 protocol & engines** | `tls_record_test`, `tls_handshake_test`, `tls_cipher_suite_test`, `tls_signing_test`, `tls_rsa_test`, `tls_ecdsa_test`, `tls_p224_test`, `tls_key_exchange_test`, `tls_session_test`, `tls_peer_certificate_test`, `tls_server_interop_test`, `workload_identity_test`, `exporter_test` (RFC 8446 §7.5 against OpenSSL) |
+| **TLS 1.3 protocol & engines** | `tls_record_test`, `tls_handshake_test`, `tls_cipher_suite_test`, `tls_signing_test`, `tls_rsa_test`, `tls_ecdsa_test`, `tls_p224_test`, `tls_key_exchange_test`, `tls_client_hrr_test`, `tls_session_test`, `tls_peer_certificate_test`, `tls_server_interop_test`, `workload_identity_test`, `exporter_test` (RFC 8446 §7.5 against OpenSSL) |
 | **X.509 & PKIX** | `x509_der_test`, `x509_certificate_test`, `x509_chain_test`, `x509_signature_test`, `x509_hostname_test`, `x509_channel_binding_test`, `peer_ip_test`, `peer_uri_test` (2,946 Go vectors), `peer_trust_test`, `peer_policies_test` |
 | **Assurance audits** | `//HaclStar:haclstar_assurance`, `//TLS13:tls13_assurance`, `//Tls:tls_assurance` |
 | **Manual external interop** | `//Test:external_interop_test` — drives `//Test:tls_external_server` over loopback TCP with host OpenSSL `s_client`, `curl` (including 7-byte fragmented reads), mTLS, and Go `crypto/tls` |
