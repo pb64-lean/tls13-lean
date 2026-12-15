@@ -1,3 +1,6 @@
+module
+
+import all Tls.Signing
 import Tls.Client
 import Tls.Server
 import HaclStar.Hex
@@ -22,6 +25,29 @@ private def need (value : Option α) : IO α :=
   | some value => pure value
   | none => throw (IO.userError "missing test value")
 
+/-- Start directly at RFC 6979 step h so we can force s = 0 for the first
+candidate. With d = 1, z = q - r cancels r*d. Both hashes here produce a
+full-width candidate in one block. Compute the retry independently. -/
+private def zeroSRetry : IO Unit := do
+  for curve in [HaclStar.ECDSA.Curve.p256, .p384] do
+    let hmac := if curve == .p256 then HaclStar.hmacSha256 else HaclStar.hmacSha384
+    let width := curve.scalarBytes
+    let key := (bytes (width - 1) 0).push 1
+    let k := bytes width 0
+    let first := hmac k (bytes width 1)
+    let point ← need (HaclStar.ECDSA.publicKey curve first)
+    let r := TLS13.X509.RSA.os2ip (point.extract 1 (width + 1)) % curve.order
+    let digest ← result (TLS13.X509.RSA.i2osp (curve.order - r) width)
+    let sign := if curve == .p256 then HaclStar.ECDSA.signHandshakeDigest curve key digest
+      else HaclStar.ECDSA.signDigest curve key digest
+    check (r != 0 && (sign first).isNone) "expected a zero-s signature"
+    let nextK := hmac k (first.push 0)
+    let nextV := hmac nextK first
+    let second := hmac nextK nextV
+    let signed ← need (Signing.rfc6979Loop curve key digest k (bytes width 1))
+    check (signed.nonce == second && sign second == some signed.raw)
+      s!"{curve.name} failed to advance K and V after a zero-s signature"
+
 private def derCases : IO Unit := do
   let small ← result (Signing.encodeP256Signature (scalar 1 ++ scalar 128))
   check (small == HaclStar.Hex.decode! "300702010102020080") "minimal DER scalar/sign padding"
@@ -35,7 +61,7 @@ private def derCases : IO Unit := do
   for invalid in [bytes 64 0, order ++ scalar 1, scalar 1 ++ order, bytes 63 1, bytes 65 1] do
     check (!(Signing.encodeP256Signature invalid).isOk) "invalid native signature admitted"
   let publicKey ← need (HaclStar.P256.publicKey (scalar 1))
-  for nonce in [none, some .empty, some (bytes 31 1), some (bytes 32 0), some order] do
+  for nonce in [some .empty, some (bytes 31 1), some (bytes 32 0), some order] do
     check (!(Signing.sign (.p256 (scalar 1)) .ecdsaSecp256r1Sha256 "content".toUTF8 { nonce }).isOk) "invalid nonce admitted"
   for hash in [TLS13.KeySchedule.Hash.sha256, .sha384] do
     let content ← result (TLS13.X509.Signature.serverCertificateVerifyContent
@@ -92,10 +118,13 @@ private def fullHandshake (certificate : ByteArray) (suite : CipherSuite) : IO U
     cipherSuites := #[suite] }
   let initial ← result (Client.start config)
   let server := Server.start (serverConfig certificate suite)
-  for nonce in [none, some (bytes 32 0), some (bytes 31 1)] do
+  for nonce in [some (bytes 32 0), some (bytes 31 1)] do
     match Server.feed { server with signingEntropy := { nonce } } initial.wireBytes with
     | .error (.invalidConfig _) => pure ()
-    | _ => throw (IO.userError "server accepted missing/invalid signing nonce")
+    | _ => throw (IO.userError "server accepted invalid signing nonce")
+  let deterministic ← result (Server.feed { server with signingEntropy := {} } initial.wireBytes)
+  let verified ← result (Client.feed initial.state deterministic.wireBytes)
+  check verified.state.connected "P-256 deterministic signature did not verify"
   let flight ← result (Server.feed server initial.wireBytes)
   check (flight.state.signingEntropy.nonce.isNone && flight.state.signingKey.isNone)
     "signed flight retained signing secret/nonce"
@@ -176,10 +205,11 @@ private def retryCases (certificate : ByteArray) (suite : CipherSuite) : IO Unit
   | .error .keyExchangeFailed => pure ()
   | _ => throw (IO.userError "missing signature extension masked invalid key share")
 
-def main (args : List String) : IO Unit := do
+public def main (args : List String) : IO Unit := do
   let some path := args.head? | throw (IO.userError "P-256 certificate path required")
   let chain ← result (TLS13.X509.PEM.decodeCertificates (← IO.FS.readFile path))
   let certificate ← need chain[0]?
+  zeroSRetry
   derCases
   for suite in CipherSuite.all do
     fullHandshake certificate suite

@@ -174,12 +174,13 @@ theorem client_peer_origin {config : Client.Config} {state : Client.State}
     signature_authenticates_principal integrity binding queried secret signature.accepted
       origins credentials identity⟩
 
-/-- A complete client run supplies a concrete peer-authentication query.
+/-- A complete certificate-authenticated client run supplies a concrete peer-authentication query.
 Finite-run security premises are applied only to that selected query. -/
 theorem client_run_peer_origin {config : Client.Config} {initial out : Client.Output}
     {operations : List Client.Op} (started : Client.start config = .ok initial)
     (executed : Client.run initial.state operations = .ok out)
-    (connected : out.state.phase = .connected) {policy : Client.PeerAuthPolicy}
+    (connected : out.state.phase = .connected) (full : out.state.resumed = false)
+    {policy : Client.PeerAuthPolicy}
     (configured : config.peerAuth = some policy) :
     ∃ authentication : Client.PeerAuthentication config out.state,
       ∃ signature : ClientSignature authentication,
@@ -192,7 +193,7 @@ theorem client_run_peer_origin {config : Client.Config} {initial out : Client.Ou
         (∀ event ∈ history, owns event.principal event.publicKey) →
         (∀ candidate, owns candidate signature.query.publicKey → candidate = principal) →
         PeerOrigin sources history principal signature.query := by
-  obtain ⟨authentication⟩ := Client.start_run_peer_authentication started executed connected
+  obtain ⟨authentication⟩ := Client.start_run_peer_authentication started executed connected full
   obtain ⟨signature⟩ := client_signature_query authentication
   refine ⟨authentication, signature, client_policy_identity authentication configured, ?_⟩
   intro sources history queries uncompromised owns principal integrity binding queried secret origins credentials identity

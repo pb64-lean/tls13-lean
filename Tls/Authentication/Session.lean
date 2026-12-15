@@ -33,6 +33,7 @@ namespace Tls.Authentication.Session
 an application's receiving epoch. -/
 structure ClientAuthentication {config : Client.Config} {view : Client.State}
     (source : ClientKeySource config view) where
+  noPSK : source.helloBefore.selectedPSK source.hello = none
   authentication : Client.PeerAuthentication config source.established
   before : authentication.finishedBefore = source.finishedBefore
   message : authentication.finishedMessage = source.finishedMessage
@@ -41,13 +42,16 @@ structure ClientAuthentication {config : Client.Config} {view : Client.State}
   finished : ClientFinished authentication
 
 theorem client_authentication {config : Client.Config} {view : Client.State}
-    (source : ClientKeySource config view) : Nonempty (ClientAuthentication source) := by
+    (source : ClientKeySource config view) (full : source.finishedBefore.resumed = false) :
+    Nonempty (ClientAuthentication source) := by
   obtain ⟨authentication, before, message, established⟩ :=
     Client.completeServerHandshake_peer_authentication source.finishedHistory source.finishedPhase
-      source.finished source.finishedCanonical
+      source.finished source.finishedCanonical full
+  have absent : source.helloBefore.selectedPSK source.hello = none := by
+    simpa using source.resumed.symm.trans full
   obtain ⟨signature⟩ := Peers.client_signature_query authentication
   obtain ⟨finished⟩ := client_finished_query authentication
-  exact ⟨⟨authentication, before, message, established, signature, finished⟩⟩
+  exact ⟨⟨absent, authentication, before, message, established, signature, finished⟩⟩
 
 def server_completion {config : Server.Config} {view : Server.Authentication.View}
     (source : ServerKeySource config view) :
@@ -83,11 +87,44 @@ structure ClientDelivery {config : Client.Config} (delivery : Client.Delivery co
   refines : KeyRefines (trafficGeneration source.initialDerivation generation) delivery.keys
   authentication : ClientAuthentication source
 
-theorem client_delivery {config : Client.Config} (delivery : Client.Delivery config) :
-    Nonempty (ClientDelivery delivery) := by
+theorem client_delivery {config : Client.Config} (delivery : Client.Delivery config)
+    (full : delivery.before.resumed = false) : Nonempty (ClientDelivery delivery) := by
   obtain ⟨source, generation, refines⟩ := client_delivery_key_source delivery
-  obtain ⟨authentication⟩ := client_authentication source
+  obtain ⟨authentication⟩ := client_authentication source (source.resumedRetained.symm.trans full)
   exact ⟨⟨source, generation, refines, authentication⟩⟩
+
+/-- A resumed application read retains its exact PSK, fresh key exchange,
+traffic generation and Finished verification. Peer path publication is
+checked under the current policy. A resumed flight has no fresh signature. -/
+structure ResumedClientDelivery {config : Client.Config} (delivery : Client.Delivery config) where
+  source : ClientKeySource config (Client.authenticationView delivery.before)
+  generation : Nat
+  refines : KeyRefines (trafficGeneration source.initialDerivation generation) delivery.keys
+  psk : ByteArray
+  selected : source.helloBefore.selectedPSK source.hello = some psk
+  finished : Handshake.Finished
+  parsed : Handshake.parseFinished source.finishedMessage source.finishedBefore.suite.hash = .ok finished
+  secret : ByteArray
+  retained : source.finishedBefore.serverHandshakeTrafficSecret? = some secret
+  checked : Client.finishedVerifyData secret
+    (source.finishedBefore.suite.hash.digest source.finishedBefore.transcript)
+    source.finishedBefore.suite.hash = finished.verifyData
+  published : Client.VerifiedPeerPath config.peerAuth source.finishedBefore.peerCertificates
+    delivery.before.verifiedPeerChain?
+
+theorem resumed_client_delivery {config : Client.Config} (delivery : Client.Delivery config)
+    (resumed : delivery.before.resumed = true) : Nonempty (ResumedClientDelivery delivery) := by
+  obtain ⟨source, generation, refines⟩ := client_delivery_key_source delivery
+  have selected := source.resumed.symm.trans (source.resumedRetained.symm.trans resumed)
+  obtain ⟨psk, selected⟩ := Option.isSome_iff_exists.mp selected
+  obtain ⟨finished, secret, parsed, retained, checked⟩ := Client.completeServerHandshake_verified source.finished
+  have published := (Client.completeServerHandshake_verifiedChain source.finished).1
+  have same : delivery.before.verifiedPeerChain? = source.established.verifiedPeerChain? :=
+    (congrArg Client.State.verifiedPeerChain? source.retained).trans rfl
+  have original := source.finishedHistory.policy (by rw [source.finishedPhase]; decide)
+  rw [original, ← same] at published
+  exact ⟨⟨source, generation, refines, psk, selected, finished, parsed, secret, retained,
+    (client_constantTimeEq_iff _ _).mp checked, published⟩⟩
 
 structure ServerDelivery {config : Server.Config}
     (delivery : Server.Authentication.Delivery config) where
@@ -239,7 +276,7 @@ theorem server_signing_principal {config : Server.Config} {view : Server.Authent
 
 def serverFinishedDerivation {config : Client.Config} {view : Client.State}
     (source : ClientKeySource config view) : KeyDerivation :=
-  ((handshakeDerivation source.shared source.helloAfter.suite).label "s hs traffic"
+  ((handshakeDerivation source.shared source.helloAfter.suite (source.helloBefore.selectedPSK source.hello)).label "s hs traffic"
     (source.helloAfter.suite.hash.digest (source.helloBefore.transcript ++ source.helloMessage.encoded))).label
       "finished" ByteArray.empty
 
@@ -275,7 +312,7 @@ theorem ClientAuthentication.finished_key_eq_server {config : Client.Config} {vi
   rw [authentication.finished_derivation]
   have suite := source.suiteRetained.symm.trans sameSuite
   simp only [serverFinishedDerivation, KeyDerivation.label, KeyDerivation.suite,
-    handshakeDerivation, samePrefix, sameShared, sameHello, suite]
+    handshakeDerivation, samePrefix, sameShared, sameHello, suite, authentication.noPSK]
   rw [suite]
   rfl
 
@@ -298,7 +335,7 @@ theorem ClientDelivery.key_eq_server {config : Client.Config} {delivery : Client
   rw [session.authentication.before] at transcript
   rw [session.authentication.message] at message
   simp only [ClientKeySource.initialDerivation, shared, transcript, message,
-    serverApplicationDerivation, suite]
+    serverApplicationDerivation, suite, session.authentication.noPSK]
 
 theorem ClientAuthentication.signed_prefix {config : Client.Config} {view : Client.State}
     {source : ClientKeySource config view} (authentication : ClientAuthentication source)
@@ -580,8 +617,10 @@ theorem server_authenticated_delivery {model : HaclStar.Model} (ffi : model.Corr
           delivery.keys delivery.record delivery.plaintext.fragment := by
   obtain ⟨signing, member, key, transcript⟩ := server_signing_source peer
     signings queries uncompromised integrity binding queried secret
-  obtain ⟨authentication⟩ := client_authentication signing.source
   obtain ⟨bridge⟩ := Agreement.server_client_pair peer signing.source signing.emission transcript
+  obtain ⟨authentication⟩ := client_authentication signing.source (by
+    rw [signing.source.resumed, bridge.paired.noPSK]
+    rfl)
   let context := contexts signing member key transcript authentication bridge
   exact ⟨signing, member, authentication, bridge, context, key,
     server_paired_delivery_origin ffi session peer signing authentication bridge context⟩
@@ -695,20 +734,24 @@ theorem client_origin {model : HaclStar.Model} (ffi : model.Corresponds)
   exact ⟨signing, member, context, key, origin, application_seal_origin context.priorSeals origin⟩
 
 /-- Every byte returned by a successful fragmented run belongs to its ordered
-actual record reads, whose policies and peer-output origins are established
-under finite cryptographic and execution assumptions. -/
+record reads. Certificate sessions retain signature and peer-origin evidence,
+and resumed sessions retain PSK, Finished and read-key evidence. -/
 theorem client_run_authenticated {config : Client.Config} {initial out : Client.Output}
     {ops : List Client.Op} (started : Client.start config = .ok initial)
     (executed : Client.run initial.state ops = .ok out) :
     ∃ deliveries : List (Client.Delivery config), out.plaintext = Client.deliveryBytes deliveries ∧
-      ∀ delivery ∈ deliveries, ∃ session : ClientDelivery delivery,
-        (∀ policy, config.peerAuth = some policy →
-          Nonempty (Peers.ClientIdentity session.authentication.authentication policy)) ∧
-        ∀ model, model.Corresponds → ∀ security : ClientSecurity model session, ClientOrigin security := by
+      ∀ delivery ∈ deliveries,
+        if delivery.before.resumed then Nonempty (ResumedClientDelivery delivery)
+        else ∃ session : ClientDelivery delivery,
+          (∀ policy, config.peerAuth = some policy →
+            Nonempty (Peers.ClientIdentity session.authentication.authentication policy)) ∧
+          ∀ model, model.Corresponds → ∀ security : ClientSecurity model session, ClientOrigin security := by
   obtain ⟨deliveries, bytes⟩ := Client.start_run_deliveries started executed
   refine ⟨deliveries, bytes, ?_⟩
   intro delivery _
-  obtain ⟨session⟩ := client_delivery delivery
+  split
+  · exact resumed_client_delivery delivery (by assumption)
+  obtain ⟨session⟩ := client_delivery delivery (Bool.eq_false_iff.mpr (by assumption))
   exact ⟨session, fun _ configured => Peers.client_policy_identity
     session.authentication.authentication configured, fun _ ffi security => client_origin ffi session security⟩
 

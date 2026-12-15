@@ -138,7 +138,8 @@ theorem client_run_authenticated_delivery {config : Client.Config} {initial out 
     ∃ deliveries : List (Client.Delivery config),
       out.plaintext = Client.deliveryBytes deliveries ∧
       ∀ delivery ∈ deliveries,
-        Nonempty (Client.PeerAuthentication config delivery.before) ∧
+        (if delivery.before.resumed then Nonempty (Client.ResumedAuthentication config delivery.before)
+         else Nonempty (Client.PeerAuthentication config delivery.before)) ∧
         Client.ApplicationReadKeys config (Client.authenticationView delivery.before) delivery.keys ∧
         ∀ (model : HaclStar.Model), model.Corresponds → ∀ identity,
           ∀ context : ReadContext model identity delivery.keys delivery.record,
@@ -146,8 +147,11 @@ theorem client_run_authenticated_delivery {config : Client.Config} {initial out 
   obtain ⟨deliveries, bytes⟩ := Client.start_run_deliveries started executed
   refine ⟨deliveries, bytes, ?_⟩
   intro delivery _
-  exact ⟨delivery.peer_authentication, delivery.application_read_keys,
+  refine ⟨?_, delivery.application_read_keys,
     fun _ ffi _ context => client_delivery_origin delivery ffi context⟩
+  split
+  · exact delivery.resumed_authentication (by assumption)
+  · exact delivery.peer_authentication (Bool.eq_false_iff.mpr (by assumption))
 
 theorem server_delivery_origin {config : Server.Config}
     (delivery : Server.Authentication.Delivery config)

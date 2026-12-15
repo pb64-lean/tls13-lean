@@ -8,6 +8,15 @@ set_option backward.do.legacy true
 
 public section
 
+/-- Preserve all parsed private material, including two-prime CRT parameters
+and PSS digest restrictions, at the TLS identity boundary. -/
+def TLS13.X509.PrivateKey.toSigningKey : TLS13.X509.PrivateKey → Tls.Signing.Key
+  | .ed25519 seed => .ed25519 seed
+  | .p256 scalar => .p256 scalar
+  | .p384 scalar => .p384 scalar
+  | .p521 scalar => .p521 scalar
+  | .rsa key => .rsa key
+
 namespace Tls
 
 /-- Validated TLS certificate/key pair. No Repr instance; never log this

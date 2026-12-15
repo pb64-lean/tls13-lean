@@ -402,7 +402,8 @@ private theorem processAlert_write {state next : State} {fragment : ByteArray}
     · cases h
 
 private theorem sendKeyUpdateResponse_write {state next : State} {wire : ByteArray}
-    (h : sendKeyUpdateResponse state = .ok (next, wire)) :
+    {request : Handshake.KeyUpdateRequest}
+    (h : sendKeyUpdateResponse state request = .ok (next, wire)) :
     WriteEffect state next wire := by
   unfold sendKeyUpdateResponse at h
   split at h
@@ -794,7 +795,8 @@ private theorem processAlert_wellFormed {state next : State} {fragment : ByteArr
     · cases h
 
 private theorem sendKeyUpdateResponse_wellFormed {state next : State}
-    {wire : ByteArray} (h : sendKeyUpdateResponse state = .ok (next, wire))
+    {wire : ByteArray} {request : Handshake.KeyUpdateRequest}
+    (h : sendKeyUpdateResponse state request = .ok (next, wire))
     (hinv : state.WellFormed) : next.WellFormed := by
   unfold sendKeyUpdateResponse at h
   split at h
@@ -1154,17 +1156,43 @@ private theorem processRecords_wellFormed {records : List Record.RawRecord} :
         · rename_i stateN cleartext outbound hpr
           exact ih h (processRecord_wellFormed hpr hinv)
 
+/-- Replay uses the same framed prefix as the engine, including the case
+where close_notify precedes a malformed header in the same transport read. -/
+private def framedPrefix (state : State) (chunk : ByteArray) :
+    Record.Decoder × List Record.RawRecord :=
+  if state.peerClosed then (state.decoder, []) else
+  let (decoder, records, _) := state.decoder.feedIncremental chunk
+  (decoder, records.toList)
+
+private theorem feedWithFailure_ok {initial : State} {chunk : ByteArray} {out : Output}
+    (h : feedWithFailure initial chunk = .ok out) :
+    ∃ decoder records, framedPrefix initial chunk = (decoder, records) ∧
+      processRecords { initial with decoder } records .empty .empty = .ok out := by
+  unfold feedWithFailure at h
+  unfold framedPrefix
+  split at h
+  · rename_i closed
+    cases h
+    exact ⟨initial.decoder, [], ite_eq_left closed, rfl⟩
+  · rename_i active
+    split at h
+    rename_i decoder records trailing decoded
+    rw [ite_eq_right active, decoded]
+    refine ⟨decoder, records.toList, rfl, ?_⟩
+    split at h
+    · cases h
+    · rename_i result hp
+      split at h
+      · cases h; exact hp
+      · split at h
+        · cases h; exact hp
+        · cases h
+
 theorem feedWithFailure_wellFormed {initial : State} {chunk : ByteArray}
     {out : Output} (h : feedWithFailure initial chunk = .ok out)
     (hinv : initial.WellFormed) : out.state.WellFormed := by
-  unfold feedWithFailure at h
-  split at h
-  · cases h
-    exact hinv
-  · split at h
-    · cases h
-    · exact processRecords_wellFormed h
-        ⟨fun hc => hinv.1 hc, fun hp => hinv.2.1 hp, fun hp => hinv.2.2 hp⟩
+  obtain ⟨_, _, _, hp⟩ := feedWithFailure_ok h
+  exact processRecords_wellFormed hp hinv
 
 theorem feed_wellFormed {state : State} {chunk : ByteArray} {out : Output}
     (h : feed state chunk = .ok out) (hinv : state.WellFormed) :
@@ -1178,6 +1206,51 @@ theorem feed_wellFormed {state : State} {chunk : ByteArray} {out : Output}
       cases h
       exact feedWithFailure_wellFormed hf hinv
 
+private theorem requestKeyUpdate_ok {state : State} {peer : Bool} {out : Output}
+    (h : requestKeyUpdate state peer = .ok out) :
+    state.phase = .connected ∧ state.localClosed = false ∧
+    state.sendingKeyUpdates < maxSendingKeyUpdates ∧
+    sendKeyUpdateResponse state (if peer then .updateRequested else .updateNotRequested) =
+      .ok (out.state, out.wireBytes) ∧ out.plaintext = ByteArray.empty := by
+  unfold requestKeyUpdate at h
+  obtain ⟨phase, h⟩ := unless_ok h
+  obtain ⟨active, h⟩ := if_throw_ok h
+  obtain ⟨_, h⟩ := if_throw_ok h
+  simp only [pure_bind] at h
+  by_cases limit : state.sendingKeyUpdates < maxSendingKeyUpdates <;> simp only [limit, if_true, if_false] at h
+  · obtain ⟨⟨next, wire⟩, sent, h⟩ := except_bind_ok_inv h
+    cases h
+    exact ⟨phase_eq_of_beq phase, active, limit, sent, rfl⟩
+  · cases h
+
+/-- Initiation seals the specified request under the old keys and installs
+exactly one successor, preserving all read and exporter state. -/
+theorem requestKeyUpdate_epoch {state : State} {peer : Bool} {out : Output}
+    (h : requestKeyUpdate state peer = .ok out) :
+    state.phase = .connected ∧ state.localClosed = false ∧
+    state.sendingKeyUpdates < maxSendingKeyUpdates ∧
+    ∃ message keys advanced updated,
+      Handshake.encodeKeyUpdate (if peer then .updateRequested else .updateNotRequested) = .ok message ∧
+      state.writeKeys? = some keys ∧
+      Record.«seal» keys .handshake message.encoded = .ok (advanced, out.wireBytes) ∧
+      advanced.update = .ok updated ∧
+      out.state = { state with
+        writeKeys? := some updated
+        sendingKeyUpdates := state.sendingKeyUpdates + 1
+        peerKeyUpdatePending := peer || state.peerKeyUpdatePending } ∧ out.plaintext = ByteArray.empty := by
+  obtain ⟨phase, active, limit, sent, empty⟩ := requestKeyUpdate_ok h
+  unfold sendKeyUpdateResponse at sent
+  rw [ite_eq_left limit] at sent
+  obtain ⟨message, encoded, sent⟩ := except_bind_ok_inv sent
+  obtain ⟨keys, selected, sent⟩ := except_bind_ok_inv sent
+  obtain ⟨⟨advanced, wire⟩, sealed, sent⟩ := except_bind_ok_inv sent
+  obtain ⟨updated, installed, sent⟩ := except_bind_ok_inv sent
+  have eq := Prod.mk.inj (Except.ok.inj sent)
+  rw [eq.2] at sealed
+  exact ⟨phase, active, limit, message, keys, advanced, updated, liftHandshake_ok encoded,
+    requireWriteKeys_ok selected, liftRecord_ok sealed, liftRecord_ok installed,
+    by cases peer <;> exact eq.1.symm, empty⟩
+
 theorem step_wellFormed {state : State} {op : Op} {out : Output}
     (h : step state op = .ok out) (hinv : state.WellFormed) :
     out.state.WellFormed := by
@@ -1187,6 +1260,7 @@ theorem step_wellFormed {state : State} {op : Op} {out : Output}
   · exact sealApplication_wellFormed h hinv
   · exact closeNotify_wellFormed h hinv
   · exact sealFatalAlert_wellFormed h hinv
+  · exact sendKeyUpdateResponse_wellFormed (requestKeyUpdate_ok h).2.2.2.1 hinv
 
 /-- **The invariant survives a whole run.** -/
 theorem run_wellFormed {ops : List Op} : ∀ {state : State} {out : Output},
@@ -1725,15 +1799,10 @@ private theorem processRecords_write_error {initial state : State}
 theorem feedWithFailure_write {initial : State} {chunk : ByteArray} {out : Output}
     (h : feedWithFailure initial chunk = .ok out) (hinv : initial.WellFormed) :
     WriteEffect initial out.state out.wireBytes := by
-  unfold feedWithFailure at h
-  split at h
-  · cases h
-    exact Record.Extends.refl _
-  · split at h
-    · cases h
-    · obtain ⟨emitted, bytes, hw⟩ := processRecords_write h hinv
-      rw [bytes, ByteArray.empty_append]
-      exact hw
+  obtain ⟨_, _, _, hp⟩ := feedWithFailure_ok h
+  obtain ⟨emitted, bytes, hw⟩ := processRecords_write hp hinv
+  rw [bytes, ByteArray.empty_append]
+  exact hw
 
 /-- Every byte retained on failure belongs to the write trace, including any
 terminal signing prefix or deferred ticket and the keys advanced by its seals. -/
@@ -1745,8 +1814,19 @@ theorem feedWithFailure_write_error {initial : State} {chunk : ByteArray}
   split at h
   · cases h
   · split at h
-    · cases h; exact Record.Extends.refl _
-    · exact processRecords_write_error h hinv (Record.Extends.refl _)
+    split at h
+    · rename_i failed hp
+      cases h
+      exact processRecords_write_error hp hinv (Record.Extends.refl _)
+    · rename_i result hp
+      split at h
+      · cases h
+      · split at h
+        · cases h
+        · cases h
+          obtain ⟨emitted, bytes, hw⟩ := processRecords_write hp hinv
+          rw [bytes, ByteArray.empty_append]
+          exact hw
 
 theorem feed_write {state : State} {chunk : ByteArray} {out : Output}
     (h : feed state chunk = .ok out) (hinv : state.WellFormed) :
@@ -1769,6 +1849,7 @@ theorem step_write {state : State} {op : Op} {out : Output}
   · exact sealApplication_write h
   · exact closeNotify_write h
   · exact sealFatalAlert_write h
+  · exact sendKeyUpdateResponse_write (requestKeyUpdate_ok h).2.2.2.1
 
 theorem run_write {ops : List Op} : ∀ {state : State} {out : Output},
     run state ops = .ok out → state.WellFormed → WriteEffect state out.state out.wireBytes := by
@@ -2103,27 +2184,15 @@ hands back any plaintext at all, the state it hands back with it is
 theorem feedWithFailure_plaintext_connected {initial : State} {chunk : ByteArray}
     {out : Output} (h : feedWithFailure initial chunk = .ok out)
     (hne : out.plaintext.isEmpty = false) : out.state.phase = .connected := by
-  unfold feedWithFailure at h
-  split at h
-  · cases h
-    have hemp : ByteArray.empty.isEmpty = true := by decide
-    rw [hemp] at hne
-    cases hne
-  · split at h
-    · cases h
-    · exact processRecords_plaintext h (fun hemp => absurd hemp (by decide)) hne
+  obtain ⟨_, _, _, hp⟩ := feedWithFailure_ok h
+  exact processRecords_plaintext hp (fun hemp => absurd hemp (by decide)) hne
 
 /-- `feed` never leaves an established connection. -/
 theorem feedWithFailure_connected {initial : State} {chunk : ByteArray}
     {out : Output} (h : feedWithFailure initial chunk = .ok out)
     (hc : initial.phase = .connected) : out.state.phase = .connected := by
-  unfold feedWithFailure at h
-  split at h
-  · cases h
-    exact hc
-  · split at h
-    · cases h
-    · exact processRecords_connected h hc
+  obtain ⟨_, _, _, hp⟩ := feedWithFailure_ok h
+  exact processRecords_connected hp hc
 
 theorem feed_plaintext_connected {state : State} {chunk : ByteArray} {out : Output}
     (h : feed state chunk = .ok out) (hne : out.plaintext.isEmpty = false) :
@@ -2252,6 +2321,7 @@ theorem step_plaintext_connected {state : State} {op : Op} {out : Output}
   · rw [sealApplication_plaintext h] at hne; cases hne
   · rw [closeNotify_plaintext h] at hne; cases hne
   · rw [sealFatalAlert_plaintext h] at hne; cases hne
+  · rw [(requestKeyUpdate_ok h).2.2.2.2] at hne; cases hne
 
 theorem step_connected {state : State} {op : Op} {out : Output}
     (h : step state op = .ok out) (hc : state.phase = .connected) :
@@ -2262,6 +2332,8 @@ theorem step_connected {state : State} {op : Op} {out : Output}
   · rw [sealApplication_phase h]; exact hc
   · rw [closeNotify_phase h]; exact hc
   · rw [sealFatalAlert_phase h]; exact hc
+  · obtain ⟨_, _, _, _, _, _, _, _, _, _, _, eq, _⟩ := requestKeyUpdate_epoch h
+    rw [eq]; exact hc
 
 theorem run_connected {ops : List Op} : ∀ {state : State} {out : Output},
     run state ops = .ok out → state.phase = .connected →
@@ -2438,9 +2510,9 @@ theorem acceptKeyUpdate_at_sending_limit {state next : State}
     · cases h
       exact ⟨rfl, rfl, rfl⟩
     · change sendKeyUpdateResponse
-        ({ state with readKeys? := some updatedReadKeys }) = .ok (next, wire) at h
+        ({ state with readKeys? := some updatedReadKeys, peerKeyUpdatePending := false }) = .ok (next, wire) at h
       rw [sendKeyUpdateResponse_at_limit
-        (state := { state with readKeys? := some updatedReadKeys }) hlimit] at h
+        (state := { state with readKeys? := some updatedReadKeys, peerKeyUpdatePending := false }) hlimit] at h
       cases h
       exact ⟨rfl, rfl, rfl⟩
 
@@ -2465,7 +2537,7 @@ theorem acceptKeyUpdate_response_increments {state next : State}
     · cases h
       exact absurd rfl hemitted
     · change sendKeyUpdateResponse
-        ({ state with readKeys? := some updatedReadKeys }) = .ok (next, wire) at h
+        ({ state with readKeys? := some updatedReadKeys, peerKeyUpdatePending := false }) = .ok (next, wire) at h
       unfold sendKeyUpdateResponse at h
       split at h
       · rename_i hbelow
@@ -2599,13 +2671,14 @@ private def replayRecords (state : State) (records : List Record.RawRecord) : Li
     | .ok (next, _, _) => observe state record next ++ replayRecords next rest
 
 private def replayFeed (state : State) (chunk : ByteArray) : List α :=
-  if state.peerClosed then [] else
-  match liftRecord (state.decoder.feed chunk) with
-  | .error _ => []
-  | .ok (decoder, records) => replayRecords observe { state with decoder } records.toList
+  let (decoder, records) := framedPrefix state chunk
+  replayRecords observe { state with decoder } records
+
+variable (localUpdate : State → Bool → List α)
 
 private def replayStep (state : State) : Op → List α
   | .feed chunk => replayFeed observe state chunk
+  | .requestKeyUpdate peer => localUpdate state peer
   | _ => []
 
 private def replayRun (state : State) (ops : List Op) : List α :=
@@ -2614,19 +2687,24 @@ private def replayRun (state : State) (ops : List Op) : List α :=
   | op :: rest =>
     match step state op with
     | .error _ => []
-    | .ok out => replayStep observe state op ++ replayRun out.state rest
+    | .ok out => replayStep observe localUpdate state op ++ replayRun out.state rest
 
 end
 
 def feedInstalls (state : State) (chunk : ByteArray) : List Record.TrafficKeys :=
   replayFeed recordInstalls state chunk
 
+private def proactiveInstalls (state : State) (peer : Bool) : List Record.TrafficKeys :=
+  match requestKeyUpdate state peer with
+  | .ok out => updateInstalls state out.state
+  | .error _ => []
+
 def stepInstalls (state : State) (op : Op) : List Record.TrafficKeys :=
-  replayStep recordInstalls state op
+  replayStep recordInstalls proactiveInstalls state op
 
 /-- Every newly installed write epoch in order, excluding any existing keys. -/
 def runInstalls (state : State) (ops : List Op) : List Record.TrafficKeys :=
-  replayRun recordInstalls state ops
+  replayRun recordInstalls proactiveInstalls state ops
 
 /-- Existing write epoch, if any, followed by each installation during `run`. -/
 def runWriteEpochs (state : State) (ops : List Op) : List Record.TrafficKeys :=
@@ -2639,7 +2717,8 @@ def feedWriteEpochs (state : State) (chunk : ByteArray) : List Record.TrafficKey
 /-- Sending data or alerts never creates another epoch, regardless of how
 many records are sealed. The distinct-key premise is automatic in this case. -/
 theorem runWriteEpochs_no_feed (state : State) {ops : List Op}
-    (h : ∀ chunk, Op.feed chunk ∉ ops) :
+    (h : ∀ chunk, Op.feed chunk ∉ ops)
+    (hu : ∀ peer, Op.requestKeyUpdate peer ∉ ops) :
     runWriteEpochs state ops = state.writeKeys?.toList := by
   suffices runInstalls state ops = [] by simp [runWriteEpochs, this]
   unfold runInstalls
@@ -2648,14 +2727,15 @@ theorem runWriteEpochs_no_feed (state : State) {ops : List Op}
   | cons op rest ih =>
     have tail : ∀ chunk, Op.feed chunk ∉ rest :=
       fun chunk mem => h chunk (.tail _ mem)
-    have head : replayStep recordInstalls state op = [] := by
+    have head : replayStep recordInstalls proactiveInstalls state op = [] := by
       cases op with
       | feed chunk => exact (h chunk (.head _)).elim
+      | requestKeyUpdate peer => exact (hu peer (.head _)).elim
       | send | close | fatalAlert => rfl
     rw [replayRun]
     split
     · rfl
-    · rw [head, ih _ tail]; rfl
+    · rw [head, ih _ tail (fun peer mem => hu peer (.tail _ mem))]; rfl
 
 theorem feedWriteEpochs_eq {state : State} {chunk : ByteArray} {out : Output}
     (h : feed state chunk = .ok out) :
@@ -2677,6 +2757,105 @@ empirical half is `Test/HaclKat.lean`'s RFC 8448 vectors; if the two ever
 disagree, the vectors are right. -/
 
 open TLS13.KeySchedule
+
+/-- Successful server exports have the negotiated RFC 8446 §7.5 derivation
+and satisfy the connection, output, label and context bounds. -/
+theorem exportKeyingMaterial_spec {H : Spec.Hkdf}
+    {state : State} (hi : ImplementsFor state.suite.hash H)
+    {label : String} {length : Nat} {context : Option ByteArray} {out : ByteArray}
+    (h : exportKeyingMaterial state label length context = .ok out) :
+    state.phase = .connected ∧
+    state.closed = false ∧
+    (context.getD ByteArray.empty).size ≤ UInt32.size - 1 ∧
+    TLS13.KeySchedule.validExporterLabel label = true ∧
+    length ≤ TLS13.KeySchedule.maxExporterLength state.suite.hash ∧
+    out.size = length ∧
+    ∃ secret, state.exporterMasterSecret? = some secret ∧
+      secret.size = state.suite.hash.length ∧
+      out = Spec.exporter H secret label.toUTF8
+        (state.suite.hash.digest ByteArray.empty) (state.suite.hash.digest (context.getD ByteArray.empty)) length := by
+  unfold exportKeyingMaterial at h
+  simp only [Bind.bind, Except.bind, Pure.pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at h
+  split at h
+  case isFalse => cases h
+  rename_i hconn
+  split at h
+  case isTrue => cases h
+  rename_i hnotclosed
+  cases hexp : state.exporterMasterSecret? with
+  | none =>
+      rw [hexp] at h
+      simp only [] at h
+      split at h <;> cases h
+  | some secret =>
+      rw [hexp] at h
+      simp only [] at h
+      split at h
+      case isFalse => cases h
+      rename_i hctx
+      split at h
+      case isFalse => cases h
+      rename_i hlbl
+      split at h
+      case isFalse => cases h
+      rename_i hlen
+      split at h
+      · rename_i res hres
+        cases h
+        obtain ⟨hsec, hlbl', _, _, hlen', hout, heq⟩ := exporterFor_spec hi hres
+        have hphase : state.phase = .connected := phase_eq_of_beq hconn
+        have hclosed : state.closed = false := Bool.eq_false_iff.mpr hnotclosed
+        refine ⟨hphase, hclosed, hctx, hlbl', hlen', hout, secret, rfl, hsec, ?_⟩
+        simpa [emptyTranscriptHash] using heq
+      · cases h
+
+/-- A fatal alert clears the stored secret in both plaintext and protected phases. -/
+theorem sealFatalAlert_clears_exporterMasterSecret {state : State} {description : UInt8}
+    {out : Output} (h : sealFatalAlert state description = .ok out) :
+    out.state.exporterMasterSecret? = none := by
+  unfold sealFatalAlert at h
+  simp only [pure_bind] at h
+  split at h
+  · cases h
+  · split at h
+    · obtain ⟨⟨_, _⟩, _, h⟩ := except_bind_ok_inv h
+      cases h
+      rfl
+    · obtain ⟨_, h⟩ := unless_ok h
+      obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+      cases h
+      rfl
+
+private theorem sendKeyUpdateResponse_exporterMasterSecret {state next : State}
+    {wire : ByteArray} (h : sendKeyUpdateResponse state = .ok (next, wire)) :
+    next.exporterMasterSecret? = state.exporterMasterSecret? := by
+  unfold sendKeyUpdateResponse at h
+  split at h
+  · obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+    obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+    obtain ⟨⟨_, _⟩, _, h⟩ := except_bind_ok_inv h
+    obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+    cases h
+    rfl
+  · cases h
+    rfl
+
+/-- Post-handshake `KeyUpdate` leaves the connection's exporter master secret
+unchanged (RFC 8446 §7.2 / §7.5). -/
+theorem acceptKeyUpdate_exporterMasterSecret {state next : State}
+    {message : Handshake.Message} {wire : ByteArray}
+    (h : acceptKeyUpdate state message = .ok (next, wire)) :
+    next.exporterMasterSecret? = state.exporterMasterSecret? := by
+  unfold acceptKeyUpdate at h
+  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+  split at h
+  · cases h; rfl
+  · simp only [] at h
+    split at h
+    · cases h; rfl
+    · rw [sendKeyUpdateResponse_exporterMasterSecret h]
 
 /-- **The Finished MAC is keyed by RFC 8446 §4.4.4's `finished_key`**:
 `HKDF-Expand-Label(BaseKey, "finished", "", Hash.length)` — an *empty* context,
@@ -3182,7 +3361,8 @@ traffic secret rolled forward to `HKDF-Expand-Label(old, "traffic upd", "", Hash
 — a strictly later node of the schedule. -/
 private theorem sendKeyUpdateResponse_epochs {H : CipherSuite → Spec.Hkdf} (hi : ∀ suite, ImplementsFor suite.hash (H suite))
     {state next : State} {wire : ByteArray}
-    (h : sendKeyUpdateResponse state = .ok (next, wire)) :
+    {request : Handshake.KeyUpdateRequest}
+    (h : sendKeyUpdateResponse state request = .ok (next, wire)) :
     SpecEffect H state next wire (updateInstalls state next) := by
   unfold sendKeyUpdateResponse at h
   split at h
@@ -3678,22 +3858,11 @@ theorem feedWithFailure_epochs {H : CipherSuite → Spec.Hkdf} (hi : ∀ suite, 
     {initial : State} {chunk : ByteArray} {out : Output}
     (h : feedWithFailure initial chunk = .ok out) (hinv : initial.WellFormed) :
     SpecEffect H initial out.state out.wireBytes (feedInstalls initial chunk) := by
-  unfold feedWithFailure at h
+  obtain ⟨_, _, decoded, hp⟩ := feedWithFailure_ok h
   unfold feedInstalls replayFeed
-  split at h
-  · rename_i closed
-    rw [ite_eq_left closed]
-    cases h
-    exact SpecEffect.within (Record.WithinEpoch.refl _)
-  · rename_i active
-    rw [ite_eq_right active]
-    split at h
-    · cases h
-    · rename_i decoder records decoded
-      rw [decoded]
-      obtain ⟨emitted, bytes, hw⟩ := processRecords_epochs hi h hinv
-      rw [bytes, ByteArray.empty_append]
-      exact SpecEffect.of_eq hw rfl
+  obtain ⟨emitted, bytes, hw⟩ := processRecords_epochs hi hp hinv
+  rw [decoded, bytes, ByteArray.empty_append]
+  exact SpecEffect.of_eq hw rfl
 
 theorem feed_epochs {H : CipherSuite → Spec.Hkdf} (hi : ∀ suite, ImplementsFor suite.hash (H suite)) {state : State}
     {chunk : ByteArray} {out : Output} (h : feed state chunk = .ok out)
@@ -3717,6 +3886,8 @@ theorem step_epochs {H : CipherSuite → Spec.Hkdf} (hi : ∀ suite, ImplementsF
   · exact sealApplication_epochs h
   · exact closeNotify_epochs h
   · exact sealFatalAlert_epochs h
+  · simp only [stepInstalls, replayStep, proactiveInstalls, h]
+    exact sendKeyUpdateResponse_epochs hi (requestKeyUpdate_ok h).2.2.2.1
 
 /-- **Every epoch a run installs is a strictly later node of the RFC 8446 §7.1 /
 §7.2 key schedule than the one it replaces.** -/

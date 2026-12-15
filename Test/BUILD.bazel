@@ -362,3 +362,24 @@ lean_test(
     deps = ["//HaclStar:haclstar"],
     size = "small",
 )
+
+lean_test(
+    name = "private_key_test",
+    srcs = ["PrivateKeyTest.lean"],
+    deps = ["//Tls:engine"],
+    data = glob(["Fixtures/Certs/*", "Fixtures/ECDSA/*", "Fixtures/RSA/*", "Fixtures/Identity/*.pem"]),
+    size = "small",
+)
+
+lean_test(
+    name = "tls_runtime_test",
+    srcs = ["TlsRuntimeTest.lean"],
+    deps = ["//Tls:engine"],
+    data = glob(["Fixtures/Runtime/*.pem"]) + [
+        "Fixtures/Identity/client-key.der",
+        "Fixtures/Identity/client.pem",
+        "Fixtures/Identity/root.pem",
+        "Fixtures/Identity/server-key.der",
+    ],
+    size = "small",
+)

@@ -21,8 +21,9 @@ abbrev View := State
 def view (state : State) : View :=
   { state with
     decoder := {}, handshakeBuffered := ByteArray.empty,
-    readKeys? := none, writeKeys? := none, sendingKeyUpdates := 0,
-    localClosed := false, peerClosed := false, pendingRequestedTicket := none }
+    readKeys? := none, writeKeys? := none, sendingKeyUpdates := 0, peerKeyUpdatePending := false,
+    localClosed := false, peerClosed := false, pendingRequestedTicket := none,
+    exporterMasterSecret? := none }
 
 private def authenticationCore (state : State) : State :=
   { state with
@@ -453,12 +454,8 @@ private theorem processRecords_history {records : List Record.RawRecord} :
 
 theorem feedWithFailure_history {state : State} {chunk : ByteArray} {out : Output}
     (h : feedWithFailure state chunk = .ok out) : History state out.state := by
-  unfold feedWithFailure at h
-  split at h
-  · cases h; exact .refl _
-  · split at h
-    · cases h
-    · exact (processRecords_history h).prepend_view rfl rfl
+  obtain ⟨_, _, _, hp⟩ := Server.feedWithFailure_ok h
+  exact (processRecords_history hp).prepend_view rfl rfl
 
 theorem feed_history {state : State} {chunk : ByteArray} {out : Output}
     (h : feed state chunk = .ok out) : History state out.state := by
@@ -530,6 +527,11 @@ theorem step_history {state : State} {op : Op} {out : Output}
             obtain ⟨pair, _, hp⟩ := bind_ok hp
             obtain ⟨_, _⟩ := pair
             cases hp; rfl))
+  | requestKeyUpdate peer =>
+      obtain ⟨_, _, _, _, _, _, _, _, _, _, _, eq, _⟩ := requestKeyUpdate_epoch
+        (state := state) (peer := peer) h
+      rw [eq]
+      exact History.single (.unchanged rfl rfl)
   | fatalAlert description => exact History.single (.unchanged (sealFatalAlert_view h).symm
       (by
         unfold step sealFatalAlert at h
@@ -1172,7 +1174,7 @@ private def recordDeliverySources (state : State) (record : Record.RawRecord) :
 /-- Project the pre-open state and ciphertext of each delivered application
 record from the same execution used to collect write epochs. -/
 def runDeliverySources (state : State) (ops : List Op) : List (State × Record.RawRecord) :=
-  replayRun (fun s r _ => recordDeliverySources s r) state ops
+  replayRun (fun s r _ => recordDeliverySources s r) (fun _ _ => []) state ops
 
 /-- The delivery list must match the execution record for record, including
 order and multiplicity. Proofs attached to a delivery cannot affect its identity. -/
@@ -1276,17 +1278,9 @@ private theorem feedWithFailure_deliveries_exact {config : Config} {state : Stat
     ∃ events : List (Delivery config),
       events.map Delivery.source = replayFeed (fun s r _ => recordDeliverySources s r) state chunk ∧
       out.plaintext = deliveryBytes events := by
-  unfold feedWithFailure at h
-  split at h
-  · rename_i closed
-    cases h; exact ⟨[], by simp [replayFeed, closed], rfl⟩
-  · rename_i available
-    split at h
-    · cases h
-    · rename_i decoder records decoded
-      obtain ⟨events, sources, result⟩ := processRecords_deliveries h (history.tail (.unchanged rfl rfl))
-      exact ⟨events, by simpa only [replayFeed, ite_eq_right available, decoded] using sources,
-        by simpa using result⟩
+  obtain ⟨_, _, decoded, hp⟩ := Server.feedWithFailure_ok h
+  obtain ⟨events, sources, result⟩ := processRecords_deliveries hp (history.tail (.unchanged rfl rfl))
+  exact ⟨events, by simpa only [replayFeed, decoded] using sources, by simpa using result⟩
 
 theorem feedWithFailure_deliveries {config : Config} {state : State} {chunk : ByteArray} {out : Output}
     (h : feedWithFailure state chunk = .ok out) (history : History (start config) state) :
@@ -1316,12 +1310,14 @@ theorem feed_deliveries {config : Config} {state : State} {chunk : ByteArray} {o
 private theorem step_deliveries_exact {config : Config} {state : State} {op : Op} {out : Output}
     (h : step state op = .ok out) (history : History (start config) state) :
     ∃ events : List (Delivery config),
-      events.map Delivery.source = replayStep (fun s r _ => recordDeliverySources s r) state op ∧
+      events.map Delivery.source = replayStep (fun s r _ => recordDeliverySources s r) (fun _ _ => []) state op ∧
       out.plaintext = deliveryBytes events := by
   cases op with
   | feed _ => exact feed_deliveries_exact h history
   | send _ => exact ⟨[], rfl, Server.sealApplication_plaintext h⟩
   | close => exact ⟨[], rfl, Server.closeNotify_plaintext h⟩
+  | requestKeyUpdate peer =>
+      exact ⟨[], rfl, (requestKeyUpdate_ok (state := state) (peer := peer) h).2.2.2.2⟩
   | fatalAlert _ => exact ⟨[], rfl, Server.sealFatalAlert_plaintext h⟩
 
 theorem step_deliveries {config : Config} {state : State} {op : Op} {out : Output}

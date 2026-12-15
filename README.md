@@ -3,9 +3,9 @@
 [![CI](https://github.com/pb64-lean/tls13-lean/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/pb64-lean/tls13-lean/actions/workflows/ci.yml)
 [![Assurance](https://github.com/pb64-lean/tls13-lean/actions/workflows/assurance.yml/badge.svg?branch=main)](https://github.com/pb64-lean/tls13-lean/actions/workflows/assurance.yml)
 
-A sans-I/O **TLS 1.3 (RFC 9846)** implementation in **Lean 4** — record layer, handshake codecs, client and server state machines, key schedule, and X.509/PKIX validation — backed by **self-contained C/ASM primitives** and **410 kernel-checked theorems** enforced by three exact Bazel assurance targets (`bazel test //...`).
+A **TLS 1.3 (RFC 9846)** implementation in **Lean 4**. Use `Tls.IO` for authenticated connections over TCP or a custom transport. The underlying sans-I/O client and server state machines are also available directly. Three exact Bazel assurance targets check the executable protocol and its kernel-checked theorems (`bazel test //...`).
 
-> **Own the protocol logic, borrow the primitives.** All TLS state transitions, wire codecs, key-schedule derivations, padding/PSS/DER validation, and X.509 path verification are pure Lean. The `HaclStar` FFI package isolates native code and uses only caller-supplied entropy.
+TLS state transitions, wire codecs, key-schedule derivations, padding/PSS/DER validation, and X.509 path verification are pure Lean. The `HaclStar` FFI package isolates the native primitives and OS entropy source.
 
 The TLS implementation and its cryptographic primitives link no OpenSSL. The Lean runtime (`libleanshared.so`) may transitively link system libraries, including OpenSSL, depending on the Lean distribution.
 
@@ -18,14 +18,14 @@ The TLS implementation and its cryptographic primitives link no OpenSSL. The Lea
 | **Cipher suites** | `TLS_AES_128_GCM_SHA256` (`0x1301`), `TLS_AES_256_GCM_SHA384` (`0x1302`), `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`) |
 | **Key exchange** | `X25519`, `secp256r1` (P-256), `secp384r1` (P-384), `secp521r1` (P-521), post-quantum hybrid `X25519MLKEM768`, client and server `HelloRetryRequest` with SHA-256 or SHA-384 `message_hash` |
 | **Handshake signatures** | `Ed25519`, `ECDSA` (P-256/SHA-256, P-384/SHA-384, P-521/SHA-512), `RSA-PSS` (`rsa_pss_rsae_sha{256,384,512}` and `rsa_pss_pss_sha{256,384,512}`) for signing and verification in both roles |
-| **Extensions & lifecycle** | `server_name` (SNI), `supported_versions`, `supported_groups`, `key_share`, `cookie`, `signature_algorithms`, `ALPN`, GREASE tolerance, `KeyUpdate` (with RFC 9846 `2^48 - 1` send-epoch cap), directional `close_notify` |
-| **Resumption** | Server-side PSK-DHE resumption and `NewSessionTicket` via caller-supplied ticket codec (`Tls.SessionTicket`) |
+| **Extensions & lifecycle** | `server_name` (SNI routing), `supported_versions`, `supported_groups`, `key_share`, `cookie`, `signature_algorithms`, `ALPN`, GREASE tolerance, proactive and peer-initiated `KeyUpdate`, directional `close_notify`, [TLS exporters](https://www.rfc-editor.org/rfc/rfc9846#section-7.5) on both endpoints |
+| **Resumption** | Client and server PSK-DHE, including retries, `NewSessionTicket`, rotating AES-256-GCM ticket keys, and custom server ticket providers |
 | **Client auth & mTLS** | [Multi-key workload identities](docs/workload-identity.md), Finished-gated `VerifiedChain` on both endpoints, and opt-in request-only possession checks |
-| **X.509 & PKIX** | Strict DER and PEM, exact signed bytes, EKU-aware path search, DNS/IP/URI/email name constraints, RFC 9618 policy processing, SAN-only hostname verification and RFC 5929 channel binding |
+| **X.509 & PKIX** | Strict DER and PEM, unencrypted PKCS#8, SEC1 and PKCS#1 private keys, exact signed bytes, EKU-aware path search, DNS/IP/URI/email name constraints, RFC 9618 policy processing, SAN-only hostname verification and RFC 5929 channel binding |
 
 RSA signing and signature verification default to **2048–8192 bits**. Where available, `allowWeakRSA := true` relaxes only the minimum for legacy compatibility. The strict X.509 verifier and the client's server CertificateVerify check retain the minimum.
 
-**Out of scope:** 0-RTT early data, client-side PSK resumption, post-handshake client authentication, server-side TLS exporters (the client has the RFC 8446 §7.5 exporter, `Tls.Client.exportKeyingMaterial`), CRL/OCSP revocation, and TLS 1.2 protocol state machines (though `HaclStar.ECDSA.signHandshakeDigest` / `verifyHandshakeDigest` expose bounded SHA-1/SHA-2 digest primitives for downstream TLS 1.2 callers).
+The library omits 0-RTT early data, post-handshake client authentication, CRL/OCSP revocation, and TLS 1.2 protocol state machines (though `HaclStar.ECDSA.signHandshakeDigest` / `verifyHandshakeDigest` expose bounded SHA-1/SHA-2 digest primitives for downstream TLS 1.2 callers).
 
 *(RFC 9846 obsoletes RFC 8446; compatibility identifiers such as `rfc8446` and `masterSecret` remain where they name unchanged wire labels or RFC 8448 vectors.)*
 
@@ -36,11 +36,11 @@ RSA signing and signature verification default to **2048–8192 bits**. Where av
 Bazel 8.5 (`.bazelversion`) is the authoritative build and links the native C/ASM primitives using the Lean 4.35.0 toolchain from `pb64-lean/rules_lean`.
 
 ```sh
-# Run all 33 hermetic test suites + all 3 exact proof-assurance audits
-bazel test //...
+# Run the hermetic tests and all three exact assurance audits
+bazel test //... --lockfile_mode=error
 
 # Exercise the portable scalar fallbacks (BearSSL AES-GCM + scalar SHA-256) on x86_64
-bazel test --define tls13_force_scalar=true //HaclStar:haclstar_assurance //Test:aes_gcm_test //Test:hacl_kat_test //Test:tls_cipher_suite_test //Test:tls_handshake_test
+bazel test //... --lockfile_mode=error --define tls13_force_scalar=true
 
 # Run the two live loopback gates explicitly
 bazel test //Test:client_openssl_interop_test --test_output=all
@@ -82,7 +82,7 @@ The [build script](scripts/build_lake_native.sh) verifies the same four SHA-256 
 
 To share downloads or build offline, set `TLS13_LAKE_ARCHIVE_CACHE` to a directory containing the archives. Lake looks there first, then in `.lake/build/third_party/archives`. It accepts the URL basename or the archive's top-level directory name plus `.tar.gz`. Missing files download to the configured cache or the local directory by default. A hash mismatch stops the build.
 
-Lake uses the host toolchain. **Bazel remains authoritative for hermetic builds and the three [exact assurance audits](#exact-assurance-audits)** covering 410 theorems.
+Lake uses the host toolchain. **Bazel remains authoritative for hermetic builds and the three [exact assurance audits](#exact-assurance-audits)**.
 
 ## Live TLS interoperability
 
@@ -130,12 +130,12 @@ On pushes to `main`, manual runs and the weekly schedule, [CI](.github/workflows
        ▼  third_party/*/*.BUILD  (pinned http_archive, sha256-verified, zero OpenSSL)
 //HaclStar:hacl_shim               HaclStar/shim/*.{c,h} (-std=gnu11 -Wall -Wextra -Werror)
        │
-       ▼  @[extern] boundary       (33 pinned externs, all in HaclStar)
+       ▼  @[extern] boundary       (35 pinned externs, all in HaclStar)
 //HaclStar:haclstar                Lean bindings + guard theorems
        │
-       ▼  100% pure Lean
+       ▼  Lean
 //TLS13:tls13                      Key schedule (Spec + Refinement), strict DER/PEM, X.509, PeerURI/IP/Policies
-//Tls:engine                       Record layer, handshake codecs, Client & Server engines, PeerTrust
+//Tls:engine                       Record layer, handshake codecs, Client & Server engines, PeerTrust, Tls.IO
 //Tls:tls                          Engine and protocol laws
 //Tls:authentication               Authentication proofs audited by //Tls:tls_assurance
 ```
@@ -158,25 +158,93 @@ The native code targets **Linux and macOS on both `x86_64` and `arm64`**. The sh
 
 | Directory | Contents |
 | --- | --- |
-| `HaclStar/` | 16 Lean modules (`Aead`, `AesGcm`, `ConstantTime`, `Curve25519`, `ECDH`, `ECDSA`, `Hex`, `Hkdf`, `Hmac`, `MLKEM768`, `Model`, `P256`, `Pbkdf2`, `RSA`, `Sha256`, `Signature`) and `shim/` (C adapters and headers) |
-| `TLS13/` | RFC 8446 §7.1 / §7.5 key schedule (`KeySchedule`, `Spec`, `Refinement`) and X.509 stack (`DER`, `PEM`, `Time`, `OID`, `Certificate`, `Chain`, `Hostname`, `NameConstraints`, `RSA`, `Signature`, `ChannelBinding`, `PeerIP`, `PeerURI`, `PeerNames`, `PeerPolicies`, `PeerQuote`, `PeerUnicode`) |
-| `Tls/` | Record layer (`Record`), cipher suites (`CipherSuite`), signing (`Signing`), hybrid PQ (`Hybrid`), session tickets (`SessionTicket`), handshake codecs (`Handshake`), `Client` and `Server` engines, `Identity`, `PeerCertificate`, `PeerTrust`, and `Authentication/` proofs |
-| `Test/` | 33 hermetic test suites, fixtures (`Test/Fixtures/`), native smoke test, and client and server loopback harnesses |
+| `HaclStar/` | 17 Lean modules (`Aead`, `AesGcm`, `ConstantTime`, `Curve25519`, `ECDH`, `ECDSA`, `Hex`, `Hkdf`, `Hmac`, `MLKEM768`, `Model`, `P256`, `Pbkdf2`, `RSA`, `Random`, `Sha256`, `Signature`) and `shim/` (C adapters and headers) |
+| `TLS13/` | RFC 8446 §7.1 / §7.5 key schedule (`KeySchedule`, `Spec`, `Refinement`) and X.509 stack (`DER`, `PEM`, `PrivateKey`, `Time`, `OID`, `Certificate`, `Chain`, `Hostname`, `NameConstraints`, `RSA`, `Signature`, `ChannelBinding`, `PeerIP`, `PeerURI`, `PeerNames`, `PeerPolicies`, `PeerQuote`, `PeerUnicode`) |
+| `Tls/` | Record layer (`Record`), cipher suites (`CipherSuite`), signing (`Signing`), hybrid PQ (`Hybrid`), session tickets (`SessionTicket`), handshake codecs (`Handshake`), `Client` and `Server` engines, `Runtime` (`Tls.IO`), `Identity`, `PeerCertificate`, `PeerTrust`, and `Authentication/` proofs |
+| `Test/` | Hermetic test suites, fixtures (`Test/Fixtures/`), native smoke test, and client and server loopback harnesses |
 | `third_party/` | Bazel overlays (`hacl`, `bearssl`, `fiat_crypto`, `mlkem_native`) and Vale SHA-NI dispatch patch |
 | `docs/` | [docs/workload-identity.md](docs/workload-identity.md); see also [AUTHENTICATION.md](AUTHENTICATION.md) |
 
 ---
 
+## Authenticated connections
+
+Import `Tls.Runtime` and give each connection exclusive use of its transport.
+For example, this client uses a connected socket and the caller's current
+certificate validation policy.
+
+```lean
+import Tls.Runtime
+
+def sendRequest (socket : Std.Async.TCP.Socket.Client)
+    (policy : Tls.Client.PeerAuthPolicy) (request : ByteArray) : IO (Option ByteArray) := do
+  let transport ← Tls.IO.Transport.ofTCP socket
+  let conn ← Tls.IO.connect transport policy
+  conn.write request
+  let firstChunk ← conn.read
+  conn.close
+  return firstChunk
+```
+
+`read` returns up to 16,384 bytes by default. Repeat it to read a complete
+application message. Only the peer's `close_notify` yields `none`. An earlier
+transport EOF raises `unexpectedEOF`. `close` sends `close_notify` and shuts down
+the write side. Reads and writes can block independently. All writers share
+one ordered queue for application records and protocol replies. A failed
+write or fatal protocol error invalidates every alias and closes the transport.
+Custom transports must send the entire buffer or throw. Implement
+`shutdownWrite` for graceful half-close and `close` to abort both directions,
+wake any blocked receive and prevent later receives from blocking.
+
+For servers, `Tls.IO.accept transport resolveConfig` calls the resolver with
+the first parsed ClientHello. Use `hello.serverName` and `hello.alpnProtocols`
+to select an identity and policy in `Tls.IO.ServerAcceptConfig`. These are
+unauthenticated routing hints. The pure equivalent, `Tls.Server.peekClientHello`,
+returns `none` for incomplete input. Retain the original bytes, append new
+input, and feed the full buffer once to the selected server.
+
+Both handles expose `verifiedPeerChain?`, `alpnSelected`, `resumed`,
+`exportKeyingMaterial` and `requestKeyUpdate`. After `requestKeyUpdate true`,
+wait for a peer KeyUpdate before requesting another peer update. Local-only
+rotations remain available. The runtime rotates application
+keys before writes within 1,024 records of the suite limit. Use
+`rekeyThreshold` to rotate earlier. The record layer enforces a hard limit of
+2^24 records per AES-GCM key and 2^64 − 1 per ChaCha20-Poly1305 key
+([RFC 9846 §5.5](https://www.rfc-editor.org/rfc/rfc9846#section-5.5)).
+
+### Resumption and key rotation
+
+Set `ServerAcceptConfig.ticketKeys?` to a `Tls.SessionTicket.KeyRing` with a
+distinct four-byte ID and a fresh 32-byte secret per key. The first key
+issues tickets. Keep old keys in the array while accepting outstanding tickets.
+Use separate rings for unrelated virtual hosts and authentication policies.
+The built-in codec checks both the latest issue time and the original
+creation time. Renewals retain the original seven-day expiry. The default
+maximum future clock skew is 60 seconds. Servers using `clientAuth` perform
+a fresh certificate handshake.
+
+On the client, call `conn.exportResumptionTickets` after processing server
+records. The runtime retains up to eight recent tickets. Store these PSKs in
+a protected cache scoped to the same server and trust policy. Pass one as
+`ClientOptions.resumptionTicket` on a new connection. Before offering the
+ticket, the client checks the cached leaf against the authenticated hostname
+and any SNI it sends. It rechecks the original certificate chain under the
+current policy on resumption.
+If the ticket expires or the server declines it, the client can complete
+a full handshake.
+
 ## Sans-I/O Design & Caller Obligations
 
-`Tls.Client` and `Tls.Server` perform no network I/O, read no system clock, and draw no entropy:
+`Tls.Client` and `Tls.Server` leave network I/O, clock access, entropy and connection ownership to the caller.
 
-- **Single-threaded state:** Lean values are freely duplicable; the caller must thread each connection `State` linearly and never reuse an earlier state snapshot across two writes (which would reuse AEAD nonces).
-- **Fresh per-connection entropy:** `Config` takes caller-supplied randoms, ephemeral scalars, ML-KEM seeds/coins, ECDSA nonces, and RSA blinding factors. Callers must draw fresh, independent entropy for each connection and signature from an OS CSPRNG such as `getrandom`, `arc4random_buf`, or `/dev/urandom`. Lean’s `IO.getRandomBytes` is not guaranteed to be cryptographically secure.
+- Thread each connection `State` linearly. Reusing an earlier state for two writes can reuse AEAD nonces. Check `TrafficKeys.shouldRekey` before writing and use `requestKeyUpdate` to rotate keys.
+- Draw fresh handshake randoms, ephemeral keys, ML-KEM seeds or coins and RSA signing inputs using `HaclStar.Random`. It uses Linux `getrandom` or macOS `arc4random_buf` and rejects requests above 1 MiB. ECDSA defaults to [RFC 6979](https://www.rfc-editor.org/rfc/rfc6979#section-3.2).
 - **Close immediately on a peer fatal alert** without sending a reply or flushing pending application writes ([RFC 9846 §6.2](https://www.rfc-editor.org/rfc/rfc9846.html#section-6.2)).
-- **For local errors** reported by `Tls.Client.feedWithFailure` that call for a fatal alert, send the committed records in `Failure.wireBytes` before the alert sealed from `Failure.state`. The alert is plaintext before ServerHello and uses the current write keys afterward. Close immediately after sending it. In both fatal cases, discard the connection state and all prior aliases.
-- **Explicit time, trust, and tickets:** Certificate validity takes an explicit `now` timestamp, trust anchors are supplied pre-parsed, and `Tls.SessionTicket` delegates ticket encryption/sealing to a caller-supplied codec.
-- **The client processes complete records in order** before reporting a later framing error and ignores bytes after `close_notify`, even in the same chunk. The server uses `Record.Decoder.feed` to frame the entire chunk, so a malformed header following `close_notify` in that chunk can still fail framing.
+- **For local errors** reported by `Tls.Client.feedWithFailure` or `Tls.Server.feedWithFailure` that call for a fatal alert, send the committed records in `Failure.wireBytes` before the alert sealed from `Failure.state`. The alert is plaintext before ServerHello and uses the current write keys afterward. Close immediately after sending it. In both fatal cases, discard the connection state and all prior aliases.
+- Supply the certificate validation time in Unix seconds and pre-parsed trust anchors. For tickets, use Unix nanoseconds. Give each connection a unique 12-byte AES-GCM nonce and four fresh age-mask bytes for `SessionTicket.authenticatedConfig`, or provide your own authenticated codec.
+- Before feeding a potential HelloRetryRequest, update the client clock with `state.withTicketTime nowNanos`. While waiting for the second ClientHello, rebuild the server's `SessionTicket.authenticatedConfig` with the current time, the same key snapshot, and the connection's still-unused nonce and age mask. Both callbacks capture the time. The IO runtime handles both updates automatically.
+- Call `Client.exportResumptionTickets state nowNanos` when each batch of tickets arrives. Drain `state.receivedTickets` after caching to preserve receipt times. Supply `Client.Config.resumptionTicket` and `nowNanos` on reuse. Set `requestTickets := false` to omit PSK modes when connecting without a ticket.
+- Both engines process complete records in wire order before reporting a later framing error. They ignore bytes after `close_notify`, even in the same chunk.
 
 Used in sibling repositories including `lean-object-store`, `pg-lean`, `grpc-lean`, `http2-lean`, and `ws-lean`.
 
@@ -203,8 +271,9 @@ leaves the verified path absent. Use `state.unverifiedPeerPresentation` to
 access request-only data.
 
 Use `Tls.Identity.create` for an Ed25519 seed or `Tls.Identity.createWithKey`
-for any supported `Tls.Signing.Key`. Each ECDSA or RSA handshake needs fresh
-signing inputs in `clientSigningEntropy` or server `signingEntropy`.
+for any supported `Tls.Signing.Key`. Use `TLS13.X509.PrivateKey.decodePEM` and
+`key.toSigningKey` to load an unencrypted key. RSA handshakes need fresh
+salt and blinding in `clientSigningEntropy` or server `signingEntropy`.
 See [workload identity](docs/workload-identity.md) for key checks, entropy
 requirements, rotation and the difference between presentation and trust.
 
@@ -233,29 +302,32 @@ Two distinct layers are machine-checked, and their boundary is enforced mechanic
 
 `bazel test //...` runs three `lean_assurance_test` targets that inspect the compiled Lean environment with `policy_mode = "exact"` (see [assurance.bzl](assurance.bzl)).
 
-| Target | Principal Theorems | `@[extern]` Decls | Opaques | Scope |
-| --- | ---: | ---: | ---: | --- |
-| `//HaclStar:haclstar_assurance` | 33 | 33 | 32 | Pins every FFI symbol, `HaclStar.Model.native_corresponds`, input/output guard theorems, and exact native target inventory |
-| `//TLS13:tls13_assurance` | 64 | 0 | 0 | Key schedule & exporter refinement, DER canonicity, X.509 chain/hostname/RSA/P-224, `PeerPolicies`, `PeerURI`, `PeerIP` |
-| `//Tls:tls_assurance` | 313 | 0 | 0 | Record layer, cipher suites, signing, KEX/hybrid, session tickets, client certs, `PeerTrust`, state machines, exporter, authentication |
+| Target | Scope |
+| --- | --- |
+| [`//HaclStar:haclstar_assurance`](HaclStar/BUILD.bazel) | Pins 35 FFI symbols, 34 opaque constants, `HaclStar.Model.native_corresponds`, input/output guards and exact native targets |
+| [`//TLS13:tls13_assurance`](TLS13/BUILD.bazel) | Key schedule and exporter refinement, DER canonicity, X.509 chain, hostname, RSA, P-224 and peer policy |
+| [`//Tls:tls_assurance`](Tls/BUILD.bazel) | Records, suites, signing, key exchange, tickets, PKIX, state machines, both exporters, authentication and the runtime shell |
+
+The build files enumerate all principal theorems. The two protocol audits
+use [exact statement pins](assurance_types.bzl).
 
 Every audited constant closes over **at most** the three standard Lean axioms (`propext`, `Classical.choice`, `Quot.sound`) — no `sorryAx`, no `native_decide`, no `bv_decide`/LRAT axioms, and **zero production `@[extern]` declarations outside `HaclStar`**.
 
 ### Trusted Computing Base
 
-Beyond the Lean protocol proofs themselves, the TCB consists of: `HaclStar/shim/*.{c,h}`, the four pinned C/ASM archives (`@hacl`, `@bearssl`, `@fiat_crypto`, `@mlkem_native`), the Lean 4.35.0 compiler/runtime (including GMP `Nat` used for public-operand RSA verification), and the Bazel/Nix toolchain pins. Secret-bearing Lean structures omit `Repr` and drop handshake secrets on completion, but Lean heap allocations are not zeroized.
+The trusted computing base includes the OS randomness source, `HaclStar/shim/*.{c,h}`, the four pinned C/ASM archives (`@hacl`, `@bearssl`, `@fiat_crypto`, `@mlkem_native`), the Lean 4.35.0 compiler/runtime (including GMP `Nat` used for public-operand RSA verification), and the Bazel/Nix toolchain pins. Secret-bearing Lean structures omit `Repr` and drop handshake secrets on completion, but Lean heap allocations are not zeroized.
 
 ---
 
 ## Test Suite
 
-`bazel test //...` runs **36 hermetic, offline targets** (33 test binaries + 3 exact assurance audits):
+`bazel test //...` runs the following hermetic tests and exact audits.
 
 | Group | Targets |
 | --- | --- |
 | **Native crypto KATs & edge cases** | `hacl_kat_test`, `aes_gcm_test` (Vale + BearSSL), `rsa_test` (raw & CRT, blinding, faults), `nist_ec_test` (P-224/256/384/521 ECDSA & ECDH), `mlkem768_test` (FIPS 203 ACVP + implicit rejection), `pbkdf2_test`, `tls_ecdh_primitive_test`, `tls_mlkem_primitive_test` (100 Go vectors), `tls_p224_primitive_test` |
-| **TLS 1.3 protocol & engines** | `tls_record_test`, `tls_client_test`, `tls_handshake_test`, `tls_cipher_suite_test`, `tls_signing_test`, `tls_rsa_test`, `tls_ecdsa_test`, `tls_p224_test`, `tls_key_exchange_test`, `tls_session_test`, `tls_peer_certificate_test`, `tls_server_interop_test`, `workload_identity_test`, `exporter_test` (RFC 8446 §7.5 against OpenSSL) |
-| **X.509 & PKIX** | `x509_der_test`, `x509_certificate_test`, `x509_chain_test`, `x509_signature_test`, `x509_hostname_test`, `x509_channel_binding_test`, `peer_ip_test`, `peer_uri_test` (2,946 Go vectors), `peer_trust_test`, `peer_policies_test` |
+| **TLS 1.3 protocol & engines** | `tls_record_test`, `tls_client_test`, `tls_handshake_test`, `tls_cipher_suite_test`, `tls_signing_test`, `tls_rsa_test`, `tls_ecdsa_test` (RFC 6979 and OS samplers), `tls_runtime_test`, `tls_p224_test`, `tls_key_exchange_test`, `tls_session_test`, `tls_peer_certificate_test`, `tls_server_interop_test`, `workload_identity_test`, `exporter_test` (RFC 8446 §7.5 against OpenSSL) |
+| **X.509 & PKIX** | `private_key_test`, `x509_der_test`, `x509_certificate_test`, `x509_chain_test`, `x509_signature_test`, `x509_hostname_test`, `x509_channel_binding_test`, `peer_ip_test`, `peer_uri_test` (2,946 Go vectors), `peer_trust_test`, `peer_policies_test` |
 | **Assurance audits** | `//HaclStar:haclstar_assurance`, `//TLS13:tls13_assurance`, `//Tls:tls_assurance` |
 
 ---

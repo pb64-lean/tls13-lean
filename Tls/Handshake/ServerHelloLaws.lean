@@ -38,13 +38,14 @@ private theorem parseServerKeyShare_checked {g : NamedGroup} {k : ByteArray}
 
 /-- An accepted ServerHello contains precisely the group and public share
 written by its encoder. Successful parsing supplies all validation checks. -/
-theorem encodeServerHello_parsed_fields {random legacySessionIdEcho : ByteArray}
+private theorem encodeServerHello_parsed_details {random legacySessionIdEcho : ByteArray}
     {group : NamedGroup} {keyExchange : ByteArray} {cipherSuite : UInt16}
     {msg : Message} {hello : ServerHello}
     (h : encodeServerHello random legacySessionIdEcho group keyExchange cipherSuite = .ok msg)
     (parsed : parseServerHello msg = .ok hello) :
     hello.selectedGroup = group ∧ hello.keyExchange = keyExchange ∧
-      hello.cipherSuite = cipherSuite := by
+      hello.cipherSuite = cipherSuite ∧
+      hello.extensions.any (·.extensionType == preSharedKeyExtension) = false := by
   unfold encodeServerHello at h
   obtain ⟨hc32, h⟩ | ⟨hc32, h⟩ := ite_ok_cases h
   case inr => obtain ⟨_, hu, _⟩ := bind_ok_ex h
@@ -217,7 +218,27 @@ theorem encodeServerHello_parsed_fields {random legacySessionIdEcho : ByteArray}
     cases checkedValue
     simp only [checked] at parsed
     cases parsed
-    exact ⟨rfl, rfl, rfl⟩
+    refine ⟨rfl, rfl, rfl, ?_⟩
+    simp [preSharedKeyExtension, supportedVersionsExtension, keyShareExtension]
+
+theorem encodeServerHello_parsed_fields {random legacySessionIdEcho : ByteArray}
+    {group : NamedGroup} {keyExchange : ByteArray} {cipherSuite : UInt16}
+    {msg : Message} {hello : ServerHello}
+    (h : encodeServerHello random legacySessionIdEcho group keyExchange cipherSuite = .ok msg)
+    (parsed : parseServerHello msg = .ok hello) :
+    hello.selectedGroup = group ∧ hello.keyExchange = keyExchange ∧
+      hello.cipherSuite = cipherSuite :=
+  let fields := encodeServerHello_parsed_details h parsed
+  ⟨fields.1, fields.2.1, fields.2.2.1⟩
+
+/-- A certificate-bearing server flight cannot signal selection of a PSK. -/
+theorem encodeServerHello_parsed_noPSK {random legacySessionIdEcho : ByteArray}
+    {group : NamedGroup} {keyExchange : ByteArray} {cipherSuite : UInt16}
+    {msg : Message} {hello : ServerHello}
+    (h : encodeServerHello random legacySessionIdEcho group keyExchange cipherSuite = .ok msg)
+    (parsed : parseServerHello msg = .ok hello) :
+    hello.extensions.any (·.extensionType == preSharedKeyExtension) = false :=
+  (encodeServerHello_parsed_details h parsed).2.2.2
 
 theorem encodeServerHello_parsed_keyShare {random legacySessionIdEcho : ByteArray}
     {group : NamedGroup} {keyExchange : ByteArray} {cipherSuite : UInt16}

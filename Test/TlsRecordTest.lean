@@ -49,7 +49,25 @@ private def authenticatedRecord (contentType : Record.ContentType)
     fragment := Record.sealedCiphertext keys contentType fragment paddingLength nonce
   }
 
+private def usageLimits : IO Unit := do
+  for suite in CipherSuite.all do
+    let limit := Record.maxRecordsPerKey suite
+    check "incorrect suite limit" (limit == if suite == .chacha20Poly1305Sha256 then 2^64-1 else 2^24)
+    let initial ← unwrap "traffic keys" (Record.deriveTrafficKeys (repeated suite.hash.length 17) suite)
+    check "premature rekey" (!({initial with seq := (limit - 1025).toUInt64}).shouldRekey)
+    check "missing soft rekey" ({initial with seq := (limit - 1024).toUInt64}).shouldRekey
+    let last := {initial with seq := (limit - 1).toUInt64}
+    let (endKeys, wire) ← unwrap "last permitted record" (Record.seal last .applicationData .empty)
+    let (_, records) ← unwrap "last record frame" (({} : Record.Decoder).feed wire)
+    let some record := records[0]? | throw (IO.userError "record missing")
+    let (readEnd, _) ← unwrap "last permitted open" (Record.open last record)
+    check "incorrect final sequence" (endKeys.seq.toNat == limit && readEnd.seq.toNat == limit)
+    match Record.seal endKeys .applicationData .empty, Record.open readEnd record with
+    | .error .sequenceExhausted, .error .sequenceExhausted => pure ()
+    | _, _ => throw (IO.userError "suite record limit not enforced")
+
 def main : IO Unit := do
+  usageLimits
   check "TLSInnerPlaintext maximum is not 2^14 + 1"
     (Record.maxInnerPlaintextLength == (1 <<< 14) + 1)
 

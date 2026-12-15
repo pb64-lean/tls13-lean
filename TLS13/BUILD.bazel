@@ -42,6 +42,7 @@ lean_library(
         "X509/PeerQuote.lean",
         "X509/PeerUnicode.lean",
         "X509/PeerPolicies.lean",
+        "X509/PrivateKey.lean",
         "X509/RSA.lean",
         "X509/Signature.lean",
         "X509/Time.lean",

@@ -125,67 +125,91 @@ theorem sign_ed25519 {key content signature : ByteArray} {scheme : Scheme}
   cases success
   exact ⟨rfl, by simpa using width⟩
 
+/-- Every ECDSA success identifies the exact nonce source, independent
+signature hash and checked native result consumed by the DER publisher. -/
+theorem sign_ecdsa {curve : HaclStar.ECDSA.Curve} {key content signature : ByteArray}
+    {entropy : Entropy} (success : signECDSA curve key content entropy = .ok signature) :
+    ∃ nonce raw,
+      entropy.nonce.orElse (fun _ => rfc6979Nonce curve key (curve.signingHash.digest content)) = some nonce ∧
+      HaclStar.ECDSA.validScalar curve nonce = true ∧
+      (curve.signingHash.digest content).size = curve.signingHash.length ∧
+      (if curve = .p256 then
+        validNonce nonce = true ∧ HaclStar.Signature.ecdsaP256Sha256Sign key content nonce = some raw
+      else HaclStar.ECDSA.signDigest curve key (curve.signingHash.digest content) nonce = some raw) ∧
+      encodeECDSASignature curve raw = .ok signature := by
+  unfold signECDSA at success
+  simp only [pure_bind] at success
+  obtain ⟨width, success⟩ := guard_ok success
+  by_cases p256 : curve = .p256
+  · simp only [ite_eq_left p256] at success ⊢
+    cases selected : entropy.nonce.orElse (fun _ => rfc6979Nonce curve key (curve.signingHash.digest content)) with
+    | none => simp only [selected] at success; cases success
+    | some nonce =>
+      simp only [selected] at success
+      obtain ⟨valid, success⟩ := guard_ok success
+      obtain ⟨scalar, checked⟩ := Bool.and_eq_true_iff.mp valid
+      cases called : HaclStar.Signature.ecdsaP256Sha256Sign key content nonce with
+      | none => simp only [called] at success; cases success
+      | some raw =>
+        simp only [called, bind_pure] at success
+        exact ⟨nonce, raw, rfl, scalar, by simpa using width, ⟨checked, called⟩, success⟩
+  · simp only [ite_eq_right p256] at success ⊢
+    cases source : entropy.nonce with
+    | some nonce =>
+      simp only [source] at success
+      obtain ⟨valid, success⟩ := guard_ok success
+      cases called : HaclStar.ECDSA.signDigest curve key (curve.signingHash.digest content) nonce with
+      | none => simp only [called] at success; cases success
+      | some raw =>
+        simp only [called] at success
+        exact ⟨nonce, raw, rfl, valid, by simpa using width, called, success⟩
+    | none =>
+      cases selected : rfc6979Sign curve key (curve.signingHash.digest content) with
+      | none => simp only [source, selected] at success; cases success
+      | some signed =>
+        simp only [source, selected] at success
+        have called := signed.signed
+        rw [ite_eq_right p256] at called
+        have valid := (HaclStar.ECDSA.signDigest_source called).2.2.1
+        exact ⟨signed.nonce, signed.raw, by simp [rfc6979Nonce, selected], valid,
+          by simpa using width, called, success⟩
+
 /-- A successful P-256 call identifies the actual nonce and native r||s,
 and the strict DER publication step that consumed that exact native result. -/
 theorem sign_p256 {key content signature : ByteArray} {scheme : Scheme}
     {entropy : Entropy} {allowWeakRSA : Bool}
     (success : sign (.p256 key) scheme content entropy allowWeakRSA = .ok signature) :
-    ∃ scalar raw, entropy.nonce = some scalar ∧ validNonce scalar = true ∧
+    ∃ scalar raw,
+      entropy.nonce.orElse (fun _ => rfc6979Nonce .p256 key (HaclStar.sha256 content)) = some scalar ∧
+      validNonce scalar = true ∧
       HaclStar.Signature.ecdsaP256Sha256Sign key content scalar = some raw ∧
       encodeP256Signature raw = .ok signature := by
-  have success := sign_raw success
-  unfold signRaw at success
-  simp only [pure_bind] at success
-  cases selected : entropy.nonce with
-  | none => simp only [selected] at success; cases success
-  | some scalar =>
-    simp only [selected] at success
-    obtain ⟨valid, success⟩ := guard_ok success
-    cases called : HaclStar.Signature.ecdsaP256Sha256Sign key content scalar with
-    | none => simp only [called] at success; cases success
-    | some raw =>
-      simp only [called] at success
-      exact ⟨scalar, raw, rfl, valid, called, success⟩
-
-/-- The larger-curve helper identifies the independent signature hash, exact
-nonce and checked raw native result consumed by the common DER publisher. -/
-theorem sign_ecdsa {curve : HaclStar.ECDSA.Curve} {key content signature : ByteArray}
-    {entropy : Entropy} (success : signECDSA curve key content entropy = .ok signature) :
-    ∃ nonce raw, entropy.nonce = some nonce ∧ HaclStar.ECDSA.validScalar curve nonce = true ∧
-      (curve.signingHash.digest content).size = curve.signingHash.length ∧
-      HaclStar.ECDSA.signDigest curve key (curve.signingHash.digest content) nonce = some raw ∧
-      encodeECDSASignature curve raw = .ok signature := by
-  unfold signECDSA at success
-  simp only [pure_bind] at success
-  cases selected : entropy.nonce with
-  | none => simp only [selected] at success; cases success
-  | some nonce =>
-    simp only [selected] at success
-    obtain ⟨valid, success⟩ := guard_ok success
-    obtain ⟨width, success⟩ := guard_ok success
-    cases called : HaclStar.ECDSA.signDigest curve key (curve.signingHash.digest content) nonce with
-    | none => simp only [called] at success; cases success
-    | some raw =>
-      simp only [called] at success
-      exact ⟨nonce, raw, rfl, valid, by simpa using width, called, success⟩
+  obtain ⟨nonce, raw, captured, _, _, called, encoded⟩ :=
+    sign_ecdsa (curve := .p256) (key := key) (content := content) (entropy := entropy) (sign_raw success)
+  rw [ite_eq_left rfl] at called
+  exact ⟨nonce, raw, captured, called.1, called.2, encoded⟩
 
 theorem sign_p384 {key content signature : ByteArray} {scheme : Scheme}
     {entropy : Entropy} {allowWeakRSA : Bool}
     (success : sign (.p384 key) scheme content entropy allowWeakRSA = .ok signature) :
-    ∃ nonce raw, entropy.nonce = some nonce ∧ HaclStar.ECDSA.validScalar .p384 nonce = true ∧
+    ∃ nonce raw,
+      entropy.nonce.orElse (fun _ => rfc6979Nonce .p384 key (HaclStar.sha384 content)) = some nonce ∧
+      HaclStar.ECDSA.validScalar .p384 nonce = true ∧
       (HaclStar.ECDSA.Hash.sha384.digest content).size = 48 ∧
       HaclStar.ECDSA.signDigest .p384 key (HaclStar.ECDSA.Hash.sha384.digest content) nonce = some raw ∧
       encodeECDSASignature .p384 raw = .ok signature :=
-  sign_ecdsa (sign_raw success)
+  sign_ecdsa (curve := .p384) (key := key) (content := content) (entropy := entropy) (sign_raw success)
 
 theorem sign_p521 {key content signature : ByteArray} {scheme : Scheme}
     {entropy : Entropy} {allowWeakRSA : Bool}
     (success : sign (.p521 key) scheme content entropy allowWeakRSA = .ok signature) :
-    ∃ nonce raw, entropy.nonce = some nonce ∧ HaclStar.ECDSA.validScalar .p521 nonce = true ∧
+    ∃ nonce raw,
+      entropy.nonce.orElse (fun _ => rfc6979Nonce .p521 key (HaclStar.sha512 content)) = some nonce ∧
+      HaclStar.ECDSA.validScalar .p521 nonce = true ∧
       (HaclStar.ECDSA.Hash.sha512.digest content).size = 64 ∧
       HaclStar.ECDSA.signDigest .p521 key (HaclStar.ECDSA.Hash.sha512.digest content) nonce = some raw ∧
       encodeECDSASignature .p521 raw = .ok signature :=
-  sign_ecdsa (sign_raw success)
+  sign_ecdsa (curve := .p521) (key := key) (content := content) (entropy := entropy) (sign_raw success)
 
 theorem sign_bound {key : Key} {scheme : Scheme} {content signature : ByteArray}
     {entropy : Entropy} {allowWeakRSA : Bool}
@@ -289,6 +313,7 @@ theorem sign_rsa {key : HaclStar.RSA.Key} {scheme : Scheme} {content signature :
   | none => simp only [hashSelected] at success; cases success
   | some hash =>
     simp only [hashSelected] at success
+    obtain ⟨_, success⟩ := guard_ok success
     cases poolSelected : entropy.nonce with
     | none => simp only [poolSelected] at success; cases success
     | some pool =>

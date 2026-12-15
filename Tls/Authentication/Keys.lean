@@ -184,10 +184,11 @@ theorem client_hello_shared {before next : Client.State} {message : Handshake.Me
     (accepted : Client.acceptServerHello before message = .ok next) :
     ∃ hello shared,
       Handshake.parseServerHello message = .ok hello ∧ ClientExchange before hello shared ∧
-      next.handshakeSecret? = some ((handshakeDerivation shared next.suite).value .native) ∧
-      next.clientHandshakeTrafficSecret? = some (((handshakeDerivation shared next.suite).label
+      next.resumed = (before.selectedPSK hello).isSome ∧
+      next.handshakeSecret? = some ((handshakeDerivation shared next.suite (before.selectedPSK hello)).value .native) ∧
+      next.clientHandshakeTrafficSecret? = some (((handshakeDerivation shared next.suite (before.selectedPSK hello)).label
         "c hs traffic" (next.suite.hash.digest (before.transcript ++ message.encoded))).value .native) ∧
-      next.serverHandshakeTrafficSecret? = some (((handshakeDerivation shared next.suite).label
+      next.serverHandshakeTrafficSecret? = some (((handshakeDerivation shared next.suite (before.selectedPSK hello)).label
         "s hs traffic" (next.suite.hash.digest (before.transcript ++ message.encoded))).value .native) ∧
       CipherSuite.ofCode? hello.cipherSuite = some next.suite := by
   unfold Client.acceptServerHello at accepted
@@ -203,7 +204,7 @@ theorem client_hello_shared {before next : Client.State} {message : Handshake.Me
     obtain ⟨_, _, accepted⟩ := Client.except_bind_ok_inv accepted
     cases accepted
     refine ⟨hello, shared, Handshake.parseServerHello_of_detailed
-      (Client.liftServerHandshake_ok parsed), ?_, rfl, rfl, rfl, suiteSelected⟩
+      (Client.liftServerHandshake_ok parsed), ?_, rfl, rfl, rfl, rfl, suiteSelected⟩
     unfold Client.keyExchange at exchanged
     cases group : hello.selectedGroup with
     | x25519 =>
@@ -230,18 +231,19 @@ theorem client_hello_shared {before next : Client.State} {message : Handshake.Me
 
 private theorem client_finished_keys {before next : Client.State}
     {message : Handshake.Message} {wire : ByteArray} {shared : ByteArray}
-    (secret : before.handshakeSecret? = some ((handshakeDerivation shared before.suite).value .native))
+    {psk : Option ByteArray}
+    (secret : before.handshakeSecret? = some ((handshakeDerivation shared before.suite psk).value .native))
     (completed : Client.completeServerHandshake before message = .ok (next, wire)) :
-    ∃ keys, next.readKeys? = some keys ∧
+    ∃ keys, next.readKeys? = some keys ∧ next.resumed = before.resumed ∧
       Record.deriveTrafficKeys ((applicationDerivation shared
-        (before.transcript ++ message.encoded) "s ap traffic" before.suite).value .native) before.suite = .ok keys := by
+        (before.transcript ++ message.encoded) "s ap traffic" before.suite psk).value .native) before.suite = .ok keys := by
   unfold Client.completeServerHandshake at completed
   simp only [pure_bind] at completed
   obtain ⟨_, _, completed⟩ := Client.except_bind_ok_inv completed
   obtain ⟨_, _, completed⟩ := Client.except_bind_ok_inv completed
   obtain ⟨_, completed⟩ := Client.unless_ok completed
   obtain ⟨handshake, hs, completed⟩ := Client.except_bind_ok_inv completed
-  have hsEq : handshake = (handshakeDerivation shared before.suite).value .native := by
+  have hsEq : handshake = (handshakeDerivation shared before.suite psk).value .native := by
     unfold Client.requireHandshakeSecret at hs
     rw [secret] at hs
     cases hs; rfl
@@ -257,10 +259,10 @@ private theorem client_finished_keys {before next : Client.State}
   obtain ⟨⟨_, _⟩, _, completed⟩ := Client.except_bind_ok_inv completed
   split at completed
   · cases completed
-    exact ⟨keys, rfl, derived'⟩
+    exact ⟨keys, rfl, rfl, derived'⟩
   · obtain ⟨_, _, completed⟩ := Client.except_bind_ok_inv completed
     cases completed
-    exact ⟨keys, rfl, derived'⟩
+    exact ⟨keys, rfl, rfl, derived'⟩
 
 private theorem bind_ok_inv {ε α β : Type} {result : Except ε α}
     {f : α → Except ε β} {value : β} (h : (result >>= f) = .ok value) :
@@ -329,15 +331,17 @@ structure ClientKeySource (config : Client.Config) (view : Client.State) where
   exchanged : ClientExchange helloBefore hello shared
   finishedHistory : Client.AuthenticationHistory config finishedBefore
   finishedPhase : finishedBefore.phase = .waitingServerFinished
+  resumed : finishedBefore.resumed = (helloBefore.selectedPSK hello).isSome
+  resumedRetained : view.resumed = finishedBefore.resumed
   handshakeSecret : finishedBefore.handshakeSecret? =
-    some ((handshakeDerivation shared finishedBefore.suite).value .native)
+    some ((handshakeDerivation shared finishedBefore.suite (helloBefore.selectedPSK hello)).value .native)
   clientHandshakeSecret : finishedBefore.clientHandshakeTrafficSecret? = helloAfter.clientHandshakeTrafficSecret?
   serverHandshakeSecret : finishedBefore.serverHandshakeTrafficSecret? = helloAfter.serverHandshakeTrafficSecret?
   helloClientSecret : helloAfter.clientHandshakeTrafficSecret? =
-    some (((handshakeDerivation shared helloAfter.suite).label "c hs traffic"
+    some (((handshakeDerivation shared helloAfter.suite (helloBefore.selectedPSK hello)).label "c hs traffic"
       (helloAfter.suite.hash.digest (helloBefore.transcript ++ helloMessage.encoded))).value .native)
   helloServerSecret : helloAfter.serverHandshakeTrafficSecret? =
-    some (((handshakeDerivation shared helloAfter.suite).label "s hs traffic"
+    some (((handshakeDerivation shared helloAfter.suite (helloBefore.selectedPSK hello)).label "s hs traffic"
       (helloAfter.suite.hash.digest (helloBefore.transcript ++ helloMessage.encoded))).value .native)
   suiteRetained : finishedBefore.suite = helloAfter.suite
   finished : Client.completeServerHandshake finishedBefore finishedMessage = .ok (established, wire)
@@ -348,10 +352,52 @@ structure ClientKeySource (config : Client.Config) (view : Client.State) where
     (helloBefore.transcript ++ helloMessage.encoded) ++ Client.transcriptMessages following
   retained : view = Client.authenticationView established
 
+/-- A successful PSK selection is bound to the configured ticket even
+after a retry. Its identity index is zero and the suite hash matches. -/
+theorem ClientKeySource.selected_ticket {config : Client.Config} {view : Client.State}
+    (source : ClientKeySource config view) {psk : ByteArray}
+    (selected : source.helloBefore.selectedPSK source.hello = some psk) :
+    ∃ ticket, config.resumptionTicket = some ticket ∧
+      source.helloBefore.offeredTicket? = some ticket ∧ ticket.psk = psk ∧
+      source.finishedBefore.suite.hash = ticket.suite.hash ∧
+      ∃ ext, source.hello.extensions.find? (·.extensionType == Handshake.preSharedKeyExtension) =
+        some ext ∧ ext.data = ByteArray.mk #[0, 0] := by
+  unfold Client.State.selectedPSK Client.selectedTicket at selected
+  split at selected
+  case isFalse => cases selected
+  rename_i present
+  obtain ⟨ticket, offered, value⟩ := Option.map_eq_some_iff.mp selected
+  obtain ⟨ext, found⟩ := Option.isSome_iff_exists.mp
+    (Array.find?_isSome.mpr (Array.any_eq_true'.mp present))
+  have accepted := source.helloAccepted
+  unfold Client.acceptServerHello at accepted
+  simp only [pure_bind] at accepted
+  obtain ⟨_, accepted⟩ := Client.unless_ok accepted
+  obtain ⟨hello, parsed, accepted⟩ := Client.except_bind_ok_inv accepted
+  obtain ⟨_, checked, _⟩ := Client.except_bind_ok_inv accepted
+  have equal := Except.ok.inj
+    ((Handshake.parseServerHello_of_detailed (Client.liftServerHandshake_ok parsed)).symm.trans
+      source.helloParsed)
+  subst hello
+  unfold Client.checkServerHello at checked
+  obtain ⟨_, identity, _⟩ := Client.except_bind_ok_inv checked
+  unfold Client.checkSelectedIdentity at identity
+  simp only [found, offered, source.helloSuite, Option.any_some] at identity
+  obtain ⟨zero, identity⟩ := Client.unless_ok identity
+  refine ⟨ticket, source.flight.offeredTicket_source offered, offered, value, ?_,
+    ext, found, congrArg ByteArray.mk (eq_of_beq (show (ext.data.data == #[0, 0]) = true from zero))⟩
+  rw [source.suiteRetained]
+  split at identity
+  · rename_i matching
+    revert matching
+    cases source.helloAfter.suite.hash <;> cases ticket.suite.hash <;> intro h <;> first | rfl | contradiction
+  · cases identity
+
 def ClientKeySource.initialDerivation {config : Client.Config} {view : Client.State}
     (source : ClientKeySource config view) : KeyDerivation :=
   applicationDerivation source.shared
     (source.finishedBefore.transcript ++ source.finishedMessage.encoded) "s ap traffic" source.finishedBefore.suite
+    (source.helloBefore.selectedPSK source.hello)
 
 theorem client_application_key_source {config : Client.Config} {view : Client.State}
     {keys : Record.TrafficKeys} (lineage : Client.ApplicationReadKeys config view keys) :
@@ -361,17 +407,18 @@ theorem client_application_key_source {config : Client.Config} {view : Client.St
   | established history phase completed finishedCanonical selected retained =>
       have hello := history.hello_selection (by rw [phase]; decide) (by rw [phase]; decide)
       obtain ⟨initial, helloBefore, helloMessage, helloAfter, started, flight,
-        helloAccepted, helloCanonical, hs, hc, hv, suites, following, followingCanonical, transcript⟩ := hello.start_origin
-      obtain ⟨parsed, shared, helloParsed, exchanged, secret, clientSecret, serverSecret, helloSuite⟩ :=
+        helloAccepted, helloCanonical, hs, hc, hv, suites, sameResumed, following, followingCanonical, transcript⟩ := hello.start_origin
+      obtain ⟨parsed, shared, helloParsed, exchanged, resumed, secret, clientSecret, serverSecret, helloSuite⟩ :=
         client_hello_shared helloAccepted
-      have handshakeSecret : _ = some ((handshakeDerivation shared _).value .native) := hs.trans secret
+      have handshakeSecret := hs.trans secret
       rw [← suites] at handshakeSecret
-      obtain ⟨installed, selected', derived⟩ := client_finished_keys handshakeSecret completed
+      obtain ⟨installed, selected', kept, derived⟩ := client_finished_keys handshakeSecret completed
       have keyEq := Option.some.inj (selected'.symm.trans selected)
       subst installed
       refine ⟨⟨initial, helloBefore, helloMessage, helloAfter, parsed, shared,
         _, _, _, _, following, started, flight, helloAccepted, helloCanonical, helloParsed, helloSuite, exchanged,
-        history, phase, handshakeSecret, hc, hv, clientSecret, serverSecret, suites,
+        history, phase, sameResumed.trans resumed, (congrArg Client.State.resumed retained).trans kept,
+        handshakeSecret, hc, hv, clientSecret, serverSecret, suites,
         completed, finishedCanonical, followingCanonical,
         transcript, retained⟩, 0, ?_⟩
       exact deriveTrafficKeys_refines derived

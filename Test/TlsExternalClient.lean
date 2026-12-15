@@ -3,6 +3,7 @@ import Std.Data.ByteSlice
 import Std.Time
 import HaclStar.Hex
 import Tls.Client
+import Tls.Runtime
 
 /-!
 One-shot loopback client for the live interop gates. All ephemerals are fresh.
@@ -286,7 +287,32 @@ private def exchange (socket : TCP.Socket.Client) (opts : Options) (initial : Cl
   if opts.expectKeyUpdate then logLine "KEY_UPDATE_OK"
   logLine "CLOSED_OK"
 
+/-- The peer stays open until we have checked that aborting the TCP
+transport interrupts the local read. The live gate bounds this with timeout. -/
+private def checkTcpAbort : IO Unit := do
+  let listener ← TCP.Socket.Server.mk
+  listener.bind (.v4 {addr := Std.Net.IPv4Addr.ofParts 127 0 0 1, port := 0})
+  listener.listen 1
+  let client ← TCP.Socket.Client.mk
+  (client.connect (← listener.getSockName)).block
+  let peer ← listener.accept.block
+  let transport ← Tls.IO.Transport.ofTCP client
+  let started ← IO.Promise.new
+  let reader ← IO.asTask (prio := .dedicated) do
+    started.resolve ()
+    transport.recv 1
+  discard <| IO.wait started.result?
+  transport.close
+  unless reader.get matches .error _ | .ok none do
+    throw (IO.userError "TCP abort delivered data")
+  if (← (transport.recv 1).toBaseIO).isOk then
+    throw (IO.userError "TCP transport still readable after abort")
+  unless (← (peer.recv? 1).block).isNone do
+    throw (IO.userError "TCP abort left peer waiting for EOF")
+  logLine "TCP_ABORT_OK"
+
 def main (args : List String) : IO Unit := do
+  if args == ["--check-tcp-abort"] then return ← checkTcpAbort
   let opts ← IO.ofExcept (parseArgs args)
   let initial ← start opts
   let socket ← TCP.Socket.Client.mk

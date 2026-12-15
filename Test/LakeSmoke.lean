@@ -114,14 +114,15 @@ private def handshake (cert : ByteArray) (suite : CipherSuite) (group : Handshak
   let hello ← IO.ofExcept (Client.start {
     clientRandom := fill 32 0x11, x25519Private := fill 32 0x22
     mlkemSeed := if hybrid then some (fill 64 0x33) else none
+    requestTickets := false
     cipherSuites := #[suite] })
   let server := Server.start {
     serverRandom := fill 32 0x44, x25519Private := fill 32 0x55
     mlkemEntropy := if hybrid then some (fill 32 0x66) else none
     certificateChain := #[cert], cipherSuites := [suite]
     signingKey := .ed25519 (Hex.decode! "471761974da12938977eca1b40cc0ea3d6e9c52897648a1661681e88fd31f4be")
-    -- Defer ticket issuance so the server retains its master secret and
-    -- transcript through ServerFinished for the exporter check below.
+    -- Retain the master secret through ServerFinished for an independent
+    -- exporter calculation. This client does not request a ticket.
     requestClientCertificate := true, ticketConfig := some default }
   let flight ← IO.ofExcept (Server.feed server hello.wireBytes)
   check s!"{repr group} selection" (flight.state.groupSelected == some group)
@@ -130,8 +131,7 @@ private def handshake (cert : ByteArray) (suite : CipherSuite) (group : Handshak
   check s!"{repr suite} handshake" (connected.state.connected && finished.state.connected &&
     connected.state.suite == suite && finished.state.suite == suite)
 
-  -- The server has no public exporter API. Derive its RFC 8446 §7.5 output
-  -- independently of the client's exporter secret.
+  -- Derive RFC 8446 §7.5 output independently of both exporter APIs.
   let ticket ← need "server master secret" flight.state.pendingRequestedTicket
   let hash := suite.hash
   let secret := TLS13.KeySchedule.deriveSecretFor hash ticket.master "exp master"
@@ -141,7 +141,8 @@ private def handshake (cert : ByteArray) (suite : CipherSuite) (group : Handshak
   let expected ← IO.ofExcept (TLS13.KeySchedule.exporterFor hash secret label
     (hash.digest .empty) (hash.digest ctx) 32)
   let actual ← IO.ofExcept (Client.exportKeyingMaterial finished.state label 32 ctx)
-  check "TLS exporter agreement" (actual.size == 32 && actual == expected)
+  let peer ← IO.ofExcept (Server.exportKeyingMaterial connected.state label 32 ctx)
+  check "TLS exporter agreement" (actual.size == 32 && actual == expected && peer == expected)
 
   let request ← IO.ofExcept (Client.sealApplication finished.state "request".toUTF8)
   let received ← IO.ofExcept (Server.feed connected.state request.wireBytes)

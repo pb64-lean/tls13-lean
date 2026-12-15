@@ -83,7 +83,7 @@ LEAN_EXPORT lean_object *tls13_hacl_sha512(b_lean_obj_arg data) {
   return out;
 }
 
-/* ---- HMAC-SHA256/SHA384 ---------------------------------------------- */
+/* ---- HMAC-SHA256/SHA384/SHA512 --------------------------------------- */
 
 LEAN_EXPORT lean_object *tls13_hacl_hmac_sha256(b_lean_obj_arg key,
                                                 b_lean_obj_arg data) {
@@ -110,6 +110,22 @@ LEAN_EXPORT lean_object *tls13_hacl_hmac_sha384(b_lean_obj_arg key,
   }
   lean_object *out = tls13_alloc_bytes(48);
   Hacl_HMAC_compute_sha2_384(lean_sarray_cptr(out),
+                             lean_sarray_cptr(key),
+                             (uint32_t)key_len,
+                             lean_sarray_cptr(data),
+                             (uint32_t)data_len);
+  return out;
+}
+
+LEAN_EXPORT lean_object *tls13_hacl_hmac_sha512(b_lean_obj_arg key,
+                                                b_lean_obj_arg data) {
+  size_t key_len = lean_sarray_size(key);
+  size_t data_len = lean_sarray_size(data);
+  if (!tls13_fits_u32(key_len) || !tls13_fits_u32(data_len)) {
+    return tls13_empty_bytes();
+  }
+  lean_object *out = tls13_alloc_bytes(64);
+  Hacl_HMAC_compute_sha2_512(lean_sarray_cptr(out),
                              lean_sarray_cptr(key),
                              (uint32_t)key_len,
                              lean_sarray_cptr(data),

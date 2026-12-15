@@ -8,6 +8,7 @@ public import HaclStar.ECDH
 public import Tls.Hybrid
 public import HaclStar.Sha256
 public import Tls.Handshake
+public import Tls.SessionTicket
 public import Tls.Identity
 public import Tls.Record
 public import TLS13.KeySchedule
@@ -40,6 +41,18 @@ structure PeerAuthPolicy where
   requireExplicitPurpose : Bool := false
   deriving Inhabited
 
+/-- A cached PSK is a credential. Store it with the original verified
+certificates and scope it to the same server and authentication policy. -/
+structure ResumptionTicket where
+  ticket : ByteArray
+  psk : ByteArray
+  suite : CipherSuite
+  ticketAgeAdd : UInt32
+  receivedAtNanos : Int
+  lifetimeSeconds : UInt32
+  peerCertificates : Array TLS13.X509.Certificate := #[]
+  deriving Inhabited
+
 /-- Fresh values and policy used to construct a TLS connection. The X25519
 and optional NIST-curve scalars must be independently generated for this connection
 and must never be reused across connections (RFC 9846 §4.3.8). -/
@@ -67,11 +80,16 @@ structure Config where
   Capture an IdentityStore snapshot once before `start` to support rotation. -/
   identity : Option Identity := none
   /-- Per-connection signing inputs, independent of the ECDHE private key.
-  Supply a fresh scalar for ECDSA or salt pool and blinding for RSA. -/
+  ECDSA defaults to RFC 6979. RSA requires salt and blinding. -/
   clientSigningEntropy : Signing.Entropy := {}
   /-- Required with client credentials: verify the server before disclosing a
   client certificate. Also usable without mTLS for in-engine verification. -/
   peerAuth : Option PeerAuthPolicy := none
+  requestTickets : Bool := true
+  resumptionTicket : Option ResumptionTicket := none
+  /-- Ticket clock at ClientHello1. Refresh with `State.withTicketTime` before
+  feeding a potential HelloRetryRequest. -/
+  nowNanos : Int := 0
   deriving Inhabited
 
 /-- Strict server-handshake ordering; CertificateRequest is consumed at the
@@ -106,7 +124,8 @@ end Phase
 
 /-- Protocol and handshake errors are fatal: the caller must discard the state
 supplied to the operation that returned the error (after optionally sealing a
-fatal alert from `Failure.state`). Local read-only exporter query errors from
+fatal alert from `Failure.state`). A locally rejected duplicate request for a
+peer KeyUpdate leaves the connection usable. Local read-only exporter query errors from
 `exportKeyingMaterial` (`invalidExporterRequest`, `notConnected`,
 `connectionClosed`) do not mutate or invalidate an open connection. -/
 inductive Error where
@@ -258,9 +277,16 @@ structure State where
   /-- RFC 8446 §7.1 `exporter_master_secret`, installed when the connection is
   established and kept for `exportKeyingMaterial`. -/
   exporterMasterSecret? : Option ByteArray := none
+  resumptionMasterSecret? : Option ByteArray := none
+  receivedTickets : Array Handshake.NewSessionTicket := #[]
+  offeredTicket? : Option ResumptionTicket := none
+  nowNanos : Int := 0
+  resumed : Bool := false
   /-- Number of application write-key generations installed by KeyUpdate.
   The initial application traffic secret is generation zero. -/
   sendingKeyUpdates : Nat := 0
+  /-- Sending another update_requested requires an intervening peer KeyUpdate. -/
+  peerKeyUpdatePending : Bool := false
   leafCertificate? : Option ByteArray := none
   /-- The peer's Certificate-list entries, strict-parsed once from the exact
   handshake bytes and retained in wire order (leaf first). Post-handshake
@@ -277,6 +303,12 @@ structure State where
   deriving Inhabited
 
 namespace State
+
+/-- Supply the receipt time of a server flight before feeding a possible
+HelloRetryRequest. The retry binder uses this sample to recheck the ticket
+lifetime and recompute obfuscated_ticket_age for ClientHello2. -/
+def withTicketTime (state : State) (nowNanos : Int) : State :=
+  { state with nowNanos }
 
 def offeredSupportedGroups (state : State) : Array Handshake.NamedGroup :=
   (state.initialHello?.map Handshake.ClientHelloConfig.supportedGroups).getD #[]
@@ -435,6 +467,71 @@ private def hybridKeygen (seed : Option ByteArray) : Except Error (Option HaclSt
     let some keys := HaclStar.MLKEM768.keygen entropy | throw (.invalidPrivateKey .x25519mlkem768)
     pure (some keys)
 
+/-- Include all enclosing lengths in Truncate(ClientHello). The placeholder
+binder has exactly the final width, including its uint8 length prefix. -/
+private def bindTicket (offer : Handshake.ClientHelloConfig) (ticket : ResumptionTicket)
+    (now : Int) (prior : ByteArray) : Option ByteArray := do
+  let hash := ticket.suite.hash
+  let elapsed := now - ticket.receivedAtNanos
+  guard (elapsed >= 0 && elapsed < Int.ofNat ticket.lifetimeSeconds.toNat * 1000000000)
+  guard (ticket.lifetimeSeconds <= 604800 && ticket.psk.size == hash.length)
+  guard (offer.cipherSuites.any (·.hash == hash))
+  let age := ticket.ticketAgeAdd + UInt32.ofNat (elapsed.toNat / 1000000)
+  let placeholder ← (Handshake.encodePskIdentity ticket.ticket age
+    (TLS13.KeySchedule.zerosFor hash)).toOption
+  let hello ← (Handshake.encodeClientHello { offer with pskOffer := .identity placeholder }).toOption
+  let truncated := hello.encoded.extract 0 (hello.encoded.size - (hash.length + 3))
+  let value := SessionTicket.binder hash ticket.psk (prior ++ truncated)
+  guard (value.size == hash.length)
+  (Handshake.encodePskIdentity ticket.ticket age value).toOption
+
+/-- Avoid disclosing a ticket to a different server. For authenticated
+connections the cached leaf must cover both the reference identity and
+the actual SNI sent on the wire (RFC 9846 §4.7.1). -/
+private def Config.ticketMatchesPeer (config : Config) (ticket : ResumptionTicket) : Bool :=
+  match config.peerAuth with
+  | none => true
+  | some policy =>
+    match ticket.peerCertificates[0]? with
+    | none => false
+    | some leaf =>
+      (TLS13.X509.Hostname.verifyHostname policy.hostname leaf).isOk &&
+        config.serverName.all fun sni =>
+          sni == policy.hostname || (TLS13.X509.Hostname.verifyHostname sni leaf).isOk
+
+def Config.initialPsk (config : Config) (offer : Handshake.ClientHelloConfig) :
+    Handshake.PskOffer :=
+  let eligible := config.resumptionTicket.filter config.ticketMatchesPeer
+  match eligible.bind (fun t => bindTicket offer t config.nowNanos .empty) with
+  | some data => .identity data
+  | none => if config.requestTickets then .modes else .disabled
+
+/-- Recompute the binder over message_hash(CH1) || HRR || Truncate(CH2).
+Drop an incompatible identity while preserving the original PSK modes. -/
+def retryPsk (state : State) (offer : Handshake.ClientHelloConfig)
+    (suite : CipherSuite) (prior : ByteArray) : Handshake.PskOffer :=
+  match state.offeredTicket? with
+  | none => offer.pskOffer
+  | some ticket =>
+    if ticket.suite.hash != suite.hash then .modes
+    else ((bindTicket offer ticket state.nowNanos prior).map Handshake.PskOffer.identity).getD .modes
+
+/-- Snapshot the received tickets at their receipt time. The nonce is the
+server's NewSessionTicket nonce, independent of the ticket AEAD nonce. -/
+def exportResumptionTickets (state : State) (nowNanos : Int) : Array ResumptionTicket := Id.run do
+  let some master := state.resumptionMasterSecret? | return #[]
+  if !state.connected || state.closed then return #[]
+  let hash := state.suite.hash
+  return state.receivedTickets.filterMap fun msg =>
+    if msg.ticketLifetime == 0 then none else some {
+      ticket := msg.ticket
+      psk := TLS13.KeySchedule.expandLabelFor hash master "resumption" msg.ticketNonce hash.length
+      suite := state.suite
+      ticketAgeAdd := msg.ticketAgeAdd
+      receivedAtNanos := nowNanos
+      lifetimeSeconds := msg.ticketLifetime
+      peerCertificates := state.peerCertificates }
+
 /-- Create ClientHello and initial state from fresh caller-provided entropy.
 Credentials require an explicit server-verification policy. -/
 def start (config : Config) : Except Error Output := do
@@ -477,8 +574,9 @@ def start (config : Config) : Except Error Output := do
     cipherSuites := config.cipherSuites
     offeredKeyShareGroups := config.initialKeyShareGroups
   }
+  let offer := { offer with pskOffer := config.initialPsk offer }
   let hello ← liftHandshake (Handshake.encodeClientHello offer)
-  let wireBytes ← liftRecord <| Record.encodePlaintext .handshake hello.encoded
+  let wireBytes ← liftRecord <| Record.encodePlaintextHandshake hello.encoded
   let state : State := {
     phase := .waitingServerHello
     transcript := hello.encoded
@@ -490,6 +588,10 @@ def start (config : Config) : Except Error Output := do
     legacySessionId := config.legacySessionId
     offeredCipherSuites := config.cipherSuites.map CipherSuite.code
     initialHello? := some offer
+    offeredTicket? := match offer.pskOffer with
+      | .identity _ => config.resumptionTicket
+      | _ => none
+    nowNanos := config.nowNanos
     offeredKeyShareGroups := config.initialKeyShareGroups.getD offer.supportedGroups
     offeredAlpnProtocols := config.alpnProtocols
     identity := config.identity
@@ -506,12 +608,32 @@ def startAuthenticated (config : Config) (peerAuth : PeerAuthPolicy) : Except Er
     else some peerAuth.hostname
   start { config with peerAuth := some peerAuth, serverName }
 
+private def selectedTicket (state : State) (hello : Handshake.ServerHello) :
+    Option ResumptionTicket :=
+  if hello.extensions.any (·.extensionType == Handshake.preSharedKeyExtension) then
+    state.offeredTicket?
+  else none
+
+def State.selectedPSK (state : State) (hello : Handshake.ServerHello) : Option ByteArray :=
+  (selectedTicket state hello).map (·.psk)
+
+private def checkSelectedIdentity (state : State) (hello : Handshake.ServerHello) :
+    Except Error Unit := do
+  let some ext := hello.extensions.find? (·.extensionType == Handshake.preSharedKeyExtension)
+    | return ()
+  let some ticket := state.offeredTicket? | throw (.unsupportedExtension ext.extensionType)
+  unless ext.data == ByteArray.mk #[0, 0] do
+    throw (.illegalParameter "invalid PSK selected_identity")
+  unless (CipherSuite.ofCode? hello.cipherSuite).any (·.hash == ticket.suite.hash) do
+    throw (.illegalParameter "selected cipher suite is incompatible with the offered PSK")
+
 /-- The ServerHello checks that touch no key state: the session-id echo, and the
 requirement that the selected cipher suite and key-share group are ones this
 connection's ClientHello actually offered. Factored out of `acceptServerHello`
 so that function stays a short chain of binds the engine laws can walk. -/
 private def checkServerHello (state : State) (hello : Handshake.ServerHello) :
     Except Error Unit := do
+  checkSelectedIdentity state hello
   unless hello.legacySessionIdEcho == state.legacySessionId do
     throw (.illegalParameter
       "ServerHello legacy_session_id_echo does not match ClientHello")
@@ -577,7 +699,8 @@ def acceptServerHello (state : State) (message : Handshake.Message) :
     throw (.internalState
       s!"ECDHE returned a {sharedSecret.size}-byte shared secret")
 
-  let earlySecret := TLS13.KeySchedule.earlySecretFor hash
+  let psk := state.selectedPSK hello
+  let earlySecret := TLS13.KeySchedule.earlySecretFor hash (psk.getD (TLS13.KeySchedule.zerosFor hash))
   let handshakeSecret :=
     TLS13.KeySchedule.handshakeSecretFor hash earlySecret sharedSecret (emptyTranscriptHash hash)
   let transcript := state.transcript ++ message.encoded
@@ -591,6 +714,9 @@ def acceptServerHello (state : State) (message : Handshake.Message) :
   pure {
     state with
     phase := .waitingEncryptedExtensions
+    resumed := psk.isSome
+    peerCertificates := ((selectedTicket state hello).map (·.peerCertificates)).getD #[]
+    offeredTicket? := none
     handshakeBuffered := ByteArray.empty
     transcript
     suite
@@ -622,6 +748,13 @@ private def checkRetry (state : State) (hrr : Handshake.HelloRetryRequest) :
     if state.offeredKeyShareGroups.contains group then
       throw (.illegalParameter "HelloRetryRequest requested a share already sent in ClientHello")
 
+def retryOffer (state : State) (offer : Handshake.ClientHelloConfig)
+    (hrr : Handshake.HelloRetryRequest) (suite : CipherSuite) (prior : ByteArray) :
+    Handshake.ClientHelloConfig :=
+  let groups := hrr.selectedGroup.map (fun g => #[g]) |>.getD state.offeredKeyShareGroups
+  let retry := { offer with offeredKeyShareGroups := some groups, cookie := hrr.cookie }
+  { retry with pskOffer := retryPsk state retry suite prior }
+
 /-- RFC 8446 §4.1.4 permits one retry. A cookie alone leaves every share
 unchanged. A group request replaces the entire key_share vector. -/
 def acceptHelloRetryRequest (state : State) (message : Handshake.Message) :
@@ -638,8 +771,8 @@ def acceptHelloRetryRequest (state : State) (message : Handshake.Message) :
     | throw (.internalState "missing original ClientHello")
   let groups := hrr.selectedGroup.map (fun g => #[g]) |>.getD state.offeredKeyShareGroups
   let synthetic ← liftHandshake (Handshake.checkedMessageHash suite.hash state.transcript)
-  let ch2 ← liftHandshake (Handshake.encodeClientHello
-    { offer with offeredKeyShareGroups := some groups, cookie := hrr.cookie })
+  let retry := retryOffer state offer hrr suite (synthetic ++ message.encoded)
+  let ch2 ← liftHandshake (Handshake.encodeClientHello retry)
   let helloWire ← liftRecord (Record.encodePlaintextHandshake ch2.encoded)
   let compatibility ←
     if state.legacySessionId.isEmpty then pure ByteArray.empty
@@ -651,6 +784,9 @@ def acceptHelloRetryRequest (state : State) (message : Handshake.Message) :
     offeredKeyShareGroups := groups
     hrrCipherSuite? := some suite
     hrrSelectedGroup? := hrr.selectedGroup
+    offeredTicket? := match retry.pskOffer with
+      | .identity _ => state.offeredTicket?
+      | _ => none
   }, compatibility ++ helloWire)
 
 /-- Dispatch a complete plaintext hello before installing any traffic keys. -/
@@ -802,7 +938,10 @@ def completeServerHandshake (state : State) (message : Handshake.Message) :
     readKeys? := some serverApplicationKeys
     writeKeys? := some clientApplicationKeys
     exporterMasterSecret? := some exporterMasterSecret
+    resumptionMasterSecret? := some (TLS13.KeySchedule.deriveSecretFor hash masterSecret "res master"
+      (hash.digest (transcriptThroughServerFinished ++ authentication ++ clientFinished.encoded)))
     sendingKeyUpdates := 0
+    peerKeyUpdatePending := false
   }, wireBytes)
 
 /-- RFC 8446 §7.5 / RFC 9846 §7.5 exporter: `length` bytes of
@@ -852,7 +991,9 @@ def sealFatalAlert (state : State) (description : UInt8) :
   if state.localClosed then
     throw .connectionClosed
   let fragment := ByteArray.mk #[2, description]
-  let closed := { state with exporterMasterSecret? := none, localClosed := true }
+  let closed := { state with
+    exporterMasterSecret? := none, resumptionMasterSecret? := none
+    receivedTickets := #[], localClosed := true }
   match state.writeKeys? with
   | some keys =>
       let (next, wireBytes) ← liftRecord (Record.«seal» keys .alert fragment)
@@ -863,10 +1004,11 @@ def sealFatalAlert (state : State) (description : UInt8) :
       let wireBytes ← liftRecord (Record.encodePlaintext .alert fragment)
       pure { state := closed, wireBytes }
 
-private def sendKeyUpdateResponse (state : State) : Except Error (State × ByteArray) := do
+private def sendKeyUpdateResponse (state : State)
+    (request : Handshake.KeyUpdateRequest := .updateNotRequested) : Except Error (State × ByteArray) := do
   if state.sendingKeyUpdates < maxSendingKeyUpdates then
     let message ← liftHandshake <|
-      Handshake.encodeKeyUpdate .updateNotRequested
+      Handshake.encodeKeyUpdate request
     let writeKeys ← requireWriteKeys state
     let (advancedKeys, wireBytes) ←
       liftRecord (Record.«seal» writeKeys .handshake message.encoded)
@@ -874,6 +1016,7 @@ private def sendKeyUpdateResponse (state : State) : Except Error (State × ByteA
     pure ({ state with
       writeKeys? := some updatedKeys
       sendingKeyUpdates := state.sendingKeyUpdates + 1
+      peerKeyUpdatePending := (request matches .updateRequested) || state.peerKeyUpdatePending
     }, wireBytes)
   else
     pure (state, ByteArray.empty)
@@ -895,7 +1038,7 @@ def acceptKeyUpdate (state : State) (message : Handshake.Message) :
   let update ← parseKeyUpdateForClient message
   let readKeys ← requireReadKeys state
   let updatedReadKeys ← liftRecord readKeys.update
-  let state := { state with readKeys? := some updatedReadKeys }
+  let state := { state with readKeys? := some updatedReadKeys, peerKeyUpdatePending := false }
   match update.request with
   | .updateNotRequested => pure (state, ByteArray.empty)
   | .updateRequested =>
@@ -985,6 +1128,14 @@ private theorem acceptKeyUpdate_buffered {state next : State}
                     rfl
                   · rw [sendKeyUpdateResponse_buffered h]
 
+private def postExtensionsPhase (resumed : Bool) : Phase :=
+  if resumed then .waitingServerFinished else .waitingCertificate
+
+/-- Bound retained credentials even when the peer sends tickets indefinitely. -/
+private def retainTicket (tickets : Array Handshake.NewSessionTicket)
+    (ticket : Handshake.NewSessionTicket) : Array Handshake.NewSessionTicket :=
+  (tickets.extract (tickets.size - 7) tickets.size).push ticket
+
 /-- Consume every complete handshake message the buffer holds, in phase order:
 EncryptedExtensions, Certificate, CertificateVerify, then the server Finished
 that establishes the connection. Public (but not `@[expose]`d) so
@@ -1012,7 +1163,7 @@ def processHandshakeBuffer (state : State) :
             throw (.illegalParameter
               s!"server selected ALPN protocol {protocol} that the client did not offer")
         processHandshakeBuffer (appendTranscript
-          { state' with phase := .waitingCertificate, alpnSelected } message)
+          { state' with phase := postExtensionsPhase state'.resumed, alpnSelected } message)
     | .waitingCertificate => do
         if message.msgType == Handshake.certificateRequestType then
           if state'.certificateRequested then
@@ -1064,10 +1215,9 @@ def processHandshakeBuffer (state : State) :
           throw .trailingHandshakeAfterFinished
         completeServerHandshake state' message
     | .connected =>
-        if message.msgType == Handshake.newSessionTicketType then
-          -- This profile does not implement resumption. RFC 9846 §4.7.1
-          -- requires such a client to silently ignore NewSessionTicket.
-          processHandshakeBuffer state'
+        if message.msgType == Handshake.newSessionTicketType then do
+          let ticket ← liftServerHandshake state'.phase (Handshake.parseNewSessionTicketDetailed message)
+          processHandshakeBuffer { state' with receivedTickets := retainTicket state'.receivedTickets ticket }
         else if message.msgType == Handshake.keyUpdateType then do
           unless rest.isEmpty do
             -- A KeyUpdate changes the record-protection epoch, so it must end
@@ -1108,6 +1258,7 @@ private def emitCloseNotify (state : State) : Except Error (State × ByteArray) 
       state with
       writeKeys? := some writeKeys
       exporterMasterSecret? := if state.peerClosed then none else state.exporterMasterSecret?
+      resumptionMasterSecret? := if state.peerClosed then none else state.resumptionMasterSecret?
       localClosed := true
     }, wireBytes)
 
@@ -1128,6 +1279,7 @@ private def processAlert (state : State) (fragment : ByteArray) (duringHandshake
         state with
         decoder := {}
         exporterMasterSecret? := if state.localClosed then none else state.exporterMasterSecret?
+        resumptionMasterSecret? := if state.localClosed then none else state.resumptionMasterSecret?
         peerClosed := true
       }, ByteArray.empty)
   else if description == 90 then
@@ -1323,6 +1475,21 @@ purely, which gives the state-machine laws in `Tls.Client.Laws` a single object
 to quantify over — in particular the nonce non-reuse theorem, which is about
 everything one run of the engine protects. -/
 
+/-- Initiate a write-key update. The request is protected by the old keys.
+Until the peer sends any valid KeyUpdate, a second request for a response
+is rejected without changing the state. Local-only updates remain available. -/
+def requestKeyUpdate (state : State) (requestPeerUpdate : Bool := false) :
+    Except Error Output := do
+  unless state.phase == .connected do throw (.notConnected state.phase)
+  if state.localClosed then throw .connectionClosed
+  if requestPeerUpdate && state.peerKeyUpdatePending then
+    throw (.illegalParameter "a peer KeyUpdate response is already pending")
+  unless state.sendingKeyUpdates < maxSendingKeyUpdates do
+    throw (.recordLayer .sequenceExhausted)
+  let (next, wireBytes) ← sendKeyUpdateResponse state
+    (if requestPeerUpdate then .updateRequested else .updateNotRequested)
+  pure { state := next, wireBytes }
+
 /-- One caller-driven step of a client connection. -/
 inductive Op where
   /-- Transport bytes arrived. -/
@@ -1333,6 +1500,7 @@ inductive Op where
   | close
   /-- Seal a fatal alert; the caller discards the connection afterwards. -/
   | fatalAlert (description : UInt8)
+  | requestKeyUpdate (requestPeerUpdate : Bool := false)
   deriving Inhabited
 
 def step (state : State) (op : Op) : Except Error Output :=
@@ -1341,6 +1509,7 @@ def step (state : State) (op : Op) : Except Error Output :=
   | .send plaintext => sealApplication state plaintext
   | .close => closeNotify state
   | .fatalAlert description => sealFatalAlert state description
+  | .requestKeyUpdate peer => requestKeyUpdate state peer
 
 /-- Drive a sequence of operations from `state`, concatenating produced wire
 bytes and plaintext in order. -/

@@ -749,31 +749,26 @@ theorem TrafficKeys.nonce_inj {k1 k2 : TrafficKeys} {n : ByteArray}
 
 /-! ## Traffic-key state -/
 
-/-- `advance` succeeds exactly below the final sequence number, incrementing
-it and touching nothing else. -/
+/-- The hard limits are record counts, independent of plaintext size. -/
+theorem maxRecordsPerKey_exact :
+    maxRecordsPerKey .aes128GcmSha256 = 2^24 ∧
+    maxRecordsPerKey .aes256GcmSha384 = 2^24 ∧
+    maxRecordsPerKey .chacha20Poly1305Sha256 = 2^64 - 1 := by
+  decide
+
+/-- A successful advance is strictly below the suite limit. -/
 theorem advance_ok_iff {keys keys' : TrafficKeys} :
     advance keys = .ok keys' ↔
-      keys.seq ≠ (0xffffffffffffffff : UInt64) ∧
+      keys.seq.toNat < maxRecordsPerKey keys.suite ∧
         keys' = { keys with seq := keys.seq + 1 } := by
   unfold advance
-  by_cases hmax : keys.seq = (0xffffffffffffffff : UInt64)
-  · simp only [hmax, beq_self_eq_true, if_true, except_throw,
-      except_bind_error]
-    simp
-  · simp only [beq_iff_eq, hmax, if_false, except_pure, except_bind_ok]
-    simp [hmax, eq_comm]
+  split <;> simp_all [eq_comm] <;> omega
 
-/-- `advance` refuses to wrap the sequence number. -/
 theorem advance_error_iff {keys : TrafficKeys} {e : Error} :
     advance keys = .error e ↔
-      keys.seq = (0xffffffffffffffff : UInt64) ∧ e = .sequenceExhausted := by
+      maxRecordsPerKey keys.suite ≤ keys.seq.toNat ∧ e = .sequenceExhausted := by
   unfold advance
-  by_cases hmax : keys.seq = (0xffffffffffffffff : UInt64)
-  · simp only [hmax, beq_self_eq_true, if_true, except_throw,
-      except_bind_error]
-    simp [eq_comm]
-  · simp only [beq_iff_eq, hmax, if_false, except_pure, except_bind_ok]
-    simp
+  split <;> simp_all [eq_comm] <;> omega
 
 private theorem mkTrafficKeys_ok {suite : CipherSuite} {secret key iv : ByteArray}
     {keys : TrafficKeys} (h : mkTrafficKeys secret key iv suite = .ok keys) :
@@ -1208,7 +1203,10 @@ theorem seal_seq_succ {keys next : TrafficKeys} {contentType : ContentType}
         · split at h
           · cases h
           · rename_i nextKeys hadv
-            exact (advance_ok_iff.mp hadv).1
+            have bound := (advance_ok_iff.mp hadv).1
+            intro final
+            rw [final] at bound
+            revert bound; cases keys.suite <;> decide
   rw [hkeys]
   show (keys.seq + 1).toNat = keys.seq.toNat + 1
   have hlt : keys.seq.toNat < 2 ^ 64 := UInt64.toNat_lt keys.seq

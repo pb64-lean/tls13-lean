@@ -30,6 +30,9 @@ structure Key where
   e : ByteArray
   d : ByteArray
   crt : Option CRT := none
+  /-- A restricted PSS key fixes the SHA-2 digest width. TLS signers enforce
+  this metadata when selecting a scheme, before the raw private operation. -/
+  pssDigestBytes? : Option Nat := none
 
 namespace Native
 

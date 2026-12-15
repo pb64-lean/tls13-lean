@@ -1,6 +1,7 @@
 import Tls.Signing
 import TLS13.X509.PEM
 import HaclStar.Hex
+import HaclStar.Random
 
 open Tls TLS13.X509
 open HaclStar.ECDSA
@@ -246,6 +247,68 @@ private def zeroSCases (directory : System.FilePath) : IO Unit := do
   check ((Native.signDigest curve.tag one digest one).isNone &&
     (signDigest curve one digest one).isNone) "zero-s signature retried with hidden entropy"
 
+private def checkVector (curve : Curve) (x k r s : String) : IO Unit := do
+  let message := "sample".toUTF8
+  let key := HaclStar.Hex.decode! x
+  let digest := curve.signingHash.digest message
+  let nonce ← need (Signing.rfc6979Nonce curve key digest)
+  check (nonce == HaclStar.Hex.decode! k) s!"{curve.name} RFC 6979 nonce"
+  let scheme ← need (schemeOf curve)
+  let signature ← result (Signing.sign (keyOf curve key) scheme message {})
+  let actual ← result (Signature.parseECDSASignature curve signature)
+  check (actual == (HaclStar.Hex.decode! r, HaclStar.Hex.decode! s)) s!"{curve.name} RFC 6979 r,s"
+  check (signature == (← result (Signing.sign (keyOf curve key) scheme message {nonce := some nonce})))
+    "explicit and deterministic signatures disagree"
+  check ((Signing.rfc6979Nonce curve key (digest.push 0)).isNone &&
+    (Signing.rfc6979Nonce curve (bytes curve.scalarBytes 0) digest).isNone)
+    "invalid deterministic signing input accepted"
+  if curve != .p521 then
+    let order ← fixed curve.scalarBytes curve.order
+    let reduced ← need (Signing.rfc6979Nonce curve key order)
+    check (reduced == (← need (Signing.rfc6979Nonce curve key (bytes curve.scalarBytes 0))))
+      "RFC 6979 bits2octets skipped the reduction"
+
+/-- RFC 6979 Appendix A.2.5, A.2.6 and A.2.7, using each TLS signature hash.
+P-521's 131 hex digits are padded on the left to 66 octets. -/
+private def deterministicCases : IO Unit := do
+  checkVector .p256
+    "C9AFA9D845BA75166B5C215767B1D6934E50C3DB36E89B127B8A622B120F6721"
+    "A6E3C57DD01ABE90086538398355DD4C3B17AA873382B0F24D6129493D8AAD60"
+    "EFD48B2AACB6A8FD1140DD9CD45E81D69D2C877B56AAF991C34D0EA84EAF3716"
+    "F7CB1C942D657C41D436C7A1B6E29F65F3E900DBB9AFF4064DC4AB2F843ACDA8"
+  checkVector .p384
+    "6B9D3DAD2E1B8C1C05B19875B6659F4DE23C3B667BF297BA9AA47740787137D896D5724E4C70A825F872C9EA60D2EDF5"
+    "94ED910D1A099DAD3254E9242AE85ABDE4BA15168EAF0CA87A555FD56D10FBCA2907E3E83BA95368623B8C4686915CF9"
+    "94EDBB92A5ECB8AAD4736E56C691916B3F88140666CE9FA73D64C4EA95AD133C81A648152E44ACF96E36DD1E80FABE46"
+    "99EF4AEB15F178CEA1FE40DB2603138F130E740A19624526203B6351D0A3A94FA329C145786E679E7B82C71A38628AC8"
+  checkVector .p521
+    "00FAD06DAA62BA3B25D2FB40133DA757205DE67F5BB0018FEE8C86E1B68C7E75CAA896EB32F1F47C70855836A6D16FCC1466F6D8FBEC67DB89EC0C08B0E996B83538"
+    "01DAE2EA071F8110DC26882D4D5EAE0621A3256FC8847FB9022E2B7D28E6F10198B1574FDD03A9053C08A1854A168AA5A57470EC97DD5CE090124EF52A2F7ECBFFD3"
+    "00C328FAFCBD79DD77850370C46325D987CB525569FB63C5D3BC53950E6D4C5F174E25A1EE9017B5D450606ADD152B534931D7D4E8455CC91F9B15BF05EC36E377FA"
+    "00617CCE7CF5064806C467F678D3B4080D6F1CC50AF26CA209417308281B68AF282623EAA63E5B5C0723D8B8C37FF0777B1A20F8CCB1DCCC43997F1EE0E44DA4A67A"
+
+private def randomCases : IO Unit := do
+  check ((← HaclStar.Random.bytes 0).isEmpty && (← HaclStar.Random.bytes 1048576).size == 1048576)
+    "incorrect OS entropy width"
+  for action in [HaclStar.Random.bytes 1048577, HaclStar.Random.rawBytes 1048577,
+      HaclStar.Random.bytes (2^100), HaclStar.Random.sampleRSABlinding (.mk #[2])] do
+    let failed ← try
+      let _ ← action
+      pure false
+    catch _ => pure true
+    check failed "invalid entropy request accepted"
+  check ((← HaclStar.Random.sampleX25519Private).size == 32 &&
+    (← HaclStar.Random.sampleMLKEMSeed).size == 64 && (← HaclStar.Random.sampleMLKEMCoins).size == 32)
+    "key exchange randomness width"
+  for curve in curves do
+    check (validScalar curve (← HaclStar.Random.sampleScalar curve)) "out-of-range EC draw"
+  for modulus in [ByteArray.mk #[0, 15], ByteArray.mk #[1, 0, 5], bytes 256 0xff] do
+    let blind ← HaclStar.Random.sampleRSABlinding modulus
+    let n := RSA.os2ip modulus
+    let r := RSA.os2ip blind
+    check (blind.size == modulus.size && 1 < r && r < n && Nat.gcd r n == 1)
+      "invalid RSA blinding value"
+
 def main (args : List String) : IO Unit := do
   let some certificate := args.head? | throw (IO.userError "P384 certificate path required")
   let directory := (System.FilePath.mk certificate).parent.getD "."
@@ -253,4 +316,6 @@ def main (args : List String) : IO Unit := do
   derCases
   nativeCases directory
   zeroSCases directory
-  IO.println "ECDSA: nine independent curve/hash vectors, strict DER boundaries, fixed nonces, native input guards and zero-s rejection passed"
+  deterministicCases
+  randomCases
+  IO.println "ECDSA and entropy checks passed including the RFC 6979 vectors"

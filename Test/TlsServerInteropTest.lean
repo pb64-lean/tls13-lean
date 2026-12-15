@@ -214,7 +214,7 @@ private def retryHandshake (clientConfig : Client.Config) (serverConfig : Server
     | none => #[.x25519, .secp256r1]
     | some .x25519 => #[]
     | _ => #[.x25519]
-  let first ← clientResult (Client.start {clientConfig with initialKeyShareGroups := some eager})
+  let first ← clientResult (Client.start {clientConfig with initialKeyShareGroups := some eager, requestTickets := false})
   let firstMsg ← retryMessage label first.wireBytes false false
   let ch1 ← handshakeResult (Handshake.parseClientHello firstMsg)
   expectEq s!"{label} CH1 shares" (ch1.keyShares.map (·.group)) eager
@@ -304,20 +304,20 @@ private def retryCookieBoundary (client : Client.Config) (server : Server.Config
 
 private def retryMatrix (pem : String) (client : Client.Config) (server : Server.Config) :
     IO Unit := do
-  -- A minimal X25519 offer has a 136-byte body before the six-byte cookie
+  -- A minimal X25519 offer has a 142-byte body (including PSK modes) before the six-byte cookie
   -- framing. Deferring the share leaves exactly the same room in CH2.
   let minimal : Client.Config := {
     clientRandom := client.clientRandom, x25519Private := client.x25519Private }
   let deferred := {minimal with initialKeyShareGroups := some #[]}
-  retryCookieBoundary minimal server none 65394
-  retryCookieBoundary deferred server (some .x25519) 65394
+  retryCookieBoundary minimal server none 65388
+  retryCookieBoundary deferred server (some .x25519) 65388
   -- An extra advertised group costs two bytes. Replace an existing P-256
   -- share with X25519, then exercise the largest (1216-byte) client share.
   retryCookieBoundary {minimal with
     p256Private := some ((fill 31 0).push 1)
-    initialKeyShareGroups := some #[.secp256r1]} server (some .x25519) 65392
+    initialKeyShareGroups := some #[.secp256r1]} server (some .x25519) 65386
   retryCookieBoundary {deferred with mlkemSeed := some (fill 64 0x31)}
-    {server with mlkemEntropy := some (fill 32 0x41)} (some .x25519mlkem768) 64208
+    {server with mlkemEntropy := some (fill 32 0x41)} (some .x25519mlkem768) 64202
   let trustStore ← x509Result (TLS13.X509.Chain.TrustStore.decodePEM pem)
   let some cert := trustStore.anchors[0]? | throw (IO.userError "missing HRR trust anchor")
   let scalar := fun width octet => (fill (width - 1) 0).push octet
@@ -342,6 +342,100 @@ private def retryMatrix (pem : String) (client : Client.Config) (server : Server
     -- Both HRR and CH2 must span several records with this cookie.
     retryHandshake {client with legacySessionId := .empty} server suite (some .x25519)
       (some (fill 20000 0x73))
+
+private def peekTests (client : Client.Config) (server : Server.Config)
+    (wire : ByteArray) : IO Unit := do
+  let (_, records) ← recordResult (({} : Record.Decoder).feed wire)
+  expectEq "peek input record count" records.size 1
+  let encoded := records[0]!.fragment
+  let frame := fun bytes => recordResult (Record.encodePlaintext .handshake bytes)
+  let first ← frame (encoded.extract 0 1)
+  let second ← frame (encoded.extract 1 3)
+  let body ← frame (encoded.extract 3 (encoded.size - 1))
+  let last ← frame (encoded.extract (encoded.size - 1) encoded.size)
+  let fragmented := first ++ second ++ body ++ last
+  for n in [:fragmented.size] do
+    expect "incomplete ClientHello routed"
+      (← serverResult (Server.peekClientHello (fragmented.extract 0 n))).isNone
+  let ccs ← recordResult (Record.encodePlaintext .changeCipherSpec (ByteArray.mk #[1]))
+  let buffered := fragmented ++ ccs
+  let some hello ← serverResult (Server.peekClientHello buffered)
+    | throw (IO.userError "complete fragmented ClientHello needed more input")
+  expectEq "peeked SNI" hello.serverName client.serverName
+  expectEq "peeked ALPN" hello.alpnProtocols client.alpnProtocols
+  let flight ← serverResult (Server.feed (Server.start server) buffered)
+  expectEq "routed SNI" flight.state.peerServerName hello.serverName
+  expectEq "replayed ClientHello" flight.state.phase .waitingClientFinished
+
+  expectUnexpectedRecord "peek accepted early CCS" (Server.peekClientHello (first ++ ccs))
+  expectUnexpectedRecord "peek accepted empty Handshake" (Server.peekClientHello (← frame .empty))
+  expectInterleaved "peek accepted extra ClientHello bytes"
+    (Server.peekClientHello (← frame (encoded.push 0)))
+  let fatal ← recordResult (Record.encodePlaintext .alert (ByteArray.mk #[2, 40]))
+  expectInterleaved "peek accepted interleaved alert" (Server.peekClientHello (first ++ fatal))
+  let .error (.peerAlert 2 40) := Server.peekClientHello fatal
+    | throw (IO.userError "peek did not propagate the peer alert")
+  let short ← recordResult (Record.encodePlaintext .alert (ByteArray.mk #[2]))
+  expectServerInvalidAlertLength "peek accepted short alert" 1 50 (Server.peekClientHello short)
+  let large ← frame (ByteArray.mk #[Handshake.clientHelloType, 1, 0, 1])
+  let .error (.handshakeTooLarge 65537 65536) := Server.peekClientHello large
+    | throw (IO.userError "peek accepted oversized ClientHello header")
+  let malformed ← frame (ByteArray.mk #[Handshake.clientHelloType, 0, 0, 0])
+  let .error (.invalidClientHelloEncoding _) := Server.peekClientHello malformed
+    | throw (IO.userError "peek failed to validate malformed ClientHello")
+
+/-- Only an authenticated peer KeyUpdate permits another update_requested.
+A local update_not_requested is still allowed while waiting. -/
+private def pendingKeyUpdates (client : Client.State) (server : Server.State) : IO Unit := do
+  let clientRequest ← clientResult (Client.requestKeyUpdate client true)
+  expectClientIllegalParameter "client repeated a pending peer KeyUpdate request"
+    (Client.requestKeyUpdate clientRequest.state true)
+  let clientLocal ← clientResult (Client.requestKeyUpdate clientRequest.state false)
+  expectClientIllegalParameter "client local update cleared a pending request"
+    (Client.requestKeyUpdate clientLocal.state true)
+  let serverReply ← serverResult (Server.feed server clientRequest.wireBytes)
+  let clientReady ← clientResult (Client.feed clientRequest.state serverReply.wireBytes)
+  let _ ← clientResult (Client.requestKeyUpdate clientReady.state true)
+
+  let serverRequest ← serverResult (Server.requestKeyUpdate server true)
+  expectServerIllegalParameter "server repeated a pending peer KeyUpdate request"
+    (Server.requestKeyUpdate serverRequest.state true)
+  let serverLocal ← serverResult (Server.requestKeyUpdate serverRequest.state false)
+  expectServerIllegalParameter "server local update cleared a pending request"
+    (Server.requestKeyUpdate serverLocal.state true)
+  let clientReply ← clientResult (Client.feed client serverRequest.wireBytes)
+  let serverReady ← serverResult (Server.feed serverRequest.state clientReply.wireBytes)
+  let _ ← serverResult (Server.requestKeyUpdate serverReady.state true)
+
+  -- Crossing requests also count as valid peer updates for both endpoints.
+  let clientCrossed ← clientResult (Client.feed clientRequest.state serverRequest.wireBytes)
+  let serverCrossed ← serverResult (Server.feed serverRequest.state clientRequest.wireBytes)
+  let _ ← clientResult (Client.requestKeyUpdate clientCrossed.state true)
+  let _ ← serverResult (Server.requestKeyUpdate serverCrossed.state true)
+
+/-- A bad header cannot erase an earlier alert, close, or committed response. -/
+private def serverFraming (client : Client.State) (server : Server.State) : IO Unit := do
+  let bad : ByteArray := ⟨#[99, 3, 3, 0, 0]⟩
+  let fatal ← clientResult (Client.sealFatalAlert client 40)
+  let .error (.peerAlert 2 40) := Server.feed server (fatal.wireBytes ++ bad)
+    | throw (IO.userError "server lost an earlier peer alert to a malformed header")
+  let close ← clientResult (Client.closeNotify client)
+  let closed ← serverResult (Server.feed server (close.wireBytes ++ bad))
+  expect "server lost a coalesced close_notify" closed.state.peerClosed
+
+  let request ← clientResult (Client.requestKeyUpdate client true)
+  let split ← serverResult (Server.feed server request.wireBytes)
+  let .error failure := Server.feedWithFailure server (request.wireBytes ++ bad)
+    | throw (IO.userError "server accepted a malformed header after KeyUpdate")
+  let .recordLayer (.unsupportedContentType 99) := failure.error
+    | throw (IO.userError s!"wrong trailing framing failure: {failure.error}")
+  expect "server lost the committed KeyUpdate response or its keys"
+    (!failure.wireBytes.isEmpty && failure.wireBytes == split.wireBytes &&
+     failure.state.writeKeys? == split.state.writeKeys? &&
+     failure.state.readKeys? == split.state.readKeys?)
+  let alert ← serverResult (Server.sealFailureAlert failure.state failure.error)
+  let .error (.peerAlert 2 10) := Client.feed request.state (failure.wireBytes ++ alert.wireBytes)
+    | throw (IO.userError "client could not authenticate committed response and fatal alert")
 
 def main : IO Unit := do
   let pem ← IO.FS.readFile (← resolveFixture "Test/Fixtures/Tls/server_cert.pem")
@@ -396,6 +490,7 @@ def main : IO Unit := do
     p256Accepted.state.phase .waitingEncryptedExtensions
 
   let clientHello ← clientResult (Client.start clientConfig)
+  peekTests clientConfig serverConfig clientHello.wireBytes
   -- A configured leaf whose present KeyUsage omits digitalSignature cannot
   -- justify the Ed25519 CertificateVerify operation, even if the private-key
   -- fixture itself has the right shape.
@@ -514,6 +609,8 @@ def main : IO Unit := do
   let serverDone ← serverResult
     (Server.feed serverFlight.state clientFinished.wireBytes)
   expect "server connected after client Finished" serverDone.state.connected
+  pendingKeyUpdates clientFinished.state serverDone.state
+  serverFraming clientFinished.state serverDone.state
 
   let request := "mainstream interop request".toUTF8
   let sealedRequest ← clientResult
@@ -723,22 +820,22 @@ def main : IO Unit := do
   expect "crossing update reopened the client write direction"
     clientCrossingUpdate.state.localClosed
 
-  -- This client does not implement resumption, so RFC 9846 requires it to
-  -- ignore NewSessionTicket without semantically parsing the body. Exercise a
-  -- deliberately malformed (empty) ticket body under valid record protection.
+  -- Malformed tickets are rejected without publishing a PSK.
   let malformedTicket ← handshakeResult
     (Handshake.frame Handshake.newSessionTicketType ByteArray.empty)
   let some serverTicketKeys := sealedResponse.state.writeKeys?
     | throw (IO.userError "server retained no application write keys")
-  let (serverAfterTicketKeys, malformedTicketWire) ← recordResult
+  let (_, malformedTicketWire) ← recordResult
     (Record.«seal» serverTicketKeys .handshake malformedTicket.encoded)
-  let serverAfterTicket := {
-    sealedResponse.state with writeKeys? := some serverAfterTicketKeys
-  }
-  let clientAfterTicket ← clientResult
-    (Client.feed receivedResponse.state malformedTicketWire)
-  expectEq "unsupported malformed NewSessionTicket was not ignored"
-    clientAfterTicket.state.phase .connected
+  match Client.feed receivedResponse.state malformedTicketWire with
+  | .error (.handshakeCodec _) => pure ()
+  | _ => throw (IO.userError "malformed ticket did not fail decoding")
+  let ticket ← handshakeResult (Handshake.encodeNewSessionTicket 300 47 (ByteArray.mk #[1]) "ticket".toUTF8)
+  let (serverAfterTicketKeys, ticketWire) ← recordResult
+    (Record.«seal» serverTicketKeys .handshake ticket.encoded)
+  let serverAfterTicket := { sealedResponse.state with writeKeys? := some serverAfterTicketKeys }
+  let clientAfterTicket ← clientResult (Client.feed receivedResponse.state ticketWire)
+  expectEq "NewSessionTicket retention" clientAfterTicket.state.receivedTickets.size 1
 
   -- AlertLevel is a legacy field in TLS 1.3. Classification comes from the
   -- description, so even a nonstandard level must not turn close_notify into

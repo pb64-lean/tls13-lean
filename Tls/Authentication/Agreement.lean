@@ -17,6 +17,7 @@ import all Tls.Handshake
 import all Tls.Server
 import all Tls.Server.Authentication
 import all Tls.Server.TranscriptLaws
+import all Tls.Client
 import all Tls.Client.Authentication
 import all Tls.Authentication.Signing
 import all Tls.Authentication.Keys
@@ -495,6 +496,17 @@ structure Pairing {config : Client.Config} {view : Client.State}
   serverExchanged : DhResult .native call.group (serverPrivate call.before call.group)
     clientPublic server.sharedSecret
 
+/-- An actual signed ServerHello has no selected identity. The client
+therefore used the zero-PSK branch even if it initially offered a ticket. -/
+theorem Pairing.noPSK {config : Client.Config} {view : Client.State}
+    {client : ClientKeySource config view} {call : Signing.ServerCall}
+    {server : Signing.ServerEmission call} (paired : Pairing client server) :
+    client.helloBefore.selectedPSK client.hello = none := by
+  have parsed := client.helloParsed
+  rw [paired.serverMessage] at parsed
+  have absent := Handshake.encodeServerHello_parsed_noPSK server.helloEncoded parsed
+  simp [Client.State.selectedPSK, Client.selectedTicket, absent]
+
 /-- All witnesses for one client exchange agree on the parsed ClientHello,
 including its cookie and the precise key_share list. -/
 theorem Pairing.same_client_hello {config : Client.Config} {view : Client.State}
@@ -739,6 +751,7 @@ def clientSendingDerivation {config : Client.Config} {view : Client.State}
     (client : ClientKeySource config view) : KeyDerivation :=
   applicationDerivation client.shared
     (client.finishedBefore.transcript ++ client.finishedMessage.encoded) "c ap traffic" client.finishedBefore.suite
+    (client.helloBefore.selectedPSK client.hello)
 
 /-- The server's pending key is derived from the exact authenticated client's
 shared secret and accepted server Finished, with the client-sending label. -/
@@ -756,7 +769,7 @@ theorem ServerPairing.receiving_refines {serverConfig : Server.Config} {state : 
   have same := Option.some.inj (installed.symm.trans (paired.pendingKeys.symm.trans selected))
   subst pending
   apply deriveTrafficKeys_refines
-  simp only [clientSendingDerivation, shared, transcript, message, paired.paired.suite]
+  simp only [clientSendingDerivation, shared, transcript, message, paired.paired.suite, paired.paired.noPSK]
   exact derived
 
 end Tls.Authentication.Agreement

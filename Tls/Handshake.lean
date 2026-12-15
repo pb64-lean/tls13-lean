@@ -552,6 +552,27 @@ private def cookieExtensionBytes : Option ByteArray → Except String ByteArray
     if cookie.isEmpty then throw "cookie must not be empty"
     encodeExtension cookieExtension (← encodeVector16 cookie)
 
+/-- A client can request fresh tickets without presenting a PSK. The
+single-identity payload, when present, must end the extension block. -/
+inductive PskOffer where
+  | disabled
+  | modes
+  | identity (data : ByteArray)
+  deriving Inhabited
+
+def PskOffer.extensions : PskOffer → List Extension
+  | .disabled => []
+  | .modes => [⟨pskKeyExchangeModesExtension, ByteArray.mk #[1, 1]⟩]
+  | .identity data => [⟨pskKeyExchangeModesExtension, ByteArray.mk #[1, 1]⟩,
+      ⟨preSharedKeyExtension, data⟩]
+
+/-- A single PSK identity and its binder, with all TLS vector lengths. -/
+def encodePskIdentity (ticket : ByteArray) (age : UInt32) (binder : ByteArray) :
+    Except String ByteArray := do
+  if ticket.isEmpty || binder.size < 32 then throw "invalid PSK identity or binder"
+  let identity := appendUInt32 (← encodeVector16 ticket) age
+  return (← encodeVector16 identity) ++ (← encodeVector16 (← encodeVector8 binder))
+
 /-- ClientHello inputs. Retry preserves the original random, session ID,
 configured groups and preferences. -/
 structure ClientHelloConfig where
@@ -573,6 +594,7 @@ structure ClientHelloConfig where
   sends every share. An empty array invites a key-share retry. -/
   offeredKeyShareGroups : Option (Array NamedGroup) := none
   cookie : Option ByteArray := none
+  pskOffer : PskOffer := .disabled
   deriving Inhabited
 
 /-- Encode a client ALPN offer: a ProtocolNameList of length-prefixed names. -/
@@ -725,6 +747,7 @@ def encodeClientHello (cfg : ClientHelloConfig) : Except String Message := do
   extensions := extensions ++ (← serverNameExtensionBytes cfg.serverName)
   extensions := extensions ++ (← alpnExtensionBytes cfg.alpnProtocols)
   extensions := extensions ++ (← cookieExtensionBytes cfg.cookie)
+  extensions := extensions ++ extensionsBytes cfg.pskOffer.extensions
 
   let mut body := appendUInt16 ByteArray.empty legacyTls12Version
   body := body ++ cfg.random
@@ -821,9 +844,17 @@ private def serverKeyShareData (extensions : Array Extension) :
     Except ServerHandshakeError ByteArray := do
   checkSelectedVersion extensions
   checkNoCookie extensions
-  let share ← Except.mapError ServerHandshakeError.malformed
-    (requireExtension extensions keyShareExtension "key_share")
-  pure share.data
+  let selected := findExtension? extensions preSharedKeyExtension
+  if let some ext := selected then
+    unless ext.data.size == 2 do
+      throw (.malformed "ServerHello selected_identity must contain exactly one uint16")
+  match findExtension? extensions keyShareExtension with
+  | some share => pure share.data
+  | none =>
+    -- The only PSK mode offered by this client is psk_dhe_ke.
+    if selected.isSome then
+      throw (.illegalParameter "PSK selection without key_share under psk_dhe_ke")
+    throw (.malformed "ServerHello is missing key_share")
 
 /-- The ServerHello key_share extension body: one `group ‖ uint16 key` entry.
 Split out so `parseServerHello` stays a flat `if`/`match` chain. -/
@@ -1045,6 +1076,17 @@ structure EncryptedExtensions where
   encoded : ByteArray
   deriving Inhabited, BEq
 
+/-- RFC 9846 §4.3 restricts pre_shared_key to ClientHello and ServerHello. -/
+private def checkNoPsk (extensions : Array Extension) : Except ServerHandshakeError Unit :=
+  if (findExtension? extensions preSharedKeyExtension).isSome then
+    .error (.illegalParameter "pre_shared_key outside ClientHello or ServerHello")
+  else .ok ()
+
+private def checkEncryptedExtensions (extensions : Array Extension) :
+    Except ServerHandshakeError Unit := do
+  checkNoCookie extensions
+  checkNoPsk extensions
+
 /-- Parse EncryptedExtensions. (Written as a pure `if`/`match` chain so
 `encodeEncryptedExtensions_parse_none`/`_some` below can evaluate it.) -/
 def parseEncryptedExtensionsDetailed (msg : Message) :
@@ -1059,7 +1101,7 @@ def parseEncryptedExtensionsDetailed (msg : Message) :
         match parseExtensions extensionBytes with
         | .error e => .error (.malformed e)
         | .ok extensions =>
-          match checkNoCookie extensions with
+          match checkEncryptedExtensions extensions with
           | .error e => .error e
           | .ok () => .ok { extensions, encoded := msg.encoded }
   else
@@ -1262,8 +1304,7 @@ structure NewSessionTicket where
   encoded : ByteArray
   deriving Inhabited, BEq
 
-/-- The early_data check applied to a parsed NewSessionTicket extension list.
-Split out so `parseNewSessionTicket` stays a flat `if`/`match` chain. -/
+/-- The early_data check applied to a parsed NewSessionTicket extension list. -/
 private def checkTicketEarlyData (extensions : Array Extension) :
     Except String Unit :=
   match findExtension? extensions earlyDataExtension with
@@ -1275,9 +1316,8 @@ private def checkTicketEarlyData (extensions : Array Extension) :
         .error
           "NewSessionTicket early_data extension must contain uint32 max_early_data_size"
 
-/-- Parse a NewSessionTicket. (Written as a pure `if`/`match` chain so
-`encodeNewSessionTicket_parse` below can evaluate it.) -/
-def parseNewSessionTicket (msg : Message) : Except String NewSessionTicket :=
+/-- Decode the NewSessionTicket body before checking extension placement. -/
+private def decodeNewSessionTicket (msg : Message) : Except String NewSessionTicket :=
   if msg.msgType == newSessionTicketType then
     match ({ bytes := msg.body } : Reader).readUInt32 with
     | .error e => .error e
@@ -1306,14 +1346,22 @@ def parseNewSessionTicket (msg : Message) : Except String NewSessionTicket :=
                     match parseExtensions extensionBytes with
                     | .error e => .error e
                     | .ok extensions =>
-                      match checkTicketEarlyData extensions with
-                      | .error e => .error e
-                      | .ok () =>
-                        .ok { ticketLifetime := lifetime, ticketAgeAdd := ageAdd,
-                              ticketNonce := nonce, ticket, extensions,
-                              encoded := msg.encoded }
+                      .ok { ticketLifetime := lifetime, ticketAgeAdd := ageAdd,
+                            ticketNonce := nonce, ticket, extensions,
+                            encoded := msg.encoded }
   else
     .error s!"expected NewSessionTicket ({newSessionTicketType}), got {msg.msgType}"
+
+/-- Distinguish misplaced extensions from malformed ticket encodings. -/
+def parseNewSessionTicketDetailed (msg : Message) :
+    Except ServerHandshakeError NewSessionTicket := do
+  let ticket ← Except.mapError ServerHandshakeError.malformed (decodeNewSessionTicket msg)
+  checkNoPsk ticket.extensions
+  Except.mapError ServerHandshakeError.malformed (checkTicketEarlyData ticket.extensions)
+  pure ticket
+
+def parseNewSessionTicket (msg : Message) : Except String NewSessionTicket :=
+  Except.mapError ServerHandshakeError.render (parseNewSessionTicketDetailed msg)
 
 /-- Build a NewSessionTicket carrying no extensions. Mirrors
 `parseNewSessionTicket`: the same lifetime and non-empty-ticket checks, in the
@@ -3508,7 +3556,7 @@ private theorem parseEncryptedExtensions_of_body {msg : Message}
     (hesz : ∀ e ∈ l, e.data.size < 2 ^ 16)
     (hdist :
       l.Pairwise (fun a b => (a.extensionType == b.extensionType) = false))
-    (noCookie : checkNoCookie l.toArray = .ok ()) :
+    (allowed : checkEncryptedExtensions l.toArray = .ok ()) :
     parseEncryptedExtensions msg =
       .ok { extensions := l.toArray, encoded := msg.encoded } := by
   apply parseEncryptedExtensions_of_detailed
@@ -3520,7 +3568,7 @@ private theorem parseEncryptedExtensions_of_body {msg : Message}
     (UInt16.ofNat (extensionsBytes l).size) ++ extensionsBytes l)
     (off := 2 + (extensionsBytes l).size) (context := "EncryptedExtensions")
     (by rw [ByteArray.size_append]; rfl)]
-  simp only [parseExtensions_extensionsBytes l hesz hdist, noCookie]
+  simp only [parseExtensions_extensionsBytes l hesz hdist, allowed]
 
 /-- **Parse inverts encode for EncryptedExtensions** with no ALPN selection:
 the message carries an empty extension list. -/
@@ -4121,7 +4169,7 @@ theorem encodeNewSessionTicket_parse {ticketLifetime ticketAgeAdd : UInt32}
                   (UInt16.ofNat ByteArray.empty.size)).size = 2 from rfl,
                 show ByteArray.empty.size = 0 from rfl]
               omega
-            unfold parseNewSessionTicket
+            unfold parseNewSessionTicket parseNewSessionTicketDetailed decodeNewSessionTicket
             rw [hty, if_pos (show (newSessionTicketType == newSessionTicketType)
               = true from rfl)]
             simp only [h1]

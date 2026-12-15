@@ -1,6 +1,7 @@
 module
 
 public import Tls.Handshake
+public import HaclStar.AesGcm
 public import HaclStar.ConstantTime
 public import HaclStar.Hmac
 public import TLS13.KeySchedule
@@ -18,6 +19,8 @@ structure Session where
   version : UInt16
   cipherSuite : UInt16
   createdAt : UInt64
+  /-- The first ticket's creation time survives every renewal. -/
+  originalCreatedAt : UInt64 := createdAt
   secret : ByteArray
   extMasterSecret : Bool
   peerCertificates : Array ByteArray := #[]
@@ -47,6 +50,123 @@ def unixSeconds (now : Int) : UInt64 :=
 
 def expired (now : Int) (createdAt : UInt64) : Bool :=
   now - createdNanoseconds createdAt > 604800000000000
+
+/-! ## Authenticated, versioned server tickets
+
+The wire image is keyId[4] || nonce[12] || ciphertext || GCM tag[16].
+The domain separator and key ID are authenticated as additional data. All
+integers in the plaintext are big-endian, with a single encoding per field.
+Listeners must scope keys to a single authentication policy and use a fresh
+nonce for each issuance under a given AES key. -/
+
+structure TicketKey where
+  keyId : ByteArray
+  secret : ByteArray
+
+structure KeyRing where
+  /-- The first entry encrypts. Older entries can still decrypt. -/
+  keys : Array TicketKey
+
+def KeyRing.valid (ring : KeyRing) : Bool := Id.run do
+  if ring.keys.isEmpty then return false
+  let mut ids := #[]
+  for key in ring.keys do
+    if key.keyId.size != 4 || key.secret.size != 32 || ids.contains key.keyId then return false
+    ids := ids.push key.keyId
+  return true
+
+private def appendTime (out : ByteArray) (time : UInt64) : ByteArray := Id.run do
+  let mut out := out
+  for i in [:8] do
+    out := out.push (time >>> ((7 - i) * 8).toUInt64).toUInt8
+  return out
+
+private def readTime (cursor : Handshake.Reader) : Option (UInt64 × Handshake.Reader) := do
+  let (hi, cursor) ← cursor.readUInt32.toOption
+  let (lo, cursor) ← cursor.readUInt32.toOption
+  return (hi.toUInt64 <<< 32 ||| lo.toUInt64, cursor)
+
+private def appendArray (out : ByteArray) (items : Array ByteArray) : Option ByteArray := do
+  let mut out := out ++ (← (Handshake.encodeLength16 items.size).toOption)
+  for item in items do
+    guard (out.size + 2 + item.size ≤ HaclStar.AesGcm.maxPlaintextBytes)
+    out := out ++ (← (Handshake.encodeVector16 item).toOption)
+  return out
+
+private def readArray (cursor : Handshake.Reader) : Option (Array ByteArray × Handshake.Reader) := do
+  let (count, start) ← cursor.readUInt16.toOption
+  guard (2 * count.toNat ≤ start.remaining)
+  let mut cursor := start
+  let mut items := #[]
+  for _ in [:count.toNat] do
+    let (item, next) ← cursor.readVector16.toOption
+    items := items.push item
+    cursor := next
+  return (items, cursor)
+
+private def encodeSession (session : Session) : Option ByteArray := do
+  let header := Handshake.appendUInt16 (Handshake.appendUInt16 .empty session.version) session.cipherSuite
+  let header := appendTime (appendTime header session.createdAt) session.originalCreatedAt
+  guard (!session.secret.isEmpty)
+  let secret ← (Handshake.encodeVector8 session.secret).toOption
+  let out ← appendArray ((header ++ secret).push (if session.extMasterSecret then 1 else 0))
+    session.peerCertificates
+  guard (out.size + 2 + session.ocspResponse.size ≤ HaclStar.AesGcm.maxPlaintextBytes)
+  let ocsp ← (Handshake.encodeVector16 session.ocspResponse).toOption
+  appendArray (out ++ ocsp) session.signedCertificateTimestamps
+
+private def decodeSession (bytes : ByteArray) : Option Session := do
+  let (version, cursor) ← ({bytes} : Handshake.Reader).readUInt16.toOption
+  let (cipherSuite, cursor) ← cursor.readUInt16.toOption
+  let (createdAt, cursor) ← readTime cursor
+  let (originalCreatedAt, cursor) ← readTime cursor
+  let (secret, cursor) ← cursor.readVector8.toOption
+  let (flag, cursor) ← cursor.readUInt8.toOption
+  guard (!secret.isEmpty && flag ≤ 1)
+  let (peerCertificates, cursor) ← readArray cursor
+  let (ocspResponse, cursor) ← cursor.readVector16.toOption
+  let (signedCertificateTimestamps, cursor) ← readArray cursor
+  guard cursor.atEnd
+  return {
+    version, cipherSuite, createdAt, originalCreatedAt, secret, extMasterSecret := flag == 1
+    peerCertificates, ocspResponse, signedCertificateTimestamps}
+
+private def ticketAAD (keyId : ByteArray) : ByteArray :=
+  "tls13-lean session ticket v1".toUTF8 ++ keyId
+
+def sealAuthenticated (ring : KeyRing) (nonce12 : ByteArray) (session : Session) : Option ByteArray := do
+  guard (ring.valid && nonce12.size == 12)
+  let key ← ring.keys[0]?
+  let plaintext ← encodeSession session
+  let ciphertext ← (HaclStar.AesGcm.seal .aes256 key.secret nonce12 (ticketAAD key.keyId) plaintext).toOption
+  return key.keyId ++ nonce12 ++ ciphertext
+
+def openAuthenticated (ring : KeyRing) (ticket : ByteArray) : Option Session := do
+  guard (ring.valid && 32 ≤ ticket.size && ticket.size ≤ HaclStar.AesGcm.maxPlaintextBytes + 32)
+  let keyId := ticket.extract 0 4
+  let key ← ring.keys.find? (·.keyId == keyId)
+  let plaintext ← (HaclStar.AesGcm.open .aes256 key.secret (ticket.extract 4 16)
+    (ticketAAD keyId) (ticket.extract 16 ticket.size)).toOption
+  decodeSession plaintext
+
+private def validTimes (now skew : Int) (session : Session) : Bool :=
+  0 ≤ skew && createdNanoseconds session.createdAt ≤ now + skew &&
+  createdNanoseconds session.originalCreatedAt ≤ now + skew &&
+  createdNanoseconds session.originalCreatedAt ≤ createdNanoseconds session.createdAt + skew &&
+  !expired now session.createdAt && !expired now session.originalCreatedAt
+
+/-- One connection's ticket capability. Check both clocks here so the
+generic provider's admission and expiry rules remain unchanged. -/
+def authenticatedConfig (ring : KeyRing) (nonce12 ageAdd4 : ByteArray)
+    (nowNanoseconds : Int) (maxClockSkewNanos : Int := 60_000_000_000) : Config where
+  «open» := fun ticket => do
+    let session ← openAuthenticated ring ticket
+    if validTimes nowNanoseconds maxClockSkewNanos session then some session else none
+  «seal» := fun session => do
+    guard (ageAdd4.size == 4 && validTimes nowNanoseconds maxClockSkewNanos session)
+    sealAuthenticated ring nonce12 session
+  timeNanoseconds := nowNanoseconds
+  ageAdd := ageAdd4
 
 structure Identity where
   label : ByteArray

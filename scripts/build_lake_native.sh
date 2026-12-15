@@ -136,7 +136,7 @@ compile "$work/mlkem_native/mlkem/mlkem_native.c" "${mlkem[@]}" -std=c90 -Wall -
 
 # Match the C sources in HaclStar/BUILD.bazel. Lake also traces their three headers.
 for source in aes_gcm_shim.c hacl_shim.c mlkem_shim.c nist_ec_shim.c \
-    pbkdf2_shim.c rsa_shim.c signature_shim.c; do
+    pbkdf2_shim.c random_shim.c rsa_shim.c signature_shim.c; do
     compile "$root/HaclStar/shim/$source" -std=gnu11 -Wall -Wextra -Werror -I "$lean_include" \
         "${bearssl[@]}" -I "$work/fiat_crypto/fiat-c/src" "${hacl[@]}" "${mlkem[@]}"
 done

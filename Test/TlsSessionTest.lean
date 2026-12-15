@@ -1,5 +1,6 @@
-import Tls.Client
-import Tls.Server
+module
+
+import all Tls.Runtime
 import HaclStar.Hex
 
 open Tls
@@ -29,7 +30,9 @@ private def session (suite : CipherSuite) (width : Nat := 32) : SessionTicket.Se
 private def saved (state : SessionTicket.Session) : ByteArray :=
   state.secret ++ ByteArray.mk #[
     (state.createdAt >>> 24).toUInt8, (state.createdAt >>> 16).toUInt8,
-    (state.createdAt >>> 8).toUInt8, state.createdAt.toUInt8]
+    (state.createdAt >>> 8).toUInt8, state.createdAt.toUInt8,
+    (state.originalCreatedAt >>> 24).toUInt8, (state.originalCreatedAt >>> 16).toUInt8,
+    (state.originalCreatedAt >>> 8).toUInt8, state.originalCreatedAt.toUInt8]
 private def ticketConfig (suite : CipherSuite) (width : Nat := 32) : SessionTicket.Config := {
   «open» := fun label => if label == "ticket".toUTF8 then some (session suite width) else none
   «seal» := fun state => some (saved state)
@@ -58,6 +61,7 @@ private def makeHello (base : Handshake.ClientHello) (group : Handshake.NamedGro
     (signatures : Bool := false) (extras : List Handshake.Extension := []) : IO Handshake.Message := do
   let mut extensions := []
   for ext in base.extensions do
+    if ext.extensionType == Handshake.pskKeyExchangeModesExtension then continue
     if ext.extensionType == Handshake.supportedGroupsExtension then
       extensions := extensions ++ [Handshake.clientSupportedGroupsExtension [group.toUInt16]]
     else if ext.extensionType == Handshake.keyShareExtension then
@@ -143,8 +147,9 @@ private def finishResume (initial : Client.Output) (hello : Handshake.Message)
   check (ticket.ticketLifetime == 604800 && ticket.ticketAgeAdd == 0x04030201 &&
     ticket.ticketNonce.isEmpty && ticket.extensions.isEmpty) "NST fields differ from source"
   let expectedSession ← need (SessionTicket.issueSession (ticketConfig suite) suite master transcript cf)
-  check (ticket.ticket == saved expectedSession && expectedSession.createdAt == 200)
-    "refreshed TLS13 ticket retained old secret/time or used wrong transcript"
+  check (ticket.ticket == saved {expectedSession with originalCreatedAt := 100} &&
+      expectedSession.createdAt == 200)
+    "renewal changed the original creation time or used the wrong transcript"
   check ((← need flight.state.writeKeys?).seq == 1 && sAppNext.seq == 1)
     "NST did not advance the application write epoch"
   let cAppKeys ← result (Record.deriveTrafficKeys cApp suite)
@@ -611,7 +616,136 @@ private def requestedTicketClock (certificate : ByteArray) : IO Unit := do
           "resumed request-only identity was lost, requested afresh or published before Finished"
 
 
-def main (args : List String) : IO Unit := do
+private def cachedTicket : Client.ResumptionTicket := {
+  ticket := "ticket".toUTF8, psk := (session .aes128GcmSha256).secret
+  suite := .aes128GcmSha256, ticketAgeAdd := 71, receivedAtNanos := 0, lifetimeSeconds := 2 }
+
+private def checkTicketNames (certificate : ByteArray) : IO Unit := do
+  let leaf ← result (TLS13.X509.Certificate.decode certificate)
+  let ticket := {cachedTicket with peerCertificates := #[leaf]}
+  for (hostname, sni, permitted) in [
+      ("localhost", "localhost", true), ("127.0.0.1", "localhost", true),
+      ("localhost", "other.example", false), ("other.example", "localhost", false)] do
+    let initial ← result (Client.startAuthenticated {client ticket.suite with
+      resumptionTicket := some ticket, serverName := some sni} {
+        trustStore := {anchors := #[leaf]}, now := leaf.tbsCertificate.validity.notBefore.unixSeconds,
+        hostname})
+    let hello ← helloOf initial
+    let offer ← result (SessionTicket.parseOffer hello)
+    check (hello.serverName == some sni && offer.dhe &&
+      (!offer.identities.isEmpty) == permitted && initial.state.offeredTicket?.isSome == permitted)
+      "cached ticket did not require both the authenticated hostname and SNI"
+
+/-- Sample each clock independently. The renewed ticket has two seconds left
+on the client, but the server's original seven-day lifetime ends after one. -/
+private def delayedRetry (certificate : ByteArray) : IO Unit := do
+  let ring : SessionTicket.KeyRing := {keys := #[⟨bytes 4 1, bytes 32 2⟩]}
+  let suite := cachedTicket.suite
+  let issued := {session suite with createdAt := 604800, originalCreatedAt := 1}
+  let label ← need (SessionTicket.sealAuthenticated ring (bytes 12 3) issued)
+  let now := SessionTicket.createdNanoseconds issued.createdAt
+  let ticket := {cachedTicket with ticket := label, receivedAtNanos := now}
+  let config := fun time => SessionTicket.authenticatedConfig ring (bytes 12 4) (bytes 4 5) time
+  let initial ← result (Client.start {client suite with
+    resumptionTicket := some ticket, nowNanos := now, initialKeyShareGroups := some #[],
+    legacySessionId := .empty})
+  check (initial.state.offeredTicket?.isSome) "fresh ticket omitted from ClientHello1"
+  let start := Server.start {server certificate suite with ticketConfig := some (config now)}
+  let retry ← result (Server.feed start initial.wireBytes)
+  check (retry.state.phase == .waitingSecondClientHello) "expected HelloRetryRequest"
+  for delayMs in [125, 1001, 2001] do
+    let later := now + Int.ofNat delayMs * 1000000
+    -- Drive the same clock refresh as connect and accept, without sleeping.
+    let .ok second := (Tls.IO.Session.client initial.state #[]).feed retry.wireBytes later
+      | throw (IO.userError "runtime rejected HelloRetryRequest")
+    let .client clientState _ := second.session
+    let offer ← result (SessionTicket.parseOffer (← helloOf {
+      state := clientState, wireBytes := second.wireBytes }))
+    let expected := if delayMs < 2000 then
+      #[⟨label, ticket.ticketAgeAdd + delayMs.toUInt32⟩] else (#[] : Array SessionTicket.Identity)
+    check (offer.identities == expected && offer.dhe &&
+      clientState.offeredTicket?.isNone == expected.isEmpty) "stale ticket age or expired PSK in ClientHello2"
+    let .ok flight := (Tls.IO.Session.server retry.state).feed second.wireBytes later (some config)
+      | throw (IO.userError "runtime rejected ClientHello2")
+    let .server serverState := flight.session
+    check (serverState.resumed == (delayMs ≤ 1000)) "server admitted an expired ticket across HRR"
+    let finished ← result (Client.feed clientState flight.wireBytes)
+    check ((← result (Server.feed serverState finished.wireBytes)).state.connected)
+      "retry failed to complete after ticket admission or fallback"
+
+private def expectClientAlert (state : Client.State) (input : ByteArray)
+    (code : UInt8) (label : String) : IO Unit := do
+  match Client.feedWithFailure state input with
+  | .ok _ => throw (IO.userError s!"accepted {label}")
+  | .error failed =>
+    check (failed.error.fatalAlertDescription? == some code) s!"wrong alert for {label}: {failed.error}"
+
+private def pskExtensionAlerts (certificate : ByteArray) : IO Unit := do
+  let initial ← result (Client.start {client cachedTicket.suite with resumptionTicket := some cachedTicket})
+  let flight ← result (Server.feed (Server.start (server certificate cachedTicket.suite)) initial.wireBytes)
+  check flight.state.resumed "PSK alert fixture did not negotiate resumption"
+  let message ← first flight
+  let hello ← result (Handshake.parseServerHello message)
+  let replaceExtensions := fun extensions => do
+    let body := message.body.extract 0 (38 + hello.legacySessionIdEcho.size)
+    let encoded ← result (Handshake.encodeVector16 (Handshake.extensionsBytes extensions))
+    wire (← result (Handshake.frame Handshake.serverHelloType (body ++ encoded)))
+  let malformed := hello.extensions.toList.map fun ext =>
+    if ext.extensionType == Handshake.preSharedKeyExtension then {ext with data := ext.data.push 0} else ext
+  expectClientAlert initial.state (← replaceExtensions malformed) 50 "three-byte selected_identity"
+  let missingShare := hello.extensions.toList.filter (·.extensionType != Handshake.keyShareExtension)
+  expectClientAlert initial.state (← replaceExtensions missingShare) 47 "PSK without required key_share"
+  let misplaced ← result (Handshake.encodeVector16
+    (Handshake.extensionsBytes [⟨Handshake.preSharedKeyExtension, bytes 2 0⟩]))
+  let waiting ← result (Client.feed initial.state (← wire message))
+  let ee ← result (Handshake.frame Handshake.encryptedExtensionsType misplaced)
+  let (_, eeWire) ← result (Record.seal (← need waiting.state.readKeys?) .handshake ee.encoded)
+  expectClientAlert waiting.state eeWire 47 "PSK in EncryptedExtensions"
+  let completed ← result (Client.feed initial.state flight.wireBytes)
+  let ticket ← result (Handshake.encodeNewSessionTicket 1 0 .empty "new".toUTF8)
+  let nst ← result (Handshake.frame Handshake.newSessionTicketType
+    (ticket.body.extract 0 (ticket.body.size - 2) ++ misplaced))
+  let (_, ticketWire) ← result (Record.seal (← need completed.state.readKeys?) .handshake nst.encoded)
+  expectClientAlert completed.state ticketWire 47 "PSK in NewSessionTicket"
+
+private def authenticatedCodec : IO Unit := do
+  let oldKey : SessionTicket.TicketKey := {keyId := bytes 4 1, secret := bytes 32 2}
+  let newKey : SessionTicket.TicketKey := {keyId := bytes 4 3, secret := bytes 32 4}
+  let oldRing : SessionTicket.KeyRing := {keys := #[oldKey]}
+  let rotated : SessionTicket.KeyRing := {keys := #[newKey, oldKey]}
+  let data := {session .aes256GcmSha384 48 with
+    createdAt := 12345678900, originalCreatedAt := 12345678000, extMasterSecret := true
+    peerCertificates := #["peer".toUTF8, "issuer".toUTF8]
+    ocspResponse := "status".toUTF8, signedCertificateTimestamps := #[bytes 9 0, bytes 42 13]}
+  let ticket ← need (SessionTicket.sealAuthenticated oldRing (bytes 12 5) data)
+  check (SessionTicket.openAuthenticated rotated ticket == some data)
+    "key rotation lost a session field"
+  let fresh ← need (SessionTicket.sealAuthenticated rotated (bytes 12 6) data)
+  check (fresh.extract 0 4 == newKey.keyId && (SessionTicket.openAuthenticated oldRing fresh).isNone)
+    "ticket was not issued by the active key"
+  for invalid in [ticket.extract 0 31, ticket.extract 0 (ticket.size-1), ticket.push 0,
+      ticket.set! 4 0, ticket.set! 16 (ticket[16]! ^^^ 1),
+      ticket.set! (ticket.size-1) (ticket[ticket.size-1]! ^^^ 1)] do
+    check ((SessionTicket.openAuthenticated rotated invalid).isNone) "tampered ticket accepted"
+  let renamed : SessionTicket.KeyRing := {keys := #[{oldKey with keyId := newKey.keyId}]}
+  check ((SessionTicket.openAuthenticated renamed (newKey.keyId ++ ticket.extract 4 ticket.size)).isNone)
+    "key ID was not authenticated"
+  for keys in [#[], #[oldKey, oldKey], #[{oldKey with keyId := bytes 3 1}],
+      #[{oldKey with secret := bytes 31 2}], #[{oldKey with secret := bytes 33 2}]] do
+    check ((SessionTicket.sealAuthenticated {keys} (bytes 12 7) data).isNone &&
+      (SessionTicket.openAuthenticated {keys} ticket).isNone) "invalid key ring accepted"
+  check ((SessionTicket.sealAuthenticated rotated (bytes 11 5) data).isNone &&
+    (SessionTicket.sealAuthenticated rotated (bytes 12 8) {data with ocspResponse := bytes 17000 0}).isNone)
+    "invalid nonce or oversized session accepted"
+  let now := SessionTicket.createdNanoseconds data.createdAt
+  let deadline := SessionTicket.createdNanoseconds data.originalCreatedAt + 604800000000000
+  let config := fun time => SessionTicket.authenticatedConfig rotated (bytes 12 9) (bytes 4 10) time
+  check (((config (now - 60000000000)).open ticket).isSome &&
+    ((config (now - 60000000001)).open ticket).isNone) "ticket future skew boundary"
+  check (((config deadline).open ticket).isSome && ((config (deadline + 1)).open ticket).isNone &&
+    ((config (deadline + 1)).seal data).isNone) "ticket renewal extended the seven-day limit"
+
+public def main (args : List String) : IO Unit := do
   let [certificatePath] := args | throw (IO.userError "expected Ed25519 certificate fixture")
   let chain ← result (TLS13.X509.PEM.decodeCertificates (← IO.FS.readFile certificatePath))
   let certificate ← need chain[0]?
@@ -621,4 +755,8 @@ def main (args : List String) : IO Unit := do
   legacyVersions certificate
   requestedCertificates certificate
   requestedTicketClock certificate
+  checkTicketNames certificate
+  delayedRetry certificate
+  pskExtensionAlerts certificate
+  authenticatedCodec
   IO.println "TLS13 tickets, original transcripts, requested certificates, deferred ticket clocks, coalesced failure nonces, direct/retry handshakes, and epoch ownership passed"

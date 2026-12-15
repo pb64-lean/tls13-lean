@@ -381,8 +381,9 @@ private theorem encodeClientHello_body {cfg : ClientHelloConfig} {msg : Message}
       clientKeyShareExtension (offeredKeyShares cfg)] ++
     optionalExtensions serverNameExtension nameData ++
     optionalExtensions alpnExtension alpnData ++
-    optionalExtensions cookieExtension cookieData
-  have wire : versions ++ groups ++ algorithms ++ keys ++ names ++ alpn ++ cookie =
+    optionalExtensions cookieExtension cookieData ++ cfg.pskOffer.extensions
+  have wire : versions ++ groups ++ algorithms ++ keys ++ names ++ alpn ++ cookie ++
+      extensionsBytes cfg.pskOffer.extensions =
       extensionsBytes extensions := by
     rw [hver, hgroups, halgorithms, hkeys, hnames, halpn, hcookie]
     cases nameData <;> cases alpnData <;> cases cookieData <;>
@@ -406,17 +407,19 @@ private theorem encodeClientHello_body {cfg : ClientHelloConfig} {msg : Message}
   · apply extension_sizes
     rw [← wire]
     exact hextSize
-  · cases nameData <;> cases alpnData <;> cases cookieData <;>
-      simp [extensions, optionalExtensions, clientKeyShareExtension,
+  · dsimp only [extensions]
+    cases nameData <;> cases alpnData <;> cases cookieData <;> cases cfg.pskOffer <;>
+      simp [PskOffer.extensions, optionalExtensions, clientKeyShareExtension,
         supportedVersionsExtension, supportedGroupsExtension, signatureAlgorithmsExtension,
-        keyShareExtension, serverNameExtension, alpnExtension, cookieExtension]
+        keyShareExtension, serverNameExtension, alpnExtension, cookieExtension, pskKeyExchangeModesExtension, preSharedKeyExtension]
   · simp [extensions]
-  · cases cookieData with
+  · dsimp only [extensions]
+    cases cookieData with
     | none =>
       change cfg.cookie = none at echoed
       rw [echoed]
-      cases nameData <;> cases alpnData <;> rfl
-    | some data => cases nameData <;> cases alpnData <;> exact echoed
+      cases nameData <;> cases alpnData <;> cases cfg.pskOffer <;> rfl
+    | some data => cases nameData <;> cases alpnData <;> cases cfg.pskOffer <;> exact echoed
 
 private theorem encodeClientHello_parse_offers {cfg : ClientHelloConfig}
     {msg : Message} {hello : ClientHello}

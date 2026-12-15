@@ -584,7 +584,8 @@ structure ResumedKeySchedule (state next : State) (hello : Handshake.ClientHello
   pendingDerived : Record.deriveTrafficKeys
     (TLS13.KeySchedule.deriveSecretFor state.suite.hash masterSecret "c ap traffic"
       (state.suite.hash.digest transcript)) state.suite = .ok pendingKeys
-  ticketIssued : issueTicketFlight (ticketStateWithIdentity state (sessionPeerIdentity selection.session))
+  ticketIssued : issueTicketFlight (ticketStateWithIdentity state (sessionPeerIdentity selection.session)
+    (some selection.session.originalCreatedAt))
     hello masterSecret transcript expectedFinished initialWriteKeys =
     .ok (writeKeys, ticketWire)
   readInstalled : next.readKeys? = some readKeys

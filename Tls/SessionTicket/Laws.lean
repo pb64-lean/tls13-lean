@@ -28,6 +28,25 @@ theorem expired_future (now : Int) (createdAt : UInt64)
   simp only [expired, decide_eq_false_iff_not]
   omega
 
+/-- The built-in provider adds its clock and cumulative-lifetime checks
+after successful authenticated decoding, before any binder is considered. -/
+theorem authenticatedConfig_open_source {ring : KeyRing} {nonce age ticket : ByteArray}
+    {now skew : Int} {session : Session}
+    (opened : (authenticatedConfig ring nonce age now skew).open ticket = some session) :
+    openAuthenticated ring ticket = some session ∧
+      0 ≤ skew ∧ createdNanoseconds session.createdAt ≤ now + skew ∧
+      createdNanoseconds session.originalCreatedAt ≤ now + skew ∧
+      createdNanoseconds session.originalCreatedAt ≤ createdNanoseconds session.createdAt + skew ∧
+      expired now session.createdAt = false ∧ expired now session.originalCreatedAt = false := by
+  simp only [authenticatedConfig, Bind.bind] at opened
+  obtain ⟨decoded, authenticated, opened⟩ := Option.bind_eq_some_iff.mp opened
+  split at opened
+  · rename_i valid
+    cases opened
+    exact ⟨authenticated, by simpa only [validTimes, Bool.and_eq_true, Bool.not_eq_true',
+      decide_eq_true_eq, and_assoc] using valid⟩
+  · cases opened
+
 theorem binder_construction (hash : TLS13.KeySchedule.Hash) (secret transcript : ByteArray) :
     binder hash secret transcript =
       hash.hmac
@@ -188,6 +207,17 @@ theorem issueSession_source {config : Config} {suite : CipherSuite}
     simp only [encoded, Except.toOption, Option.bind_some, Option.some.injEq] at issued
     subst session
     exact ⟨finished, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- The first issuance starts the lifetime clock at the current issue time.
+The resumed server path restores the earlier origin before sealing. -/
+theorem issueSession_originalCreatedAt {config : Config} {suite : CipherSuite}
+    {master transcript expectedFinished : ByteArray} {session : Session}
+    (issued : issueSession config suite master transcript expectedFinished = some session) :
+    session.originalCreatedAt = session.createdAt := by
+  simp only [issueSession, Bind.bind, Pure.pure] at issued
+  obtain ⟨_, _, issued⟩ := Option.bind_eq_some_iff.mp issued
+  cases issued
+  rfl
 
 theorem issue_source {config : Config} {suite : CipherSuite}
     {master transcript expectedFinished : ByteArray} {message : Handshake.Message}

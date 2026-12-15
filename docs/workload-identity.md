@@ -3,6 +3,9 @@
 Use `Tls.Client.Config.peerAuth` to authenticate a server. To require mutual
 TLS, also set `Tls.Client.Config.identity` and `Tls.Server.Config.clientAuth`.
 Once the handshake completes, use `state.verifiedPeerChain?` for authorization.
+With `Tls.IO`, pass a `peerAuth` policy to `connect` and a server identity
+and optional `clientAuth` policy to the `accept` resolver. Both connection
+handles expose `conn.verifiedPeerChain?`.
 
 ## Credentials and rotation
 
@@ -11,6 +14,26 @@ Once the handshake completes, use `state.verifiedPeerChain?` for authorization.
 `Tls.Identity.createWithKey chain signingKey purpose now requireExplicitPurpose`.
 The key type is `Tls.Signing.Key`. The chain is a leaf-first array of DER
 certificates, limited to ten certificates and 1 MiB in total.
+
+Load unencrypted keys with `TLS13.X509.PrivateKey.decodePEM` or `decodeDER`.
+Both return `Except String TLS13.X509.PrivateKey`. Import `Tls.Identity` to
+convert a decoded key using `key.toSigningKey`. PKCS#8 accepts Ed25519,
+P-256, P-384, P-521, RSA and RSA-PSS. SEC1 accepts the same three NIST
+curves. PKCS#1 accepts two-prime RSA keys and retains the CRT components.
+PKCS#8 attribute values must use supported universal DER types with at most
+32 levels of nesting. The loader checks the values before discarding them.
+PEM keys require a matching closing boundary on its own line.
+For example, the following function checks a server identity at a Unix
+timestamp in seconds.
+
+```lean
+import Tls.Identity
+
+def serverIdentity (chain : Array ByteArray) (pem : String) (now : Int) :
+    Except String Tls.Identity := do
+  let key ← TLS13.X509.PrivateKey.decodePEM pem
+  Tls.Identity.createWithKey chain key.toSigningKey .serverAuth now
+```
 
 Both constructors check strict DER, dates, digital-signature KeyUsage, endpoint
 purpose and key correspondence. Ed25519 signs a local challenge. For ECDSA the
@@ -45,18 +68,21 @@ Each signature uses its own hash independently of the TLS transcript hash.
 | Signing key | CertificateVerify | Per-signature `Signing.Entropy` |
 | --- | --- | --- |
 | `.ed25519` | Ed25519 | `{}` |
-| `.p256` | ECDSA with SHA-256 | `nonce` is a fresh 32-byte scalar |
-| `.p384` | ECDSA with SHA-384 | `nonce` is a fresh 48-byte scalar |
-| `.p521` | ECDSA with SHA-512 | `nonce` is a fresh 66-byte scalar |
+| `.p256` | ECDSA with SHA-256 | `{}` for RFC 6979 or a fresh 32-byte scalar |
+| `.p384` | ECDSA with SHA-384 | `{}` for RFC 6979 or a fresh 48-byte scalar |
+| `.p521` | ECDSA with SHA-512 | `{}` for RFC 6979 or a fresh 66-byte scalar |
 | `.rsa` | RSA-PSS with SHA-256, SHA-384 or SHA-512 under the RSAE or PSS OID | `nonce` is a fresh 64-byte salt pool and `blind` is a fresh modulus-width blinding factor |
 
-Supply `Client.Config.clientSigningEntropy` or `Server.Config.signingEntropy`
-from a cryptographically secure random source. Sample each ECDSA scalar
-uniformly in the range from 1 through the curve order minus one. Never reuse a
-nonce or derive it from the ECDHE scalar. RSA takes the first digest-width
-bytes of the salt pool and requires an independent uniform invertible factor
-`1 < r < n` encoded in big-endian form. Missing or invalid required entropy
-fails signing. These fields must be refreshed for every new handshake.
+Leave ECDSA `nonce` unset to derive it from the signing key and digest
+using [RFC 6979 §3.2](https://www.rfc-editor.org/rfc/rfc6979#section-3.2).
+The pure client and server also support overrides via `clientSigningEntropy`
+and `signingEntropy`. Use `HaclStar.Random.sampleScalar` for each override.
+Never reuse a supplied nonce or derive it from the ECDHE scalar.
+
+For RSA, sample the salt pool with `HaclStar.Random.bytes 64` and draw an
+independent invertible factor using `HaclStar.Random.sampleRSABlinding key.n`.
+RSA takes the first digest-width bytes of the pool. Refresh both fields for
+each signature. The `Tls.IO` runtime supplies these inputs automatically.
 
 ## Trust and service identity
 
@@ -107,7 +133,7 @@ origins, including across redirects.
 
 | Configuration | Result after the peer's Finished verifies |
 | --- | --- |
-| Client with `peerAuth` | `verifiedPeerChain?` holds the validated server path. `peerCertificates` retains the wire list. |
+| Client with `peerAuth` | `verifiedPeerChain?` holds the validated server path. `peerCertificates` retains the original certificate list, including on resumption. |
 | Client without `peerAuth` | Only the presented certificates are available. `verifiedPeerChain?` stays `none`. |
 | Server with `clientAuth` and a valid client proof | `clientCertificateVerified` is true. `verifiedPeerChain?` holds the validated client path and `peerCertificates` holds the wire list. |
 | Server with optional authentication and an empty list | `clientCertificateVerified` is false, the path is `none`, and `peerCertificates` is empty. |
@@ -118,6 +144,12 @@ wire list. Use its `leaf`, `path` and `anchor` only on an established connection
 Client-side wire certificates may be visible during the handshake. Server-side
 pending fields are internal handshake state. Neither supplies authorization.
 
+PSK resumption authenticates the new Finished using a cached credential.
+Keep resumption tickets secret, protect their integrity and scope them to
+the original service and policy. The authenticated client validates the
+cached chain at the current time. A server configured with `clientAuth`
+requires a new handshake with certificate authentication.
+
 The default server `ClientAuthPolicy` requires a certificate and explicit
 clientAuth EKU. Set `required := false` to allow an empty list. An invalid
 presented certificate still fails. Set `requireExplicitPurpose := false` to
@@ -127,7 +159,7 @@ and mapping a verified peer to application permissions remain caller-owned.
 
 ## Tests and proofs
 
-Run `bazel test //Test:workload_identity_test //Test:x509_chain_test` for
+Run `bazel test //Test:private_key_test //Test:workload_identity_test //Test:x509_chain_test` for
 multi-key handshakes, Finished publication, trust, rotation and mixed-decoder
 path tests. The keys under `Test/Fixtures` are public test data. After replacing
 the Ed25519 credentials with `Test/Fixtures/Identity/regenerate.sh`, also run

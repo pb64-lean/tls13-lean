@@ -388,11 +388,23 @@ def TrafficKeys.nonce (keys : TrafficKeys) : Except Error ByteArray := do
     throw (.invalidIvLength keys.iv.size)
   pure (xorBytes aeadIvLength keys.iv (sequenceBytes keys.seq))
 
-/-- Advance the sequence number, rejecting wraparound. -/
-def advance (keys : TrafficKeys) : Except Error TrafficKeys := do
-  if keys.seq == (0xffffffffffffffff : UInt64) then
-    throw .sequenceExhausted
-  pure { keys with seq := keys.seq + 1 }
+/-- Conservative per-key record counts (RFC 8446 §5.5). Reserve the final
+ChaCha20 sequence number so every successful operation has a successor. -/
+def maxRecordsPerKey : CipherSuite → Nat
+  | .aes128GcmSha256 | .aes256GcmSha384 => 16777216
+  | .chacha20Poly1305Sha256 => 18446744073709551615
+
+/-- Leave room for control records, including KeyUpdate itself. A caller
+may request an earlier rotation but cannot disable the safety margin. -/
+def TrafficKeys.shouldRekey (keys : TrafficKeys) (threshold? : Option Nat := none) : Bool :=
+  let soft := maxRecordsPerKey keys.suite - 1024
+  keys.seq.toNat >= min soft (threshold?.getD soft)
+
+/-- Enforce the suite limit before invoking either AEAD operation. -/
+def advance (keys : TrafficKeys) : Except Error TrafficKeys :=
+  if keys.seq.toNat < maxRecordsPerKey keys.suite then
+    .ok { keys with seq := keys.seq + 1 }
+  else .error .sequenceExhausted
 
 /-- `count` zero bytes. Structural recursion so proofs can compute with it. -/
 @[expose] def zeroBytes : Nat → ByteArray

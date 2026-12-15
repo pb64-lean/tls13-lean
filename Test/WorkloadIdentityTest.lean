@@ -157,8 +157,13 @@ private def checkMultiKey (config : Client.Config) (server : Server.Config) (now
         (choose #[0x080a, 0x0806, 0x0805] == some .rsaPssRsaeSha512 &&
          choose #[0x0805, 0x0806, 0x0804] == some .rsaPssRsaeSha384)
     let flight ← get (Server.feed (Server.start server) hello.wireBytes)
-    rejected "missing client signing entropy"
-      (Client.feed {hello.state with clientSigningEntropy := {}} flight.wireBytes)
+    let noEntropy := Client.feed {hello.state with clientSigningEntropy := {}} flight.wireBytes
+    if let .rsa _ := key then
+      rejected "missing client RSA signing entropy" noEntropy
+    else
+      let deterministic ← get noEntropy
+      let verified ← get (Server.feed flight.state deterministic.wireBytes)
+      check "deterministic client ECDSA signature" verified.state.clientCertificateVerified
     let auth ← get (Client.feed hello.state flight.wireBytes)
     check "signing inputs cleared" (auth.state.identity.isNone && auth.state.clientSigningEntropy.nonce.isNone &&
       auth.state.clientSigningEntropy.blind.isNone && auth.state.verifiedPeerChain?.isSome)

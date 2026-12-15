@@ -17,6 +17,7 @@ fi
 [[ $CLIENT_BIN == /* ]] || CLIENT_BIN=$PWD/$CLIENT_BIN
 echo "[client] client=$CLIENT_BIN"
 openssl version
+timeout 10 "$CLIENT_BIN" --check-tcp-abort
 
 WORK=$(mktemp -d "${TEST_TMPDIR:-${TMPDIR:-/tmp}}/tls13-client.XXXXXXXX")
 SERVER_PID=

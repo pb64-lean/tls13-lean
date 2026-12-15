@@ -1,4 +1,5 @@
 import HaclStar.Hex
+import HaclStar.Curve25519
 import TLS13.KeySchedule
 import Tls.Client
 import Tls.Server
@@ -118,13 +119,18 @@ private def directExporterValidation : IO Unit := do
       TLS13.KeySchedule.exporterFor hash secret "EXPORTER" emptyH emptyH 0
     check s!"direct {repr hash} len 0 empty" z.isEmpty
 
-private def establishPair (certDer : ByteArray) (suite : Tls.CipherSuite) :
+private def establishPair (certDer : ByteArray) (suite : Tls.CipherSuite)
+    (ticketConfig : Option Tls.SessionTicket.Config := none)
+    (resumptionTicket : Option Tls.Client.ResumptionTicket := none)
+    (retry : Bool := false) (nowNanos : Int := 0) :
     IO (Tls.Client.State × Tls.Server.State) := do
   let serverPriv := Hex.decode! "471761974da12938977eca1b40cc0ea3d6e9c52897648a1661681e88fd31f4be"
   let c0 ← expectOk "client start" <| Tls.Client.start {
     clientRandom := fill 32 0x51
     x25519Private := fill 32 0x52
     cipherSuites := #[suite]
+    initialKeyShareGroups := if retry then some #[] else none
+    resumptionTicket, nowNanos
   }
   check "exporter refused before handshake completes"
     (match Tls.Client.exportKeyingMaterial c0.state "EXPORTER-test" 32 with
@@ -136,13 +142,90 @@ private def establishPair (certDer : ByteArray) (suite : Tls.CipherSuite) :
     certificateChain := #[certDer]
     signingKey := .ed25519 serverPriv
     cipherSuites := [suite]
+    ticketConfig
   }
+  expectErr "server exporter before completion" (Tls.Server.exportKeyingMaterial s0 "test" 32)
+  let (s0, c0) ← if retry then do
+    let retryFlight ← expectOk "issue HRR" (Tls.Server.feed s0 c0.wireBytes)
+    check "expected HRR" (retryFlight.state.phase == .waitingSecondClientHello)
+    let ch2 ← expectOk "client retry" (Tls.Client.feed c0.state retryFlight.wireBytes)
+    pure (retryFlight.state, ch2)
+  else pure (s0, c0)
   let s1 ← expectOk "server feed 1" (Tls.Server.feed s0 c0.wireBytes)
   let c1 ← expectOk "client feed 1" (Tls.Client.feed c0.state s1.wireBytes)
   let s2 ← expectOk "server feed 2" (Tls.Server.feed s1.state c1.wireBytes)
   check s!"{repr suite} client connected" c1.state.connected
   check s!"{repr suite} server connected" s2.state.connected
   pure (c1.state, s2.state)
+
+private def checkPskSelection (ticket : Tls.Client.ResumptionTicket) : IO Unit := do
+  let config : Tls.Client.Config := {
+    clientRandom := fill 32 0x31, x25519Private := fill 32 0x32
+    nowNanos := ticket.receivedAtNanos + 1234567890 }
+  let offered ← expectOk "offer PSK" (Tls.Client.start {config with resumptionTicket := some ticket})
+  let some hello ← expectOk "peek PSK" (Tls.Server.peekClientHello offered.wireBytes)
+    | throw (IO.userError "incomplete ClientHello")
+  let offer ← expectOk "parse PSK" (Tls.SessionTicket.parseOffer hello)
+  check "unexpected modes or ticket age" (offer.modes == ByteArray.mk #[1] &&
+    offer.identities == #[⟨ticket.ticket, ticket.ticketAgeAdd + 1234⟩])
+  check "incorrect PSK binder"
+    (offer.binders == #[Tls.SessionTicket.binder ticket.suite.hash ticket.psk offer.truncated])
+  let reply := fun (suite : Tls.CipherSuite) index => do
+    let message ← expectOk "PSK ServerHello" (Tls.Handshake.encodeServerHelloPsk
+      (fill 32 0x41) .empty .x25519 (X25519.base (fill 32 0x42)) suite.code index)
+    expectOk "PSK ServerHello record" (Tls.Record.encodePlaintext .handshake message.encoded)
+  let wrongHash := if ticket.suite == .aes256GcmSha384 then
+    Tls.CipherSuite.aes128GcmSha256 else .aes256GcmSha384
+  for (suite, index) in [(ticket.suite, (1 : UInt16)), (wrongHash, 0)] do
+    let .error (.illegalParameter _) := Tls.Client.feed offered.state (← reply suite index)
+      | throw (IO.userError "accepted a bad PSK index or incompatible suite")
+  let plain ← expectOk "start without PSK" (Tls.Client.start config)
+  let .error (.unsupportedExtension _) := Tls.Client.feed plain.state (← reply ticket.suite 0)
+    | throw (IO.userError "accepted unsolicited server PSK selection")
+
+private def resumeSuite (certDer : ByteArray) (suite : Tls.CipherSuite) : IO Unit := do
+  let first : Tls.SessionTicket.TicketKey := ⟨"old1".toUTF8, fill 32 17⟩
+  let second : Tls.SessionTicket.TicketKey := ⟨"new2".toUTF8, fill 32 18⟩
+  let ring : Tls.SessionTicket.KeyRing := ⟨#[second, first]⟩
+  let issue := fun keys nonce now => Tls.SessionTicket.authenticatedConfig keys
+    (fill 12 nonce) (fill 4 nonce) now
+  let (client, server) ← establishPair certDer suite (some (issue ⟨#[first]⟩ 1 0)) none true
+  let exporter := fun c s => do
+    let a ← expectOk "client context" (Tls.Client.exportKeyingMaterial c "EXPORTER-resume" 63 (fill 7 3))
+    let b ← expectOk "server context" (Tls.Server.exportKeyingMaterial s "EXPORTER-resume" 63 (some (fill 7 3)))
+    check "exporter disagreement" (a == b)
+    return a
+  let original ← exporter client server
+  let some ticket := (Tls.Client.exportResumptionTickets client 0)[0]?
+    | throw (IO.userError "missing ticket")
+  let some opened := Tls.SessionTicket.openAuthenticated ring ticket.ticket
+    | throw (IO.userError "rotation failed")
+  check "PSK derivation disagrees" (ticket.psk == opened.secret)
+  checkPskSelection ticket
+  for (retry, index) in [(false, (2 : UInt8)), (true, 3)] do
+    let (c, s) ← establishPair certDer suite (some (issue ring index 1000000000)) (some ticket) retry 1000000000
+    check "expected PSK-DHE" (c.resumed && s.resumed && c.peerCertificates.size == 1)
+    let fresh ← exporter c s
+    check "resumed exporter unchanged" (fresh != original)
+    let some renewed := (Tls.Client.exportResumptionTickets c 1000000000)[0]?
+      | throw (IO.userError "missing renewed ticket")
+    check "old ticket key still active" (renewed.ticket.extract 0 4 == second.keyId)
+    let sent ← expectOk "request update and send" <|
+      Tls.Client.run c [.requestKeyUpdate true, .send "after update".toUTF8]
+    let received ← expectOk "peer update and read" (Tls.Server.feed s sent.wireBytes)
+    check "resumed application read" (received.plaintext == "after update".toUTF8)
+    let replied ← expectOk "server initiated update" <|
+      Tls.Server.run received.state [.requestKeyUpdate false, .send "reply".toUTF8]
+    let read ← expectOk "peer update and reply"
+      (Tls.Client.feed sent.state (received.wireBytes ++ replied.wireBytes))
+    check "resumed application reply" (read.plaintext == "reply".toUTF8)
+    check "rekey changed exporter" ((← exporter read.state replied.state) == fresh)
+  -- Check local expiry and independent server-side rejection of a stale ticket.
+  for (age, index) in [(604800000000000, (4 : UInt8)), (1000000000, 5)] do
+    let (c, s) ← establishPair certDer suite (some (issue ring index 604801000000000))
+      (some ticket) false age
+    check "expired ticket did not fall back" (!c.resumed && !s.resumed)
+    let _ ← exporter c s
 
 private def endToEndSuite (certDer : ByteArray) (suite : Tls.CipherSuite) : IO Unit := do
   let (client, server) ← establishPair certDer suite
@@ -158,6 +241,16 @@ private def endToEndSuite (certDer : ByteArray) (suite : Tls.CipherSuite) : IO U
   let eEmpty ← expectOk "export empty ctx" <|
     Tls.Client.exportKeyingMaterial client "EXPORTER-e2e" 32 ByteArray.empty
   check s!"{repr suite} default == empty ctx" (eDefault == eEmpty)
+  let peer ← expectOk "server exporter" (Tls.Server.exportKeyingMaterial server "EXPORTER-e2e" 32)
+  check "full handshake exporter disagreement" (peer == eDefault)
+  expectErr "server invalid exporter label" (Tls.Server.exportKeyingMaterial server "" 32)
+  expectErr "server excessive exporter length" (Tls.Server.exportKeyingMaterial server "test" 65536)
+  expectErr "closed server KeyUpdate" (Tls.Server.requestKeyUpdate {server with localClosed := true})
+  expectErr "closed client KeyUpdate" (Tls.Client.requestKeyUpdate {client with localClosed := true})
+  expectErr "server KeyUpdate limit" (Tls.Server.requestKeyUpdate
+    {server with sendingKeyUpdates := Tls.Server.maxSendingKeyUpdates})
+  expectErr "client KeyUpdate limit" (Tls.Client.requestKeyUpdate
+    {client with sendingKeyUpdates := Tls.Client.maxSendingKeyUpdates})
 
   let binCtx := ByteArray.mk #[0x00, 0x01, 0x02, 0x00, 0xff]
   let eAscii ← expectOk "export ascii ctx" <|
@@ -209,6 +302,11 @@ private def endToEndSuite (certDer : ByteArray) (suite : Tls.CipherSuite) : IO U
   check "local half-close export matches" (eHalfLocal == eDefault)
 
   let sClose ← expectOk "server closeNotify" (Tls.Server.closeNotify server)
+  let sBoth ← expectOk "server both closed" (Tls.Server.feed sClose.state cLocalClose.wireBytes)
+  check "server full close kept exporter" sBoth.state.exporterMasterSecret?.isNone
+  expectErr "server closed exporter" (Tls.Server.exportKeyingMaterial sBoth.state "test" 32)
+  let sFatal ← expectOk "server fatal alert" (Tls.Server.sealFatalAlert server 80)
+  check "server fatal alert kept exporter" sFatal.state.exporterMasterSecret?.isNone
   let cPeerClose ← expectOk "client recv peer close_notify" (Tls.Client.feed client sClose.wireBytes)
   let eHalfPeer ← expectOk "export after peer close_notify" <|
     Tls.Client.exportKeyingMaterial cPeerClose.state "EXPORTER-e2e" 32
@@ -252,4 +350,5 @@ def main (args : List String) : IO Unit := do
   let some certDer := certs[0]? | throw (IO.userError "server_cert.pem contained no certificate")
   for suite in [Tls.CipherSuite.chacha20Poly1305Sha256, .aes128GcmSha256, .aes256GcmSha384] do
     endToEndSuite certDer suite
+    resumeSuite certDer suite
   IO.println s!"exporter: {n} SHA-256, {n384} SHA-384, {nCtx} context OpenSSL vectors + 3-suite client e2e passed"

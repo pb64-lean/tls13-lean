@@ -178,7 +178,9 @@ theorem ServerEmission.signature_bound {call : ServerCall} (emission : ServerEmi
 output, and strict verifier parse of the transmitted DER bytes. -/
 theorem ServerEmission.p256_native {call : ServerCall} (emission : ServerEmission call)
     {scalar : ByteArray} (selected : emission.key = .p256 scalar) :
-    ∃ nonce raw, call.before.signingEntropy.nonce = some nonce ∧
+    ∃ nonce raw,
+      call.before.signingEntropy.nonce.orElse (fun _ => Tls.Signing.rfc6979Nonce .p256 scalar
+        (HaclStar.sha256 (Role.signedContent .server emission.transcript call.before.suite.hash))) = some nonce ∧
       Tls.Signing.validNonce nonce = true ∧
       HaclStar.Signature.ecdsaP256Sha256Sign scalar
         (Role.signedContent .server emission.transcript call.before.suite.hash) nonce = some raw ∧
@@ -193,7 +195,9 @@ theorem ServerEmission.p256_native {call : ServerCall} (emission : ServerEmissio
 owned nonce and native result parsed from the transmitted DER signature. -/
 theorem ServerEmission.p384_native {call : ServerCall} (emission : ServerEmission call)
     {scalar : ByteArray} (selected : emission.key = .p384 scalar) :
-    ∃ nonce raw, call.before.signingEntropy.nonce = some nonce ∧
+    ∃ nonce raw,
+      call.before.signingEntropy.nonce.orElse (fun _ => Tls.Signing.rfc6979Nonce .p384 scalar
+        (HaclStar.sha384 (Role.signedContent .server emission.transcript call.before.suite.hash))) = some nonce ∧
       HaclStar.ECDSA.validScalar .p384 nonce = true ∧
       HaclStar.ECDSA.signDigest .p384 scalar
         (HaclStar.sha384 (Role.signedContent .server emission.transcript call.before.suite.hash)) nonce = some raw ∧
@@ -206,7 +210,9 @@ theorem ServerEmission.p384_native {call : ServerCall} (emission : ServerEmissio
 
 theorem ServerEmission.p521_native {call : ServerCall} (emission : ServerEmission call)
     {scalar : ByteArray} (selected : emission.key = .p521 scalar) :
-    ∃ nonce raw, call.before.signingEntropy.nonce = some nonce ∧
+    ∃ nonce raw,
+      call.before.signingEntropy.nonce.orElse (fun _ => Tls.Signing.rfc6979Nonce .p521 scalar
+        (HaclStar.sha512 (Role.signedContent .server emission.transcript call.before.suite.hash))) = some nonce ∧
       HaclStar.ECDSA.validScalar .p521 nonce = true ∧
       HaclStar.ECDSA.signDigest .p521 scalar
         (HaclStar.sha512 (Role.signedContent .server emission.transcript call.before.suite.hash)) nonce = some raw ∧

@@ -34,7 +34,9 @@ peer evidence. Optional authentication permits an empty certificate list.
 Both histories keep `verifiedPeerChain?` empty until the peer's Finished
 verifies. An empty list or a request-only presentation supplies no PKIX claim.
 
-Canonical CertificateVerify transcripts select actual registered signing calls.
+For certificate handshakes, canonical CertificateVerify transcripts select
+actual registered signing calls. The ECDSA signing proofs identify the
+supplied nonce or the nonce derived by RFC 6979 from the key and digest.
 Canonical ClientHello and ServerHello encodings identify the generated public
 shares and successful DH operations. Finished integrity binds the complete
 transcript. The resulting application-key derivation, including each
@@ -43,6 +45,14 @@ and epoch. AEAD integrity then identifies the source of delivered plaintext.
 Prior-seal evidence connects that source to a successful `Record.seal` call with
 the exact plaintext fragment and wire bytes. `Tls.Authentication.Sending` refines
 application writes to consecutive seal calls and their original plaintext slices.
+
+For a resumed handshake, `Session.client_run_authenticated` gives
+`ResumedClientDelivery` evidence for the selected PSK, fresh key exchange,
+Finished and read keys. The current policy checks the cached certificates.
+There is no new CertificateVerify signature on this path. Protect the
+credential cache and bind tickets to their originating service and trust
+policy. The shared signature registry contracts require corresponding
+signature evidence.
 
 ## Assumptions
 
@@ -72,6 +82,9 @@ The run proofs thread returned states within each invocation. The application
 must enforce ownership across invocations and associate its operations with the
 registered revisions. The pure API permits state copying; the origin contracts
 do not assert cross-invocation anti-replay or enforce that ownership discipline.
+The `Tls.IO` shell serializes state transitions, orders ciphertext delivery
+under a separate write lock and invalidates all aliases on fatal errors.
+The locks and transport behavior are outside the pure run proofs.
 
 The paired session contracts cover Ed25519, NIST ECDSA and RSA-PSS signing
 in both roles. Each signing event records its actual scheme. The single-signing
@@ -89,8 +102,8 @@ security reduction or a confidentiality or timing theorem.
 
 The three Bazel assurance targets audit the complete first-party import closure,
 pin principal theorem statements, and allow only Lean's standard axioms. The
-native boundary comprises 33 existing HACL* extern declarations across 13 modules
-in the 16-module `HaclStar` package.
+native boundary comprises 35 pinned extern declarations in `HaclStar`,
+including HMAC-SHA512 and the OS randomness source.
 
 Run `bazel test //...` for the hermetic tests and proof audits. The separate
 `//Test:external_interop_test` gate exercises OpenSSL, curl, Go, fragmented reads,
