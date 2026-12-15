@@ -171,13 +171,6 @@ private theorem serverNameExtensionBytes_spec {name : Option String} {bytes : By
   | none => exact Or.inl (Except.ok.inj encoded).symm
   | some name =>
     unfold serverNameExtensionBytes serverNameClientExtension at encoded
-    obtain ⟨_, encoded⟩ | ⟨_, encoded⟩ := ite_ok_cases encoded
-    · obtain ⟨_, impossible, _⟩ := bind_ok_ex encoded
-      cases impossible
-    obtain ⟨_, _, encoded⟩ := bind_ok_ex encoded
-    obtain ⟨_, encoded⟩ | ⟨_, encoded⟩ := ite_ok_cases encoded
-    · obtain ⟨_, impossible, _⟩ := bind_ok_ex encoded
-      cases impossible
     obtain ⟨_, _, encoded⟩ := bind_ok_ex encoded
     obtain ⟨_, _, encoded⟩ := bind_ok_ex encoded
     obtain ⟨_, _, encoded⟩ := bind_ok_ex encoded

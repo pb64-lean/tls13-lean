@@ -23,9 +23,11 @@ There is no file watcher, automatic renewal, or private-key zeroization claim.
 
 ## Client
 
-Set `Tls.Client.Config.identity` to the captured identity and `peerAuth` to a
-`PeerAuthPolicy` containing trust anchors, current Unix seconds and the intended
-DNS name or IP address. The engine rejects an identity without this policy.
+Set `Tls.Client.Config.identity` to the captured identity and call
+`Tls.Client.startAuthenticated config peerAuth`. Supply a `PeerAuthPolicy`
+containing trust anchors, current Unix seconds and the intended DNS name or IP
+address. The helper defaults SNI to the DNS name and omits it for IP literals
+unless `config.serverName` is set. The engine rejects an identity without this policy.
 It verifies server Finished, trust path, server purpose and hostname before
 building the client Certificate/CertificateVerify flight. A client with no
 suitable credential sends an empty Certificate only when requested. A server
@@ -44,10 +46,10 @@ but never allows an invalid presented certificate. `requireExplicitPurpose :=
 false` permits absent EKU or anyExtendedKeyUsage. All selected chain members'
 present EKU restrictions are respected. No implicit system trust is consulted.
 
-For server certificate rotation, capture a validated serverAuth identity and
-copy its `certificateChain` and `signingKey` into the per-handshake Server.Config
-along with freshly generated ephemeral keys/random. Do not snapshot these two
-fields independently. Existing callers may still construct Config directly.
+For server certificate rotation, capture one validated serverAuth identity.
+Use `certificateChain := identity.certificateChain` and
+`signingKey := .ed25519 identity.signingKey` from that same snapshot in the
+per-handshake `Tls.Server.Config`, along with fresh ephemeral keys and random bytes.
 
 After `state.connected`, `state.peerCertificates` contains the peer chain only
 when path validation and the client signature succeeded. An anonymous optional

@@ -1,6 +1,7 @@
 module
 
 public import Tls.CipherSuite
+import TLS13.X509.Hostname
 
 set_option backward.do.legacy true
 
@@ -545,12 +546,23 @@ def ClientHelloConfig.keyShares (cfg : ClientHelloConfig) : List (UInt16 × Byte
 private def keyShareClientExtension (cfg : ClientHelloConfig) : Except String ByteArray := do
   encodeExtension keyShareExtension (← encodeVector16 (keyShareEntriesBytes cfg.keyShares))
 
+private def validHostLabel (label : String) : Bool :=
+  !label.isEmpty && label.utf8ByteSize ≤ 63 &&
+    !label.startsWith "-" && !label.endsWith "-" &&
+    label.toList.all (fun c => c.isAlphanum || c == '-')
+
+/-- RFC 6066 §3 encodes an ASCII DNS hostname without its final root dot.
+Use the verifier's IP classifier, including its legacy IPv4 spellings. -/
+private def serverNameBytes (name : String) : Except String ByteArray := do
+  let name := if name.endsWith "." then (name.dropEnd 1).toString else name
+  unless !name.isEmpty && name.utf8ByteSize ≤ 253 && (name.splitOn ".").all validHostLabel do
+    throw "SNI server name must be a valid ASCII DNS hostname"
+  if (TLS13.X509.Hostname.parseIPLiteral name).isSome then
+    throw "SNI server name must not be an IP literal"
+  pure name.toUTF8
+
 private def serverNameClientExtension (name : String) : Except String ByteArray := do
-  let nameBytes := name.toUTF8
-  if nameBytes.isEmpty then
-    throw "SNI server name must not be empty"
-  if nameBytes.foldl (fun found b => found || b == 0) false then
-    throw "SNI server name must not contain NUL"
+  let nameBytes ← serverNameBytes name
   let hostName := ByteArray.empty.push 0 ++ (← encodeVector16 nameBytes)
   encodeExtension serverNameExtension (← encodeVector16 hostName)
 

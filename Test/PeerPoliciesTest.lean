@@ -63,12 +63,22 @@ private def syntheticCases : IO Unit := do
   check (!valid #[certificate #[],certificate #[p] (some 0),root]) "intermediate explicit requirement"
   check (valid #[leaf,certificate #[p] (some 0),root]) "explicit matching policy"
   check (!valid #[certificate #[q],certificate #[p] (some 0),root]) "disjoint explicit policy"
+  let disjoint := #[leaf,certificate #[q],root]
+  check (evaluate disjoint {requireExplicit := true}).isNone "disjoint policies must fail during evaluation"
+  let some state := evaluate disjoint | throw (IO.userError "optional policies failed evaluation")
+  check state.graph.isNone "disjoint policies must exhaust the graph"
+  let mapped := certificate #[q] (mappings := #[(q,p)])
+  check (step (initial 2 {requireExplicit := true, inhibitMapping := true}) mapped false).isNone
+    "removing the last policy by mapping inhibition must fail the current step"
   check (valid #[leaf,certificate #[q] (some 0) none none #[(q,p)],root]) "policy mapping"
   check (!valid #[leaf,certificate #[q] (some 0) none none #[(q,p)],
       certificate #[anyPolicy] none (some 0),root]) "inhibited mapping"
-  check (!valid #[leaf,certificate #[p] none none none #[(anyPolicy,p)],root]) "invalid Any mapping"
-  check (valid #[leaf,certificate #[p] none none none #[(anyPolicy,p)],root] {inhibitMapping := true})
-    "inhibited Any mapping should remove leaves without mapping validation"
+  for pair in [(anyPolicy,p),(p,anyPolicy)] do
+    let invalid := certificate #[p] (mappings := #[pair])
+    check (!valid #[leaf,invalid,root]) "invalid anyPolicy mapping"
+    check (!valid #[leaf,invalid,root] {inhibitMapping := true}) "invalid mapping when inhibited"
+    check (!valid #[leaf,invalid,certificate #[],root]) "invalid mapping after loss of the policy graph"
+    check (valid #[invalid,root]) "leaf does not prepare mappings for a subsequent certificate"
   check (!valid #[certificate #[anyPolicy] (some 0),certificate #[p] none none (some 0),root])
     "inhibit any at final leaf"
   check (valid #[leaf,certificate #[anyPolicy] none none none #[] true,
@@ -78,14 +88,22 @@ private def syntheticCases : IO Unit := do
   check (valid #[certificate #[],certificate #[p] (some (-1)),root]) "negative explicit counter ignored"
 
 private def sourceCases (directory : System.FilePath) : IO Unit := do
+  let readCert (name : String) : IO ByteArray := do
+    let certs ← get (PEM.decodeCertificates (← IO.FS.readFile (directory / s!"policy_{name}.pem")))
+    check (certs.size == 1) s!"expected one certificate in {name}"
+    return certs[0]!
+  for name in ["intermediate_duplicate","intermediate_require_duplicate","leaf_duplicate",
+      "intermediate_invalid","leaf_invalid"] do
+    let .error message := Certificate.decodePeer (← readCert name)
+      | throw (IO.userError s!"accepted invalid policy fixture {name}")
+    check (message == "x509: invalid certificate policies") s!"unexpected error for {name}: {message}"
   let names := #["root","root_cross_inhibit_mapping","root2","intermediate","intermediate_any",
     "intermediate_mapped","intermediate_mapped_any","intermediate_mapped_oid3","intermediate_require",
     "intermediate_require1","intermediate_require2","intermediate_require_no_policies","leaf","leaf_any",
     "leaf_none","leaf_oid1","leaf_oid2","leaf_oid3","leaf_oid4","leaf_oid5","leaf_require","leaf_require1"]
   let mut loaded : Array (String × CertificateData) := #[]
   for name in names do
-    let certs ← get (PEM.decodeCertificates (← IO.FS.readFile (directory / s!"policy_{name}.pem")))
-    let decoded ← get (Certificate.decodePeer certs[0]!)
+    let decoded ← get (Certificate.decodePeer (← readCert name))
     loaded := loaded.push (name,← get (Tls.PeerTrust.Policy.decode decoded))
   let lookup := fun name => ((loaded.find? (fun pair => pair.1 == name)).map (·.2)).getD default
   let oid := fun number => bytes [42,134,72,134,247,18,4,1,132,183,9,2,number]
@@ -129,6 +147,17 @@ private def sourceCases (directory : System.FilePath) : IO Unit := do
     {explicit with policies := #[oid 3],inhibitMapping := true} false "caller inhibits mapping"
   test #[lookup "leaf_oid1",lookup "intermediate_mapped_oid3",lookup "root_cross_inhibit_mapping",lookup "root2"]
     {explicit with policies := #[oid 3]} false "CA inhibits mapping"
+  -- The leaf matches only issuer 3's expected policies. Its anyPolicy sibling
+  -- and the unused mapped issuers must be pruned, leaving a path to the root.
+  let some state := evaluate #[lookup "leaf_oid1",lookup "intermediate_mapped_any",root] explicit
+    | throw (IO.userError "anyPolicy mapping failed")
+  let some graph := state.graph | throw (IO.userError "lost the mapped graph")
+  let active := graph.nodes.filter (·.active)
+  check (active.map (·.policy) == #[anyPolicy,oid 3,oid 1]) "pruning left unused siblings in the policy graph"
+  for node in active do
+    if node.depth > 0 then
+      check (node.parents.size == 1 && graph.nodes[node.parents[0]!]!.depth + 1 == node.depth)
+        "mapped policy must descend from the previous depth"
   for any in [false,true] do
     let inter := lookup (if any then "intermediate_mapped_any" else "intermediate_mapped")
     for leafName in ["leaf","leaf_oid1","leaf_oid2"] do

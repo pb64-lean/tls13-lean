@@ -221,7 +221,8 @@ theorem parseForAdmission_source {bytes : ByteArray} {maximum : Nat}
 
 /-- Every DER is parsed and every RSA modulus checked before leaf-family
 admission. RequestClientCert imposes no PKIX, time or EKU policy. -/
-def admit (identity : Identity) (maxRSABits : Nat := 8192) : Except AdmissionError Parsed := do
+def admit (identity : Identity) (maxRSABits : Nat := TLS13.X509.RSA.maxRSABits) :
+    Except AdmissionError Parsed := do
   let mut certificates := #[]
   for bytes in identity.certificates do
     let certificate ← parseForAdmission bytes maxRSABits
@@ -232,21 +233,41 @@ def admit (identity : Identity) (maxRSABits : Nat := 8192) : Except AdmissionErr
       throw .unsupportedCertificate
   pure {identity, certificates, leaf}
 
-/-- A restored authenticated ticket retains its previously admitted identity.
-Restoration parses every DER and applies only the reference leaf-expiry rule;
-it does not repeat current key-size or fresh-certificate policy checks. -/
-def restorable (identity : Identity) (requested : Bool) (now : Int) : Bool :=
-  if identity.certificates.isEmpty then true
-  else if !requested then false
+/-- Parse every DER in a requested ticket and retain the unexpired leaf
+for the current connection's key policy check. -/
+private def restorableLeaf? (identity : Identity) (requested : Bool) (now : Int) :
+    Option TLS13.X509.Certificate :=
+  if !requested then none
   else match identity.certificates.mapM TLS13.X509.Certificate.decodePeer with
-    | .error _ => false
+    | .error _ => none
     | .ok certificates => match certificates[0]? with
-      | none => false
-      | some leaf => now ≤ leaf.tbsCertificate.validity.notAfter.unixSeconds * 1000000000
+      | none => none
+      | some leaf =>
+        if now ≤ leaf.tbsCertificate.validity.notAfter.unixSeconds * 1000000000 then some leaf else none
+
+/-- Request mode, parsing and expiry conditions shared by all RSA policies. -/
+def restorable (identity : Identity) (requested : Bool) (now : Int) : Bool :=
+  identity.certificates.isEmpty || (restorableLeaf? identity requested now).isSome
+
+/-- A ticket replaces fresh proof of possession. Reapply the same RSA key
+checks as CertificateVerify to the previously authenticated leaf. -/
+def restorableWithRSA (identity : Identity) (requested : Bool) (now : Int)
+    (allowWeakRSA : Bool) : Bool :=
+  identity.certificates.isEmpty || (restorableLeaf? identity requested now).any fun leaf =>
+    match leaf.tbsCertificate.subjectPublicKeyInfo.key with
+    | .rsa key => TLS13.X509.RSA.validPeerKey key allowWeakRSA
+    | _ => true
+
+theorem restorableWithRSA_restorable {identity : Identity} {requested allowWeakRSA : Bool} {now : Int}
+    (accepted : restorableWithRSA identity requested now allowWeakRSA = true) :
+    restorable identity requested now = true := by
+  unfold restorableWithRSA at accepted
+  unfold restorable
+  cases h : restorableLeaf? identity requested now <;> simp_all
 
 theorem restorable_empty {identity : Identity} (requested : Bool) (now : Int)
     (empty : identity.certificates.isEmpty = true) : restorable identity requested now = true := by
-  simp only [restorable, empty, ite_true]
+  simp only [restorable, empty, Bool.true_or]
 
 theorem restorable_source {identity : Identity} {now : Int}
     (nonempty : identity.certificates.isEmpty = false)
@@ -255,15 +276,17 @@ theorem restorable_source {identity : Identity} {now : Int}
       identity.certificates.mapM TLS13.X509.Certificate.decodePeer = .ok certificates ∧
       certificates[0]? = some leaf ∧
       now ≤ leaf.tbsCertificate.validity.notAfter.unixSeconds * 1000000000 := by
-  unfold restorable at accepted
-  simp only [nonempty, Bool.false_eq_true, ite_false, Bool.not_true] at accepted
+  simp only [restorable, nonempty, Bool.false_or, restorableLeaf?, Bool.not_true,
+    Bool.false_eq_true, ite_false] at accepted
   split at accepted
   · cases accepted
   · rename_i certificates decoded
     split at accepted
     · cases accepted
     · rename_i leaf selected
-      exact ⟨certificates, leaf, decoded, selected, of_decide_eq_true accepted⟩
+      split at accepted
+      · exact ⟨certificates, leaf, decoded, selected, by assumption⟩
+      · cases accepted
 
 private theorem bind_ok_ex {α β : Type} {x : Except String α}
     {f : α → Except String β} {b : β} (h : (x >>= f) = .ok b) :

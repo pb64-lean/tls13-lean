@@ -569,7 +569,7 @@ private def parseSubjectAltName (extension : RawExtension) :
     reader := next
   pure {
     critical := extension.critical
-    value := { dnsNames, ipAddresses }
+    value := { dnsNames, ipAddresses, rawValue := extension.valueDER }
     encoded := extension.encoded
   }
 

@@ -28,8 +28,10 @@ opaque rawSeal (size : UInt8) (key nonce aad input : @& ByteArray) : ByteArray
 @[extern "tls13_aes_gcm_open"]
 opaque rawOpen (size : UInt8) (key nonce aad input : @& ByteArray) : Option ByteArray
 
-/-- CPU feature bits for AES and carry-less multiplication (bits 0 and 1),
-with SSE4.1 and SSSE3 in bits 2 and 3 on x86_64. -/
+/-- Raw CPU flags for AES and carry-less multiplication (bits 0 and 1),
+with SSE4.1 and SSSE3 in bits 2 and 3 on x86_64. Only x86_64 Vale can
+accelerate AES-GCM in this build. ARM64 uses portable BearSSL even when
+AES and PMULL are present. Forced scalar builds also report raw flags. -/
 @[extern "tls13_hardware_features"]
 opaque hardwareFeatures : IO UInt8
 

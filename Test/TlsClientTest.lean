@@ -1,0 +1,210 @@
+import Tls.Client
+import Tls.Server
+import HaclStar.Hex
+
+open Tls
+
+private def check (condition : Bool) (message : String) : IO Unit :=
+  unless condition do throw (IO.userError message)
+
+@[nospecialize] private def result [ToString ε] (value : Except ε α) : IO α :=
+  match value with
+  | .ok out => pure out
+  | .error error => throw (IO.userError (toString error))
+
+private def config : Client.Config := {
+  clientRandom := ⟨Array.replicate 32 0x11⟩
+  x25519Private := ⟨Array.replicate 32 0x22⟩
+}
+
+private def alertDescriptions : IO Unit := do
+  let cases : List (Record.Error × UInt8) := [
+    (.authenticationFailed, 20), (.ciphertextTooShort 16, 20),
+    (.plaintextTooLong 16385, 22), (.ciphertextTooLong 16641, 22),
+    (.innerPlaintextTooLong 16386, 22), (.unsupportedContentType 99, 10),
+    (.missingInnerContentType, 10), (.invalidLegacyVersion 0x0301, 50),
+    (.invalidTrafficSecretLength 0, 80), (.invalidKeyLength 0, 80),
+    (.invalidIvLength 0, 80), (.sequenceExhausted, 80), (.aeadOutputLengthMismatch 17 0, 80)]
+  for (error, description) in cases do
+    let client := Client.Error.fatalAlertDescription? (.recordLayer error)
+    check (client == some description) s!"wrong client alert for {error}"
+    check (client == Server.Error.fatalAlertDescription? (.recordLayer error))
+      s!"server and client disagree on alert for {error}"
+  check (Client.Error.invalidCompatibilityChangeCipherSpec.fatalAlertDescription? == some 10 &&
+    (Client.Error.invalidAlertLevel 3).fatalAlertDescription? == some 47 &&
+    (Client.Error.peerAlert 2 20).fatalAlertDescription?.isNone) "incorrect client alert mapping"
+
+private def plaintextAlert : IO Unit := do
+  let started ← result (Client.start config)
+  let bad ← result (Record.encodePlaintext .changeCipherSpec (ByteArray.mk #[0]))
+  let .error failed := Client.feedWithFailure started.state bad
+    | throw (IO.userError "invalid compatibility CCS accepted")
+  check (failed.wireBytes.isEmpty && failed.error.fatalAlertDescription? == some 10)
+    "first record failure emitted bytes or lost unexpected_message"
+  let alert ← result (Client.sealFatalAlert
+    { failed.state with exporterMasterSecret? := some "test".toUTF8 } 10)
+  check (alert.wireBytes == ByteArray.mk #[21, 3, 3, 0, 2, 2, 10] &&
+    alert.state.localClosed && alert.state.writeKeys?.isNone &&
+    alert.state.exporterMasterSecret?.isNone) "incorrect plaintext fatal alert"
+  let .error .connectionClosed := Client.sealFatalAlert alert.state 10
+    | throw (IO.userError "second fatal alert permitted")
+  check (!(Client.sealFatalAlert { started.state with phase := .waitingEncryptedExtensions } 10).isOk)
+    "missing keys allowed a plaintext alert after ServerHello"
+
+private def authenticatedStart (policy : Client.PeerAuthPolicy) : IO Unit := do
+  for (hostname, explicit, expected) in [
+      ("localhost", none, some "localhost"), ("127.0.0.1", none, none), ("::1", none, none),
+      ("example.com.", none, some "example.com"),
+      ("localhost", some "Route-1.test.", some "Route-1.test"),
+      ("localhost", some "xn--bcher-kva.example", some "xn--bcher-kva.example"),
+      ("127.0.0.1", some "route.test", some "route.test"),
+      ("localhost", some "route.test", some "route.test")] do
+    let started ← result (Client.startAuthenticated
+      { config with serverName := explicit, peerAuth := some { policy with hostname := "old.test" } }
+      { policy with hostname })
+    let some installed := started.state.peerAuth | throw (IO.userError "missing peer policy")
+    check (installed.hostname == hostname && installed.now == policy.now &&
+      installed.trustStore == policy.trustStore) "incorrect verification policy"
+    let (_, records) ← result (({} : Record.Decoder).feed started.wireBytes)
+    let some record := records[0]? | throw (IO.userError "missing ClientHello")
+    let hello ← result (Handshake.parseClientHello (← result (Handshake.decode record.fragment)))
+    check (hello.serverName == expected) s!"wrong SNI for {hostname}"
+  let label := String.ofList (List.replicate 63 'a')
+  let longest := String.intercalate "." [label, label, label, (label.dropEnd 2).toString]
+  check (Client.start { config with serverName := some (longest ++ ".") }).isOk
+    "valid 253-byte SNI rejected"
+  for invalid in ["", ".", "127.0.0.1", "127.0.0.1.", "127.1", "::1", "[::1]",
+      "bücher.example", "bad name", "a\x00b", "a..b", ".test", "test..", "a_b",
+      "-bad.test", "bad-.test", "*.test", label ++ "a.test", longest ++ "a"] do
+    let explicit := { config with serverName := some invalid }
+    check (!(Client.start explicit).isOk && !(Client.startAuthenticated explicit policy).isOk)
+      s!"invalid explicit SNI accepted: {repr invalid}"
+  check (!(Client.startAuthenticated config { policy with hostname := "bücher.example" }).isOk)
+    "invalid implicit SNI accepted"
+
+private def malformedHeader : ByteArray := ⟨#[99, 3, 3, 0, 0]⟩
+
+private def serverRecordAlerts (client : Client.State) (server : Server.State) : IO Unit := do
+  let oversized := Record.maxCiphertextLength + 1
+  let short := Record.aeadTagLength
+  let badVersion := Record.RawRecord.mk .applicationData 0x0301 ⟨Array.replicate (short + 1) 0⟩
+  let cases : List (ByteArray × Record.Error × UInt8) := [
+    (Record.encodeHeader .applicationData 0x0303 oversized, .ciphertextTooLong oversized, 22),
+    (Record.encodeHeader .applicationData 0x0303 short, .ciphertextTooShort short, 20),
+    (malformedHeader, .unsupportedContentType 99, 10),
+    (badVersion.encode, .invalidLegacyVersion 0x0301, 50)]
+  for (wire, expected, description) in cases do
+    let .error failed := Server.feedWithFailure server wire
+      | throw (IO.userError s!"server accepted {expected}")
+    let .recordLayer error := failed.error
+      | throw (IO.userError s!"expected {expected}, got {failed.error}")
+    check (error == expected) s!"expected {expected}, got {error}"
+    let alert ← result (Server.sealFailureAlert failed.state failed.error)
+    let .error (.peerAlert 2 actual) := Client.feed client alert.wireBytes
+      | throw (IO.userError s!"client could not authenticate fatal alert for {error}")
+    check (actual == description) s!"expected alert {description} for {error}, got {actual}"
+
+/-- Compare a single read with a split just before the bad header. Let the
+server authenticate all committed responses and then the encrypted alert. -/
+private def framingFailure (label : String) (client : Client.State) (server : Server.State)
+    (good : ByteArray) : IO Client.Output := do
+  let split ← result (Client.feed client good)
+  let .error later := Client.feedWithFailure split.state malformedHeader
+    | throw (IO.userError s!"{label}: accepted separate malformed header")
+  let .error together := Client.feedWithFailure client (good ++ malformedHeader)
+    | throw (IO.userError s!"{label}: accepted coalesced malformed header")
+  for failure in [later, together] do
+    let .recordLayer (.unsupportedContentType 99) := failure.error
+      | throw (IO.userError s!"{label}: wrong failure {failure.error}")
+    check (failure.state.phase == split.state.phase &&
+      failure.state.writeKeys? == split.state.writeKeys? &&
+      failure.state.readKeys? == split.state.readKeys? &&
+      failure.state.sendingKeyUpdates == split.state.sendingKeyUpdates)
+      s!"{label}: lost committed state"
+  check (later.wireBytes.isEmpty && together.wireBytes == split.wireBytes)
+    s!"{label}: lost or duplicated response"
+  let alert ← result (Client.sealFatalAlert together.state 10)
+  check (alert.wireBytes[0]? == some 23) s!"{label}: plaintext fatal alert"
+  let .error (.peerAlert 2 10) := Server.feed server (together.wireBytes ++ alert.wireBytes)
+    | throw (IO.userError s!"{label}: server could not authenticate responses and alert")
+  pure split
+
+private def closeWithGarbage (client : Client.State) (server : Server.State) : IO Unit := do
+  let close ← result (Server.closeNotify server)
+  let split ← result (Client.feed client close.wireBytes)
+  for garbage in [malformedHeader, malformedHeader.extract 0 4] do
+    let later ← result (Client.feed split.state garbage)
+    let together ← result (Client.feed client (close.wireBytes ++ garbage))
+    check (later.state.peerClosed && together.state.peerClosed &&
+      together.state.decoder == later.state.decoder &&
+      together.state.readKeys? == later.state.readKeys? &&
+      together.state.writeKeys? == later.state.writeKeys? &&
+      together.plaintext.isEmpty && together.wireBytes.isEmpty)
+      "close_notify failed to discard trailing bytes"
+
+private def committedRecords (policy : Client.PeerAuthPolicy) (certificate : ByteArray) : IO Unit := do
+  let started ← result (Client.startAuthenticated config policy)
+  let server := Server.start {
+    serverRandom := ⟨Array.replicate 32 0x33⟩
+    x25519Private := ⟨Array.replicate 32 0x44⟩
+    certificateChain := #[certificate]
+    signingKey := .ed25519 (HaclStar.Hex.decode!
+      "471761974da12938977eca1b40cc0ea3d6e9c52897648a1661681e88fd31f4be")
+  }
+  let flight ← result (Server.feed server started.wireBytes)
+  -- Keep the ClientHello identical but require a different verified identity.
+  let wrong ← result (Client.startAuthenticated { config with serverName := some "localhost" }
+    { policy with hostname := "other.test" })
+  let .error rejected := Client.feedWithFailure wrong.state flight.wireBytes
+    | throw (IO.userError "wrong server identity accepted")
+  check (rejected.error.fatalAlertDescription? == some 42 && rejected.wireBytes.isEmpty)
+    "verification did not fail before client Finished"
+
+  -- One transport read commits Finished and a reciprocal KeyUpdate, then
+  -- fails authentication. The server must open both responses and the final
+  -- alert in order, across the handshake and two application write epochs.
+  let some keys := flight.state.writeKeys? | throw (IO.userError "missing server write keys")
+  let update ← result (Handshake.encodeKeyUpdate .updateRequested)
+  let (_, request) ← result (Record.«seal» keys .handshake update.encoded)
+  let some (hello, _) ← result (Record.decodeStep flight.wireBytes)
+    | throw (IO.userError "missing ServerHello record")
+  let accepted ← framingFailure "ServerHello" started.state flight.state hello.encode
+  check (accepted.state.phase == .waitingEncryptedExtensions && accepted.state.writeKeys?.isSome &&
+    accepted.wireBytes.isEmpty) "ServerHello did not install handshake keys"
+  let finished ← framingFailure "Finished" started.state flight.state flight.wireBytes
+  check (finished.state.connected && !finished.wireBytes.isEmpty) "missing client Finished"
+  let connected ← result (Server.feed flight.state finished.wireBytes)
+  serverRecordAlerts finished.state connected.state
+  let updated ← framingFailure "KeyUpdate" finished.state connected.state request
+  check (updated.state.sendingKeyUpdates == 1 && !updated.wireBytes.isEmpty)
+    "missing reciprocal KeyUpdate"
+  let both ← framingFailure "Finished and KeyUpdate" started.state flight.state
+    (flight.wireBytes ++ request)
+  check (both.wireBytes == finished.wireBytes ++ updated.wireBytes)
+    "committed responses out of order"
+  closeWithGarbage finished.state connected.state
+
+  let corrupt ← result (Record.encodePlaintext .applicationData ⟨Array.replicate 17 0⟩)
+  let .error failed := Client.feedWithFailure started.state
+      (flight.wireBytes ++ request ++ corrupt ++ malformedHeader)
+    | throw (IO.userError "corrupt record accepted")
+  let .recordLayer .authenticationFailed := failed.error
+    | throw (IO.userError s!"unexpected client failure {failed.error}")
+  check (failed.state.connected && failed.state.sendingKeyUpdates == 1 &&
+    !failed.wireBytes.isEmpty) "lost committed responses"
+  let alert ← result (Client.sealFatalAlert failed.state 20)
+  let .error (.peerAlert 2 20) := Server.feed flight.state (failed.wireBytes ++ alert.wireBytes)
+    | throw (IO.userError "server could not authenticate committed responses followed by the alert")
+
+def main (args : List String) : IO Unit := do
+  let [path] := args | throw (IO.userError "expected server certificate fixture")
+  let store ← result (TLS13.X509.Chain.TrustStore.decodePEM (← IO.FS.readFile path))
+  let some cert := store.anchors[0]? | throw (IO.userError "missing certificate")
+  let policy : Client.PeerAuthPolicy := {
+    hostname := "localhost", trustStore := store
+    now := cert.tbsCertificate.validity.notBefore.unixSeconds + 1
+  }
+  alertDescriptions
+  plaintextAlert
+  authenticatedStart policy
+  committedRecords policy cert.encoded

@@ -18,12 +18,12 @@ the empty `ByteArray` misuse sentinel. -/
 opaque extractSha256 (salt ikm : @& ByteArray) : ByteArray
 
 /-- HKDF-Expand: stretch a pseudorandom key `prk` to `len` bytes bound to
-`info`. A length above 255·32 = 8160 (RFC 5869), an info field above the TLS
-HkdfLabel maximum of 514 bytes, or an input too large for HACL's `uint32_t`
-length API returns the empty `ByteArray` misuse sentinel. The info bound also
-bounds the HACL implementation's temporary stack buffer.
-That is also the valid result for `len = 0`, so a caller that needs to
-distinguish misuse must validate the requested length first. -/
+`info`. RFC 5869 requires at least 32 bytes of PRK and at most 255·32 = 8160
+bytes of output. The TLS HkdfLabel limit of 514 bytes for `info` bounds HACL's
+temporary stack buffer. Violating these limits or exceeding HACL's `uint32_t`
+length API returns the empty `ByteArray` misuse sentinel. Since this is also
+the valid result for `len = 0`, callers that need to distinguish misuse must
+check the inputs first. -/
 @[extern "tls13_hacl_hkdf_expand_sha256"]
 opaque expandSha256 (prk info : @& ByteArray) (len : UInt32) : ByteArray
 
@@ -32,9 +32,9 @@ empty misuse sentinel, as for `extractSha256`. -/
 @[extern "tls13_hacl_hkdf_extract_sha384"]
 opaque extractSha384 (salt ikm : @& ByteArray) : ByteArray
 
-/-- HKDF-Expand-SHA384. Enforces output ≤255·48 = 12240 bytes and info ≤514
-bytes before allocation or native computation. Oversized inputs return empty;
-zero output length is also valid and returns empty. -/
+/-- HKDF-Expand-SHA384. Requires at least 48 bytes of PRK, output ≤255·48 =
+12240 bytes and info ≤514 bytes. Invalid inputs return empty, as does the
+valid request for zero output bytes. -/
 @[extern "tls13_hacl_hkdf_expand_sha384"]
 opaque expandSha384 (prk info : @& ByteArray) (len : UInt32) : ByteArray
 

@@ -52,9 +52,14 @@ No hidden random bytes are consumed. -/
 def privateOp (key : Key) (input blind : ByteArray) : Option ByteArray := do
   if 0 < key.n.size ∧ key.n.size ≤ maxBytes ∧
       input.size = key.n.size ∧ blind.size = key.n.size then
-    let output ← match key.crt with
+    let output ← (match key.crt with
       | none => Native.privateOp key.n key.e key.d .empty .empty .empty .empty .empty input blind
-      | some crt => Native.privateOp key.n key.e key.d crt.p crt.q crt.dp crt.dq crt.qInv input blind
+      | some crt =>
+        -- The all-empty native sentinel is reserved for `none`.
+        if 0 < crt.p.size ∧ 0 < crt.q.size ∧ 0 < crt.dp.size ∧ 0 < crt.dq.size ∧
+            0 < crt.qInv.size then
+          Native.privateOp key.n key.e key.d crt.p crt.q crt.dp crt.dq crt.qInv input blind
+        else none)
     if output.size = key.n.size then some output else none
   else none
 
@@ -64,14 +69,12 @@ theorem privateOp_width (key : Key) (input blind output : ByteArray)
     (success : privateOp key input blind = some output) : output.size = key.n.size := by
   unfold privateOp at success
   split at success
-  · split at success <;> obtain ⟨candidate, _, checked⟩ := Option.bind_eq_some_iff.mp success
-    all_goals
-      dsimp only at checked
-      split at checked
-      · rename_i width
-        cases checked
-        exact width
-      · contradiction
+  · obtain ⟨candidate, _, checked⟩ := Option.bind_eq_some_iff.mp success
+    split at checked
+    · rename_i width
+      cases checked
+      exact width
+    · contradiction
   · contradiction
 
 /-- No successful call can exceed the bounded modulus/input/blinding widths. -/

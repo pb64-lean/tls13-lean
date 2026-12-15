@@ -68,6 +68,11 @@ private def mismatched (wanted : String) (key : PublicKey) : String :=
 private def rsaHash (hash : RSA.Hash) : RSA.PeerHash := match hash with
   | .sha256 => .sha256 | .sha384 => .sha384 | .sha512 => .sha512
 
+private def checkRSAMinimum (key : RSAPublicKey) (allowWeakRSA : Bool) : Except String Unit := do
+  let bits := key.modulus.log2 + 1
+  if !allowWeakRSA && bits < RSA.minRSABits then
+    throw s!"crypto/rsa: {bits}-bit key is below the {RSA.minRSABits}-bit minimum"
+
 /-- Application chain signatures retain exact signed bytes and source hash
 selection. This API is separate from the stricter TLS identity profile. -/
 def verify (child issuer : Certificate) (allowWeakRSA : Bool := false) : Except String Unit := do
@@ -88,15 +93,13 @@ def verify (child issuer : Certificate) (allowWeakRSA : Bool := false) : Except 
   if algorithm.oid == OID.rsassaPss then
     let hash ← (pssHash algorithm).mapError (fun _ => "x509: cannot verify signature: algorithm unimplemented")
     let .rsa rsa := key | throw (mismatched "RSA" key)
-    if !allowWeakRSA && rsa.modulus.log2+1 < 1024 then
-      throw s!"crypto/rsa: {rsa.modulus.log2+1}-bit keys are insecure (see https://go.dev/pkg/crypto/rsa#hdr-Minimum_key_size)"
+    checkRSAMinimum rsa allowWeakRSA
     unless RSA.verifyPeerPSS rsa hash (hash.digest message) signature allowWeakRSA do
       throw "crypto/rsa: verification error"
   else if algorithm.oid == OID.sha256WithRSAEncryption ||
       algorithm.oid == oid #[1,2,840,113549,1,1,12] || algorithm.oid == oid #[1,2,840,113549,1,1,13] then
     let .rsa rsa := key | throw (mismatched "RSA" key)
-    if !allowWeakRSA && rsa.modulus.log2+1 < 1024 then
-      throw s!"crypto/rsa: {rsa.modulus.log2+1}-bit keys are insecure (see https://go.dev/pkg/crypto/rsa#hdr-Minimum_key_size)"
+    checkRSAMinimum rsa allowWeakRSA
     let hash := if algorithm.oid == OID.sha256WithRSAEncryption then RSA.Hash.sha256
       else if algorithm.oid == oid #[1,2,840,113549,1,1,12] then .sha384 else .sha512
     unless RSA.verifyPeerPKCS1 rsa (rsaHash hash) (hash.digest message) signature allowWeakRSA do

@@ -20,6 +20,10 @@ namespace TLS13
 namespace X509
 namespace RSA
 
+/-- RSA policy bounds apply to the exact bit length of the unsigned modulus. -/
+def minRSABits : Nat := 2048
+def maxRSABits : Nat := 8192
+
 inductive Hash where
   | sha256 | sha384 | sha512
   deriving Repr, BEq, DecidableEq, Inhabited
@@ -71,7 +75,8 @@ def modPow (base exponent modulus : Nat) : Nat := Id.run do
   return result
 
 private def validPublicKey (key : RSAPublicKey) : Bool :=
-  key.modulus > 1 && key.modulus % 2 == 1 &&
+  let modulusBits := key.modulus.log2 + 1
+  minRSABits ≤ modulusBits && modulusBits ≤ maxRSABits && key.modulus % 2 == 1 &&
     key.exponent ≥ 3 && key.exponent % 2 == 1 &&
     key.exponent < key.modulus
 
@@ -212,13 +217,18 @@ def emsaPSS (hash : Hash)
 
 def emsaPSSSha256 := emsaPSS .sha256
 
+/-- RFC 8017 §8.1.1 sets emBits to one less than the RSA modulus bit length. -/
+def pssEncodedBytes (bits : Nat) : Nat :=
+  if bits == 0 then 0 else (bits - 1 + 7) / 8
+
 /-- TLS uses a salt of exactly the selected digest width. The final executable
 verifier check makes publication conditional on the actual encoded block. -/
 def encodePSS (hash : Hash) (digest salt : ByteArray) (encodedBits : Nat) :
     Except String ByteArray := do
   unless digest.size == hash.length do throw "RSA digest width mismatch"
   unless salt.size == hash.length do throw "RSA salt width mismatch"
-  let encodedLength := (encodedBits + 7) / 8
+  -- The encoder takes emBits, while scheme selection uses the modulus bit length.
+  let encodedLength := pssEncodedBytes (encodedBits + 1)
   unless encodedLength ≥ hash.length * 2 + 2 do throw "RSA modulus is too short for PSS"
   let unusedTopBits := encodedLength * 8 - encodedBits
   unless unusedTopBits ≤ 7 do throw "RSA encoded bit length is invalid"
@@ -296,11 +306,12 @@ def encodePeerPKCS1 (hash : PeerHash) (digest : ByteArray) (size : Nat) : Option
       ByteArray.mk #[0] ++ hash.prefix ++ digest)
   else none
 
-/-- Go's default public verification guards are stronger than X.509 parsing:
-1024-bit minimum, odd modulus and exponent, exponent fitting signed 32 bits.
-The parser itself accepts every positive signed-machine-word exponent. -/
+/-- Peer verification checks the modulus and the signed 32-bit exponent
+independently of parsing. Legacy compatibility relaxes only the lower bound. -/
 def validPeerKey (key : RSAPublicKey) (allowWeakRSA : Bool := false) : Bool :=
-  (allowWeakRSA || key.modulus.log2 + 1 ≥ 1024) && key.modulus > 1 && key.modulus % 2 == 1 &&
+  let modulusBits := key.modulus.log2 + 1
+  (allowWeakRSA || minRSABits ≤ modulusBits) && modulusBits ≤ maxRSABits &&
+    key.modulus > 1 && key.modulus % 2 == 1 &&
     key.exponent ≥ 3 && key.exponent % 2 == 1 && key.exponent ≤ 0x7fffffff
 
 def verifyPeerPKCS1 (key : RSAPublicKey) (hash : PeerHash)

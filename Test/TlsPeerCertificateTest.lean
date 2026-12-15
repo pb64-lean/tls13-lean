@@ -161,11 +161,24 @@ private def signatureTests (directory : System.FilePath) : IO Unit := do
   check (PeerCertificate.verifyPrepared .ed25519 (.ed25519 edKey) .empty edSig &&
     !PeerCertificate.verifyPrepared .ed25519 (.ed25519 edKey) (HaclStar.sha256 .empty) edSig)
     "Ed25519 signed content was hashed"
-  let weak : RSAPublicKey := {modulus := 2^511 + 1, exponent := 65537}
-  check (!RSA.validPeerKey weak && RSA.validPeerKey weak true &&
-    !RSA.validPeerKey {weak with exponent := 2} true &&
-    !RSA.validPeerKey {weak with exponent := 0x80000001} true)
-    "GODEBUG weak RSA policy bypassed independent exponent guards"
+  for bits in [512,1024,2047,2048,8192,8193] do
+    let rsa : RSAPublicKey := {modulus := 2^(bits-1) + 1, exponent := 65537}
+    check (RSA.validPeerKey rsa == (bits ≥ 2048 && bits ≤ 8192) &&
+      RSA.validPeerKey rsa (allowWeakRSA := true) == decide (bits ≤ 8192))
+      s!"RSA policy at {bits} bits"
+    let modulus ← get (RSA.i2osp rsa.modulus (bits / 8 + 1))
+    let leaf := synthetic (rsaSPKI modulus (hex "010001"))
+    let validity := (← get (Certificate.decodePeer leaf)).tbsCertificate.validity
+    let identity : PeerCertificate.Identity := {certificates := #[leaf]}
+    for allowWeakRSA in [false, true] do
+      let restored := PeerCertificate.restorableWithRSA identity true
+        (validity.notBefore.unixSeconds * 1000000000) allowWeakRSA
+      check (restored == RSA.validPeerKey rsa allowWeakRSA) s!"restored RSA policy at {bits} bits"
+  let weak : RSAPublicKey := {modulus := 2^1023 + 1, exponent := 65537}
+  check (!RSA.validPeerKey {weak with exponent := 2} true &&
+    !RSA.validPeerKey {weak with exponent := 0x80000001} true &&
+    !RSA.validPeerKey {weak with modulus := 2^1023} true)
+    "weak RSA policy bypassed parity or exponent guards"
   for hash in [RSA.PeerHash.sha1,.sha256,.sha384,.sha512] do
     let digest := ByteArray.mk (Array.replicate hash.length 0)
     let some block := RSA.encodePeerPKCS1 hash digest 256 | throw (IO.userError "PKCS1 encode")

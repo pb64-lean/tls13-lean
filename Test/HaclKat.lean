@@ -5,6 +5,7 @@ import HaclStar.Curve25519
 import HaclStar.P256
 import HaclStar.Signature
 import HaclStar.Aead
+import HaclStar.ConstantTime
 import HaclStar.Hex
 import TLS13.KeySchedule
 
@@ -65,7 +66,53 @@ private def sha384Schedule : IO Unit := do
     check s!"tls13-sha384-{name}-{length}"
       (TLS13.KeySchedule.expandLabelFor hash app name ByteArray.empty length) expected
 
+private def equalityCases : IO Unit := do
+  -- A full-size TLS fragment exercises the packed-array scan. The last
+  -- mismatch is zero padding, so only the length accumulator can detect it.
+  let full : ByteArray := ⟨Array.replicate 16384 0xa5⟩
+  unless ConstantTime.bytesEqual .empty .empty && ConstantTime.bytesEqual full full &&
+      !ConstantTime.bytesEqual full (full.set! 0 0) &&
+      !ConstantTime.bytesEqual full (full.set! (full.size - 1) 0) &&
+      !ConstantTime.bytesEqual full (full.push 0) &&
+      !ConstantTime.bytesEqual (full.push 0) full &&
+      ConstantTime.stringEqual "κλειδί" "κλειδί" &&
+      !ConstantTime.stringEqual "κλειδί" "κλειδι" do
+    throw (IO.userError "packed byte or UTF-8 equality mismatch")
+
+open TLS13.KeySchedule in
+private def checkedLabels : IO Unit := do
+  unless (hkdfLabel? 1 .empty .empty).isNone &&
+      hkdfLabel? 1 "x".toUTF8 .empty == some (h "000107746c733133207800") do
+    throw (IO.userError "HkdfLabel must permit a one-byte bare label and reject an empty one")
+  let label := String.ofList (List.replicate 249 'x')
+  let context : ByteArray := ⟨Array.replicate 255 0x42⟩
+  let some info := hkdfLabel? 65535 label.toUTF8 context
+    | throw (IO.userError "rejected maximum HkdfLabel fields")
+  unless info.size == 514 && info == hkdfLabel 65535 label.toUTF8 context &&
+      (hkdfLabel? 65536 label.toUTF8 context).isNone &&
+      (hkdfLabel? 1 (label.toUTF8.push 0) context).isNone &&
+      (hkdfLabel? 1 label.toUTF8 (context.push 0)).isNone do
+    throw (IO.userError "HkdfLabel length field overflow")
+  for hash in [Hash.sha256, Hash.sha384] do
+    let secret := zerosFor hash
+    unless (expandLabelFor? hash secret "" .empty 1).isNone &&
+        expandLabelFor? hash secret "x" .empty 1 == some (expandLabelFor hash secret "x" .empty 1) do
+      throw (IO.userError s!"wrong minimum HKDF label length for {repr hash}")
+    let limit := 255 * hash.length
+    let some out := expandLabelFor? hash secret label context limit
+      | throw (IO.userError "rejected maximum HKDF expansion")
+    unless out.size == limit && out == expandLabelFor hash secret label context limit &&
+        expandLabelFor? hash secret label context 0 == some ByteArray.empty &&
+        (expandLabelFor? hash .empty label context 0).isNone &&
+        (expandLabelFor? hash (secret.extract 1 secret.size) label context 1).isNone &&
+        (expandLabelFor? hash secret label context (limit + 1)).isNone &&
+        (expandLabelFor? hash secret ((label.dropEnd 1).toString ++ "é") context 1).isNone &&
+        (expandLabelFor? hash secret label (context.push 0) 1).isNone do
+      throw (IO.userError s!"checked HKDF expansion failed for {repr hash}")
+
 def main : IO Unit := do
+  equalityCases
+  checkedLabels
   sha384Schedule
   -- SHA-256 — FIPS 180-2, "abc"
   check "sha256" (sha256 "abc".toUTF8)
@@ -115,6 +162,11 @@ def main : IO Unit := do
   for (name, expand, maximum, key) in [
       ("sha256", Hkdf.expandSha256, (8160 : UInt32), prk),
       ("sha384", Hkdf.expandSha384, (12240 : UInt32), prk384)] do
+    for short in [ByteArray.empty, key.extract 0 (key.size - 1)] do
+      unless (expand short ByteArray.empty 1).isEmpty do
+        throw (IO.userError s!"hkdf-{name}: accepted a {short.size}-byte PRK")
+    unless (expand (key.push 1) ByteArray.empty 1).size == 1 do
+      throw (IO.userError s!"hkdf-{name}: rejected a PRK longer than HashLen")
     unless (expand key ByteArray.empty 0).isEmpty do
       throw (IO.userError s!"hkdf-{name}: zero output must be empty")
     unless (expand key ByteArray.empty maximum).size == maximum.toNat do
@@ -142,6 +194,8 @@ def main : IO Unit := do
     | none => throw (IO.userError "x25519-ecdh: unexpected none")
   check "x25519-ecdh" ss
     "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+  unless (X25519.ecdh alicePriv ⟨Array.replicate 32 0⟩).isNone do
+    throw (IO.userError "x25519-ecdh: accepted an all-zero shared secret")
   -- Fixed-width guards reject malformed arrays before HACL can read 32 bytes.
   unless (X25519.base ByteArray.empty).isEmpty do
     throw (IO.userError "x25519-base: accepted a short private key")

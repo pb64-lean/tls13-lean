@@ -177,9 +177,14 @@ private def shapeCases : IO Unit := do
   for (label, value) in [("short", octets (key.n.size - 1) 2), ("long", octets (key.n.size + 1) 2)] do
     rejected (label ++ " input") key value (fixed 2)
     rejected (label ++ " blind") key (fixed 0) value
-  expect "all five CRT fields empty select raw-d"
-    (privateOp { key with crt := some emptyCRT } (fixed toy.message) (fixed toy.blind)
-      == some (fixed toy.expected))
+  -- The native sentinel represents only an absent CRT. A present but empty
+  -- CRT must fail even when the stored private exponent would succeed.
+  let input := fixed toy.message
+  let blind := fixed toy.blind
+  let raw := { key with crt := none }
+  expect "absent CRT selects raw-d" (privateOp raw input blind == some (fixed toy.expected))
+  expect "empty CRT must not select raw-d"
+    (privateOp { key with crt := some emptyCRT } input blind).isNone
 
 private def faultCases : IO Unit := do
   let v := rsa1024

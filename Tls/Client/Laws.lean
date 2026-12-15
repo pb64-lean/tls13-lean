@@ -63,6 +63,9 @@ private theorem requireWriteKeys_ok {state : State} {keys : Record.TrafficKeys}
   | none => rw [hw] at h; cases h
   | some k => rw [hw] at h; cases h; rfl
 
+private theorem phase_eq_of_beq {p q : Phase} (h : (p == q) = true) : p = q := by
+  cases p <;> cases q <;> first | rfl | exact absurd h (by decide)
+
 /-- The write side of one engine step: how the connection's own `seal` calls
 advanced its write traffic state. `Tls.Record.Laws.Extends` composes these, so a
 whole run's `WriteRun` — the list of records protected and nonces consumed — is
@@ -70,22 +73,45 @@ assembled from one lemma per engine operation. -/
 def WriteEffect (before after : State) : Prop :=
   Record.Extends before.writeKeys? after.writeKeys?
 
-/-- Sealing a fatal alert protects exactly one record under the current write
-epoch. -/
-theorem sealFatalAlert_write {state : State} {description : UInt8}
+/-- A successful fatal alert closes the write side. Only a protected alert
+advances the write keys, by exactly one seal. -/
+private theorem sealFatalAlert_ok {state : State} {description : UInt8}
     {out : Output} (h : sealFatalAlert state description = .ok out) :
-    WriteEffect state out.state := by
+    ∃ keys wire, out = {
+      state := { state with writeKeys? := keys, exporterMasterSecret? := none, localClosed := true }
+      wireBytes := wire
+    } ∧ ((keys = state.writeKeys? ∧ state.writeKeys? = none ∧
+      state.phase = .waitingServerHello ∧
+      Record.encodePlaintext .alert (ByteArray.mk #[2, description]) = .ok wire) ∨
+      ∃ before after, state.writeKeys? = some before ∧ keys = some after ∧
+      Record.«seal» before .alert (ByteArray.mk #[2, description]) = .ok (after, wire)) := by
   unfold sealFatalAlert at h
   simp only [pure_bind] at h
   split at h
   · cases h
-  · obtain ⟨keys, hk, h⟩ := except_bind_ok_inv h
-    obtain ⟨sealed, hs, h⟩ := except_bind_ok_inv h
-    obtain ⟨next, wire⟩ := sealed
-    cases h
-    show Record.Extends state.writeKeys? (some next)
-    rw [requireWriteKeys_ok hk]
-    exact Record.Extends.of_seal (liftRecord_ok hs)
+  · split at h
+    · rename_i before hk
+      obtain ⟨⟨after, wire⟩, hs, h⟩ := except_bind_ok_inv h
+      cases h
+      exact ⟨_, _, rfl, .inr ⟨before, after, hk, rfl, liftRecord_ok hs⟩⟩
+    · rename_i hk
+      split at h
+      · rename_i hphase
+        obtain ⟨wire, hs, h⟩ := except_bind_ok_inv h
+        cases h
+        exact ⟨state.writeKeys?, wire, rfl,
+          .inl ⟨rfl, hk, phase_eq_of_beq hphase, liftRecord_ok hs⟩⟩
+      · cases h
+
+theorem sealFatalAlert_write {state : State} {description : UInt8}
+    {out : Output} (h : sealFatalAlert state description = .ok out) :
+    WriteEffect state out.state := by
+  obtain ⟨keys, _, rfl, hw⟩ := sealFatalAlert_ok h
+  show Record.Extends state.writeKeys? keys
+  rcases hw with ⟨rfl, _⟩ | ⟨before, after, hk, rfl, hs⟩
+  · exact Record.Extends.refl _
+  · rw [hk]
+    exact Record.Extends.of_seal hs
 
 /-- Once `close_notify` has closed the local write direction, even a fatal alert
 is suppressed: RFC 9846 requires that no further records be sent. -/
@@ -555,20 +581,36 @@ private theorem processRecords_write_error {state : State}
           exact Record.Extends.trans h1 h2
 
 
+/-- A successful feed is exactly the output of processing a framed prefix.
+A peer already closed processes the empty prefix. -/
+private theorem feedWithFailure_ok {initial : State} {chunk : ByteArray} {out : Output}
+    (h : feedWithFailure initial chunk = .ok out) :
+    ∃ decoder records, processRecords { initial with decoder } records .empty .empty = .ok out := by
+  unfold feedWithFailure at h
+  split at h
+  · cases h
+    exact ⟨initial.decoder, [], rfl⟩
+  · split at h
+    rename_i decoder records trailing _
+    split at h
+    · cases h
+    · rename_i result hp
+      refine ⟨decoder, records.toList, ?_⟩
+      split at h
+      · cases h; exact hp
+      · split at h
+        · cases h; exact hp
+        · cases h
+
 /-- Everything a successful `feed` protects — a client Finished or reciprocal
 KeyUpdate — is accounted for. Local `close_notify` is covered separately by
 `closeNotify_write`. -/
 theorem feedWithFailure_write {initial : State} {chunk : ByteArray} {out : Output}
     (h : feedWithFailure initial chunk = .ok out) :
     WriteEffect initial out.state := by
-  unfold feedWithFailure at h
-  split at h
-  · cases h
-    exact Record.Extends.refl _
-  · split at h
-    · cases h
-    · have hw := processRecords_write h
-      exact hw
+  obtain ⟨_, _, hp⟩ := feedWithFailure_ok h
+  have hw := processRecords_write hp
+  exact hw
 
 /-- The same holds for the state a failed `feed` hands back for sealing a fatal
 alert: it is reachable from the input by the engine's own seals, so the alert
@@ -580,9 +622,19 @@ theorem feedWithFailure_write_error {initial : State} {chunk : ByteArray}
   split at h
   · cases h
   · split at h
-    · cases h; exact Record.Extends.refl _
-    · have hw := processRecords_write_error h
+    split at h
+    · rename_i failed hp
+      cases h
+      have hw := processRecords_write_error hp
       exact hw
+    · rename_i result hp
+      split at h
+      · cases h
+      · split at h
+        · cases h
+        · cases h
+          have hw := processRecords_write hp
+          exact hw
 
 theorem feed_write {state : State} {chunk : ByteArray} {out : Output}
     (h : feed state chunk = .ok out) : WriteEffect state out.state := by
@@ -829,17 +881,11 @@ theorem start_wellFormed {config : Config} {out : Output}
 theorem sealFatalAlert_wellFormed {state : State} {description : UInt8}
     {out : Output} (h : sealFatalAlert state description = .ok out)
     (hinv : state.WellFormed) : out.state.WellFormed := by
-  unfold sealFatalAlert at h
-  simp only [pure_bind] at h
-  split at h
-  · cases h
-  · obtain ⟨keys, hk, h⟩ := except_bind_ok_inv h
-    obtain ⟨sealed, hs, h⟩ := except_bind_ok_inv h
-    obtain ⟨next, wire⟩ := sealed
-    cases h
-    exact wellFormed_transfer hinv rfl
-      (.inr ⟨⟨_, rfl⟩, requireWriteKeys_isSome hk⟩)
-      (.inl rfl) rfl rfl rfl rfl
+  obtain ⟨keys, _, rfl, hw⟩ := sealFatalAlert_ok h
+  refine wellFormed_transfer hinv rfl ?_ (.inl rfl) rfl rfl rfl rfl
+  rcases hw with ⟨rfl, _⟩ | ⟨before, after, hk, rfl, _⟩
+  · exact .inl rfl
+  · exact .inr ⟨⟨after, rfl⟩, by rw [hk]; rfl⟩
 
 private theorem emitCloseNotify_wellFormed {state next : State} {wire : ByteArray}
     (h : emitCloseNotify state = .ok (next, wire)) (hinv : state.WellFormed) :
@@ -1213,13 +1259,8 @@ private theorem processRecords_wellFormed {records : List Record.RawRecord} :
 theorem feedWithFailure_wellFormed {initial : State} {chunk : ByteArray}
     {out : Output} (h : feedWithFailure initial chunk = .ok out)
     (hinv : initial.WellFormed) : out.state.WellFormed := by
-  unfold feedWithFailure at h
-  split at h
-  · cases h
-    exact hinv
-  · split at h
-    · cases h
-    · exact processRecords_wellFormed h hinv
+  obtain ⟨_, _, hp⟩ := feedWithFailure_ok h
+  exact processRecords_wellFormed hp hinv
 
 theorem feed_wellFormed {state : State} {chunk : ByteArray} {out : Output}
     (h : feed state chunk = .ok out) (hinv : state.WellFormed) :
@@ -1266,9 +1307,6 @@ theorem run_wellFormed {ops : List Op} : ∀ {state : State} {out : Output},
 The conjuncts of `State.WellFormed` are the facts that survive every step. These
 are the facts about *individual* transitions: what must have been checked for a
 step to be taken at all. -/
-
-private theorem phase_eq_of_beq {p q : Phase} (h : (p == q) = true) : p = q := by
-  cases p <;> cases q <;> first | rfl | exact absurd h (by decide)
 
 /-- **Application data is protected only by an established connection whose
 local write direction is open.** A peer `close_notify` does not close this
@@ -1589,27 +1627,15 @@ hands back any plaintext at all, the state it hands back with it is
 theorem feedWithFailure_plaintext_connected {initial : State} {chunk : ByteArray}
     {out : Output} (h : feedWithFailure initial chunk = .ok out)
     (hne : out.plaintext.isEmpty = false) : out.state.phase = .connected := by
-  unfold feedWithFailure at h
-  split at h
-  · cases h
-    have hemp : ByteArray.empty.isEmpty = true := by decide
-    rw [hemp] at hne
-    cases hne
-  · split at h
-    · cases h
-    · exact processRecords_plaintext h (fun hemp => absurd hemp (by decide)) hne
+  obtain ⟨_, _, hp⟩ := feedWithFailure_ok h
+  exact processRecords_plaintext hp (fun hemp => absurd hemp (by decide)) hne
 
 /-- `feed` never leaves an established connection. -/
 theorem feedWithFailure_connected {initial : State} {chunk : ByteArray}
     {out : Output} (h : feedWithFailure initial chunk = .ok out)
     (hc : initial.phase = .connected) : out.state.phase = .connected := by
-  unfold feedWithFailure at h
-  split at h
-  · cases h
-    exact hc
-  · split at h
-    · cases h
-    · exact processRecords_connected h hc
+  obtain ⟨_, _, hp⟩ := feedWithFailure_ok h
+  exact processRecords_connected hp hc
 
 theorem feed_plaintext_connected {state : State} {chunk : ByteArray} {out : Output}
     (h : feed state chunk = .ok out) (hne : out.plaintext.isEmpty = false) :
@@ -1692,28 +1718,14 @@ private theorem closeNotify_plaintext {state : State} {out : Output}
 private theorem sealFatalAlert_phase {state : State} {description : UInt8}
     {out : Output} (h : sealFatalAlert state description = .ok out) :
     out.state.phase = state.phase := by
-  unfold sealFatalAlert at h
-  simp only [pure_bind] at h
-  split at h
-  · cases h
-  · obtain ⟨keys, hk, h⟩ := except_bind_ok_inv h
-    obtain ⟨sealed, hs, h⟩ := except_bind_ok_inv h
-    obtain ⟨next, wire⟩ := sealed
-    cases h
-    rfl
+  obtain ⟨_, _, rfl, _⟩ := sealFatalAlert_ok h
+  rfl
 
 private theorem sealFatalAlert_plaintext {state : State} {description : UInt8}
     {out : Output} (h : sealFatalAlert state description = .ok out) :
     out.plaintext = ByteArray.empty := by
-  unfold sealFatalAlert at h
-  simp only [pure_bind] at h
-  split at h
-  · cases h
-  · obtain ⟨keys, hk, h⟩ := except_bind_ok_inv h
-    obtain ⟨sealed, hs, h⟩ := except_bind_ok_inv h
-    obtain ⟨next, wire⟩ := sealed
-    cases h
-    rfl
+  obtain ⟨_, _, rfl, _⟩ := sealFatalAlert_ok h
+  rfl
 
 /-- Only `feed` produces plaintext; the send/close/alert operations return
 none, so the law lifts to a single step unchanged. -/
@@ -2315,14 +2327,8 @@ theorem exportKeyingMaterial_spec {H : Spec.Hkdf}
 theorem sealFatalAlert_clears_exporterMasterSecret {state : State} {description : UInt8}
     {out : Output} (h : sealFatalAlert state description = .ok out) :
     out.state.exporterMasterSecret? = none := by
-  unfold sealFatalAlert at h
-  simp only [pure_bind] at h
-  split at h
-  · cases h
-  · obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-    obtain ⟨⟨_, _⟩, _, h⟩ := except_bind_ok_inv h
-    cases h
-    rfl
+  obtain ⟨_, _, rfl, _⟩ := sealFatalAlert_ok h
+  rfl
 
 private theorem sendKeyUpdateResponse_exporterMasterSecret {state next : State}
     {wire : ByteArray} (h : sendKeyUpdateResponse state = .ok (next, wire)) :
@@ -2670,18 +2676,13 @@ theorem SpecEffect.of_eq {H : CipherSuite → Spec.Hkdf} {a b c : State} (h : Sp
 theorem sealFatalAlert_epochs {H : CipherSuite → Spec.Hkdf} {state : State} {description : UInt8}
     {out : Output} (h : sealFatalAlert state description = .ok out) :
     SpecEffect H state out.state := by
-  unfold sealFatalAlert at h
-  simp only [pure_bind] at h
-  split at h
-  · cases h
-  · obtain ⟨keys, hk, h⟩ := except_bind_ok_inv h
-    obtain ⟨sealed, hs, h⟩ := except_bind_ok_inv h
-    obtain ⟨next, wire⟩ := sealed
-    cases h
-    refine SpecEffect.within rfl ?_
-    show Record.WithinEpoch H state.writeKeys? (some next)
-    rw [requireWriteKeys_ok hk]
-    exact Record.WithinEpoch.of_seal (liftRecord_ok hs)
+  obtain ⟨keys, _, rfl, hw⟩ := sealFatalAlert_ok h
+  refine SpecEffect.within rfl ?_
+  show Record.WithinEpoch H state.writeKeys? keys
+  rcases hw with ⟨rfl, _⟩ | ⟨before, after, hk, rfl, hs⟩
+  · exact Record.WithinEpoch.refl _
+  · rw [hk]
+    exact Record.WithinEpoch.of_seal hs
 
 private theorem emitCloseNotify_epochs {H : CipherSuite → Spec.Hkdf} {state next : State}
     {wire : ByteArray} (h : emitCloseNotify state = .ok (next, wire)) :
@@ -3135,14 +3136,9 @@ theorem feedWithFailure_epochs {H : CipherSuite → Spec.Hkdf} (hi : ∀ suite, 
     {initial : State} {chunk : ByteArray} {out : Output}
     (h : feedWithFailure initial chunk = .ok out) (hinv : initial.WellFormed) :
     SpecEffect H initial out.state := by
-  unfold feedWithFailure at h
-  split at h
-  · cases h
-    exact SpecEffect.within rfl (Record.WithinEpoch.refl _)
-  · split at h
-    · cases h
-    · have hw := processRecords_epochs hi h hinv
-      exact hw
+  obtain ⟨_, _, hp⟩ := feedWithFailure_ok h
+  have hw := processRecords_epochs hi hp hinv
+  exact hw
 
 theorem feed_epochs {H : CipherSuite → Spec.Hkdf} (hi : ∀ suite, ImplementsFor suite.hash (H suite)) {state : State}
     {chunk : ByteArray} {out : Output} (h : feed state chunk = .ok out)
@@ -3989,14 +3985,9 @@ theorem feed_keySchedule {H : CipherSuite → Spec.Hkdf} (hi : ∀ suite, Implem
   split at h
   · rename_i output hfeed
     cases h
-    unfold feedWithFailure at hfeed
-    split at hfeed
-    · cases hfeed
-      exact Or.inl rfl
-    · split at hfeed
-      · cases hfeed
-      · have hw := processRecords_established hi hfeed hph
-        exact hw.imp And.left id
+    obtain ⟨_, _, hp⟩ := feedWithFailure_ok hfeed
+    have hw := processRecords_established hi hp hph
+    exact hw.imp And.left id
   · cases h
 
 end Client

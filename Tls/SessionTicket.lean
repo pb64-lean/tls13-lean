@@ -33,6 +33,9 @@ structure Config where
   «seal» : Session → Option ByteArray
   timeNanoseconds : Int
   ageAdd : ByteArray
+  /-- Set by Server.start from the current connection's policy, independent
+  of the policy in force when the ticket was issued. -/
+  allowWeakRSA : Bool := false
   deriving Inhabited
 
 def createdNanoseconds (createdAt : UInt64) : Int :=

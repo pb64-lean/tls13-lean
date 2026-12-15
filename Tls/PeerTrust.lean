@@ -139,11 +139,9 @@ not full certificate identity. -/
 def alreadyInChain (candidate : Certificate) (path : Array Certificate) : Bool := Id.run do
   for certificate in path do
     if candidate.tbsCertificate.subject.encoded == certificate.tbsCertificate.subject.encoded &&
-        candidate.tbsCertificate.subjectPublicKeyInfo.encoded == certificate.tbsCertificate.subjectPublicKeyInfo.encoded then
-      match sanValue candidate, sanValue certificate with
-      | none, none => return true
-      | some left, some right => if left == right then return true
-      | _, _ => return false
+        candidate.tbsCertificate.subjectPublicKeyInfo.encoded == certificate.tbsCertificate.subjectPublicKeyInfo.encoded &&
+        sanValue candidate == sanValue certificate then
+      return true
   return false
 
 private def authorityName (certificate : Certificate) : ByteArray := Id.run do

@@ -19,10 +19,8 @@ namespace Record
 Kernel-checked laws about the executable record layer in `Tls.Record`.
 
 Everything here is proved about the very functions the client and server
-state machines run; there is no shadow model. The centerpiece is
-`Decoder.feed_conservation`: a successful `feed` neither invents, drops,
-nor reorders bytes — re-encoding the emitted records and appending the
-retained buffer reproduces the exact input stream.
+state machines run. The framing laws cover both the all-or-error decoder
+and the incremental decoder, including the prefix before a malformed header.
 -/
 
 /-! ## ByteArray helpers
@@ -395,28 +393,6 @@ theorem decodeStep_encode_append {record : RawRecord} (rest : ByteArray)
     ContentType.ofUInt8?_toUInt8, hlen, hcheck, hif1, hif2, if_false,
     getUInt16_encodeHeader_append_version, hextract1, hextract2]
 
-/-- `decodeBuffered` on a buffer whose head is incomplete returns it
-untouched. -/
-private theorem decodeBuffered_step_none {b : ByteArray}
-    {recs : Array RawRecord} (hstep : decodeStep b = .ok none) :
-    decodeBuffered b recs = .ok (b, recs) := by
-  rw [decodeBuffered]
-  split <;> simp_all
-
-/-- `decodeBuffered` consumes one record at a time. -/
-private theorem decodeBuffered_step_some {b rest : ByteArray}
-    {recs : Array RawRecord} {record : RawRecord}
-    (hstep : decodeStep b = .ok (some (record, rest))) :
-    decodeBuffered b recs = decodeBuffered rest (recs.push record) := by
-  rw [decodeBuffered]
-  split <;> simp_all
-
-private theorem decodeBuffered_step_error {b : ByteArray}
-    {recs : Array RawRecord} {e : Error} (hstep : decodeStep b = .error e) :
-    decodeBuffered b recs = .error e := by
-  rw [decodeBuffered]
-  split <;> simp_all
-
 theorem encodeRawRecords_empty : encodeRawRecords #[] = ByteArray.empty := rfl
 
 theorem encodeRawRecords_push (records : Array RawRecord)
@@ -426,95 +402,98 @@ theorem encodeRawRecords_push (records : Array RawRecord)
   unfold encodeRawRecords
   rw [Array.foldl_push]
 
-/-- Conservation for the framing loop: re-encoding everything framed so far
-and appending the residual reproduces the accumulated input. -/
+/-- The prefix and retained suffix reconstruct the input. The next step on the
+suffix yields precisely the reported error or requests more bytes. -/
+private theorem decodePrefix_spec {buffered : ByteArray} {next : Decoder}
+    {records emitted : Array RawRecord} {err : Option Error}
+    (h : decodePrefix buffered records = (next, emitted, err)) :
+    encodeRawRecords emitted ++ next.buffered = encodeRawRecords records ++ buffered ∧
+      decodeStep next.buffered = err.elim (.ok none) Except.error := by
+  rw [decodePrefix] at h
+  split at h
+  · cases h
+    exact ⟨rfl, by assumption⟩
+  · cases h
+    exact ⟨rfl, by assumption⟩
+  · rename_i record rest hstep
+    have ih := decodePrefix_spec h
+    rwa [encodeRawRecords_push, ByteArray.append_assoc, decodeStep_conservation hstep] at ih
+  termination_by buffered.size
+  decreasing_by apply decodeStep_size_lt; assumption
+
+private theorem decodeBuffered_ok_iff {buffered residual : ByteArray}
+    {records emitted : Array RawRecord} :
+    decodeBuffered buffered records = .ok (residual, emitted) ↔
+      decodePrefix buffered records = (⟨residual⟩, emitted, none) := by
+  unfold decodeBuffered
+  split
+  · simp_all
+  · rename_i decoder received _
+    cases decoder
+    simp_all
+
+/-- Conservation for the framing loop, specialized to successful framing. -/
 theorem decodeBuffered_conservation {buffered residual : ByteArray}
     {records emitted : Array RawRecord}
     (h : decodeBuffered buffered records = .ok (residual, emitted)) :
     encodeRawRecords emitted ++ residual =
-      encodeRawRecords records ++ buffered := by
-  match hstep : decodeStep buffered with
-  | .error e =>
-      rw [decodeBuffered_step_error hstep] at h
-      cases h
-  | .ok none =>
-      rw [decodeBuffered_step_none hstep] at h
-      simp only [Except.ok.injEq, Prod.mk.injEq] at h
-      obtain ⟨h1, h2⟩ := h
-      subst h1
-      subst h2
-      rfl
-  | .ok (some (record, rest)) =>
-      rw [decodeBuffered_step_some hstep] at h
-      have ih := decodeBuffered_conservation h
-      rw [encodeRawRecords_push, ByteArray.append_assoc,
-        decodeStep_conservation hstep] at ih
-      exact ih
-  termination_by buffered.size
-  decreasing_by exact decodeStep_size_lt hstep
+      encodeRawRecords records ++ buffered :=
+  (decodePrefix_spec (decodeBuffered_ok_iff.mp h)).1
 
 /-- A successful framing pass leaves no complete record (and no detectable
 header error) in the residual buffer. -/
 theorem decodeBuffered_residual {buffered residual : ByteArray}
     {records emitted : Array RawRecord}
     (h : decodeBuffered buffered records = .ok (residual, emitted)) :
-    decodeStep residual = .ok none := by
-  match hstep : decodeStep buffered with
-  | .error e =>
-      rw [decodeBuffered_step_error hstep] at h
-      cases h
-  | .ok none =>
-      rw [decodeBuffered_step_none hstep] at h
-      simp only [Except.ok.injEq, Prod.mk.injEq] at h
-      rw [← h.1]
-      exact hstep
-  | .ok (some (record, rest)) =>
-      rw [decodeBuffered_step_some hstep] at h
-      exact decodeBuffered_residual h
-  termination_by buffered.size
-  decreasing_by exact decodeStep_size_lt hstep
+    decodeStep residual = .ok none :=
+  (decodePrefix_spec (decodeBuffered_ok_iff.mp h)).2
 
-/-- **Conservation (the record layer neither invents nor drops bytes)**: for
-any successful `feed`, re-encoding the emitted records and appending the
-retained buffer reproduces the prior buffer plus the chunk, byte for byte. -/
+/-- Both decoders agree exactly on success. -/
+theorem Decoder.feed_ok_iff {decoder next : Decoder} {chunk : ByteArray}
+    {records : Array RawRecord} :
+    decoder.feed chunk = .ok (next, records) ↔
+      decoder.feedIncremental chunk = (next, records, none) := by
+  unfold Decoder.feed Decoder.feedIncremental
+  rw [← decodeBuffered_ok_iff (residual := next.buffered)]
+  cases decodeBuffered (decoder.buffered ++ chunk) #[] with
+  | error => simp only [except_bind_error, reduceCtorEq]
+  | ok out =>
+    obtain ⟨residual, emitted⟩ := out
+    cases next
+    simp only [except_bind_ok, except_pure, Except.ok.injEq, Prod.mk.injEq, Decoder.mk.injEq]
+
+/-- Even on a malformed header, re-encoding every emitted record and appending
+the retained buffer reproduces the prior buffer plus the chunk, byte for byte. -/
+theorem Decoder.feedIncremental_conservation {decoder next : Decoder}
+    {chunk : ByteArray} {records : Array RawRecord} {err : Option Error}
+    (h : decoder.feedIncremental chunk = (next, records, err)) :
+    encodeRawRecords records ++ next.buffered = decoder.buffered ++ chunk := by
+  unfold Decoder.feedIncremental at h
+  simpa only [encodeRawRecords_empty, ByteArray.empty_append] using (decodePrefix_spec h).1
+
+/-- Incremental framing stops precisely at the first incomplete or malformed record. -/
+theorem Decoder.feedIncremental_residual {decoder next : Decoder} {chunk : ByteArray}
+    {records : Array RawRecord} {err : Option Error}
+    (h : decoder.feedIncremental chunk = (next, records, err)) :
+    decodeStep next.buffered = err.elim (.ok none) Except.error := by
+  unfold Decoder.feedIncremental at h
+  exact (decodePrefix_spec h).2
+
+/-- Successful `feed` conserves bytes. -/
 theorem Decoder.feed_conservation {decoder next : Decoder}
     {chunk : ByteArray} {records : Array RawRecord}
     (h : decoder.feed chunk = .ok (next, records)) :
     encodeRawRecords records ++ next.buffered =
-      decoder.buffered ++ chunk := by
-  unfold Decoder.feed at h
-  cases hd : decodeBuffered (decoder.buffered ++ chunk) #[] with
-  | error e =>
-      rw [hd, except_bind_error] at h
-      cases h
-  | ok out =>
-      obtain ⟨residual, emitted⟩ := out
-      rw [hd, except_bind_ok] at h
-      simp only [except_pure, Except.ok.injEq, Prod.mk.injEq] at h
-      obtain ⟨h1, h2⟩ := h
-      subst h1
-      subst h2
-      have := decodeBuffered_conservation hd
-      rwa [encodeRawRecords_empty, ByteArray.empty_append] at this
+      decoder.buffered ++ chunk :=
+  Decoder.feedIncremental_conservation (Decoder.feed_ok_iff.mp h)
 
 /-- After a successful `feed`, the retained buffer holds no complete record:
 everything frameable was emitted. -/
 theorem Decoder.feed_residual {decoder next : Decoder} {chunk : ByteArray}
     {records : Array RawRecord}
     (h : decoder.feed chunk = .ok (next, records)) :
-    decodeStep next.buffered = .ok none := by
-  unfold Decoder.feed at h
-  cases hd : decodeBuffered (decoder.buffered ++ chunk) #[] with
-  | error e =>
-      rw [hd, except_bind_error] at h
-      cases h
-  | ok out =>
-      obtain ⟨residual, emitted⟩ := out
-      rw [hd, except_bind_ok] at h
-      simp only [except_pure, Except.ok.injEq, Prod.mk.injEq] at h
-      obtain ⟨h1, h2⟩ := h
-      subst h1
-      exact decodeBuffered_residual hd
+    decodeStep next.buffered = .ok none :=
+  Decoder.feedIncremental_residual (Decoder.feed_ok_iff.mp h)
 
 private theorem wellFormed_mk {ct : ContentType} {v : UInt16}
     {frag : ByteArray}
@@ -590,51 +569,49 @@ theorem decodeStep_append_some {buffered rest : ByteArray}
   rw [← decodeStep_conservation h, ByteArray.append_assoc]
   exact decodeStep_encode_append (rest ++ chunk) (decodeStep_wellFormed h)
 
-private theorem decodeBuffered_accum {b res : ByteArray}
+private theorem decodePrefix_accum {b : ByteArray} {next : Decoder} {err : Option Error}
     {acc ems : Array RawRecord} (recs : Array RawRecord)
-    (h : decodeBuffered b acc = .ok (res, ems)) :
-    decodeBuffered b (recs ++ acc) = .ok (res, recs ++ ems) := by
-  match hstep : decodeStep b with
-  | .error e =>
-      rw [decodeBuffered_step_error hstep] at h
-      cases h
-  | .ok none =>
-      rw [decodeBuffered_step_none hstep] at h
-      simp only [Except.ok.injEq, Prod.mk.injEq] at h
-      obtain ⟨h1, h2⟩ := h
-      subst h1
-      subst h2
-      exact decodeBuffered_step_none hstep
-  | .ok (some (record, rest)) =>
-      rw [decodeBuffered_step_some hstep] at h
-      have ih := decodeBuffered_accum (recs := recs) h
-      rw [Array.append_push] at ih
-      rw [decodeBuffered_step_some hstep]
-      exact ih
+    (h : decodePrefix b acc = (next, ems, err)) :
+    decodePrefix b (recs ++ acc) = (next, recs ++ ems, err) := by
+  rw [decodePrefix] at h ⊢
+  split at h
+  · cases h
+    rfl
+  · cases h
+    rfl
+  · rename_i record rest hstep
+    have ih := decodePrefix_accum recs h
+    rwa [Array.append_push] at ih
   termination_by b.size
-  decreasing_by exact decodeStep_size_lt hstep
+  decreasing_by apply decodeStep_size_lt; assumption
 
-private theorem decodeBuffered_extend {b res chunk : ByteArray}
+private theorem decodePrefix_extend {b chunk : ByteArray} {next : Decoder}
     {recs ems : Array RawRecord}
-    (h : decodeBuffered b recs = .ok (res, ems)) :
-    decodeBuffered (b ++ chunk) recs = decodeBuffered (res ++ chunk) ems := by
-  match hstep : decodeStep b with
-  | .error e =>
-      rw [decodeBuffered_step_error hstep] at h
-      cases h
-  | .ok none =>
-      rw [decodeBuffered_step_none hstep] at h
-      simp only [Except.ok.injEq, Prod.mk.injEq] at h
-      obtain ⟨h1, h2⟩ := h
-      subst h1
-      subst h2
-      rfl
-  | .ok (some (record, rest)) =>
-      rw [decodeBuffered_step_some hstep] at h
-      rw [decodeBuffered_step_some (decodeStep_append_some chunk hstep)]
-      exact decodeBuffered_extend h
+    (h : decodePrefix b recs = (next, ems, none)) :
+    decodePrefix (b ++ chunk) recs = decodePrefix (next.buffered ++ chunk) ems := by
+  rw [decodePrefix] at h
+  split at h
+  · cases h
+  · cases h
+    rfl
+  · rename_i record rest hstep
+    have hmore := decodeStep_append_some chunk hstep
+    have ih := decodePrefix_extend (chunk := chunk) h
+    rw [decodePrefix]
+    split <;> simp_all
   termination_by b.size
-  decreasing_by exact decodeStep_size_lt hstep
+  decreasing_by apply decodeStep_size_lt; assumption
+
+/-- Moving a chunk boundary preserves all complete records, even if the
+second chunk ends in a framing error. -/
+theorem Decoder.feedIncremental_append {d d1 d2 : Decoder} {c1 c2 : ByteArray}
+    {r1 r2 : Array RawRecord} {err : Option Error}
+    (h1 : d.feedIncremental c1 = (d1, r1, none))
+    (h2 : d1.feedIncremental c2 = (d2, r2, err)) :
+    d.feedIncremental (c1 ++ c2) = (d2, r1 ++ r2, err) := by
+  unfold Decoder.feedIncremental at h1 h2 ⊢
+  rw [← ByteArray.append_assoc, decodePrefix_extend h1]
+  simpa only [Array.append_empty] using decodePrefix_accum r1 h2
 
 /-- **Fragmentation independence**: transport chunk boundaries are
 irrelevant. Feeding `c1` and then `c2` yields exactly the records and
@@ -643,38 +620,8 @@ theorem Decoder.feed_append {d d1 d2 : Decoder} {c1 c2 : ByteArray}
     {r1 r2 : Array RawRecord}
     (h1 : d.feed c1 = .ok (d1, r1)) (h2 : d1.feed c2 = .ok (d2, r2)) :
     d.feed (c1 ++ c2) = .ok (d2, r1 ++ r2) := by
-  unfold Decoder.feed at h1 h2 ⊢
-  cases hd1 : decodeBuffered (d.buffered ++ c1) #[] with
-  | error e =>
-      rw [hd1, except_bind_error] at h1
-      cases h1
-  | ok out1 =>
-      obtain ⟨res1, ems1⟩ := out1
-      rw [hd1, except_bind_ok] at h1
-      simp only [except_pure, Except.ok.injEq, Prod.mk.injEq] at h1
-      obtain ⟨hb1, hr1⟩ := h1
-      cases hd2 : decodeBuffered (d1.buffered ++ c2) #[] with
-      | error e =>
-          rw [hd2, except_bind_error] at h2
-          cases h2
-      | ok out2 =>
-          obtain ⟨res2, ems2⟩ := out2
-          rw [hd2, except_bind_ok] at h2
-          simp only [except_pure, Except.ok.injEq, Prod.mk.injEq] at h2
-          obtain ⟨hb2, hr2⟩ := h2
-          have hd1' : decodeBuffered (d.buffered ++ c1) #[] =
-              .ok (d1.buffered, r1) := by
-            rw [hd1, ← hb1, hr1]
-          have hd2' : decodeBuffered (d1.buffered ++ c2) #[] =
-              .ok (d2.buffered, r2) := by
-            rw [hd2, ← hb2, hr2]
-          have hext := decodeBuffered_extend (chunk := c2) hd1'
-          have haccum := decodeBuffered_accum (recs := r1) hd2'
-          rw [Array.append_empty] at haccum
-          rw [show d.buffered ++ (c1 ++ c2) = d.buffered ++ c1 ++ c2 from
-            ByteArray.append_assoc.symm]
-          rw [hext, haccum, except_bind_ok]
-          simp only [except_pure]
+  rw [Decoder.feed_ok_iff] at h1 h2 ⊢
+  exact Decoder.feedIncremental_append h1 h2
 
 /-! ## Sequence numbers and nonces -/
 

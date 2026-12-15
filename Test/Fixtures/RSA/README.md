@@ -10,11 +10,8 @@ create RSA keys and self-signed `localhost` / `127.0.0.1` server certificates.
 exercise insecure-key and RSA-PSS encoded-message boundaries. Both PKCS#1 and
 unencrypted PKCS#8 containers encode each key.
 
-Generation is an explicit maintenance operation, not part of ordinary tests:
-
-```sh
-nix-shell --run 'bazel run //lean/Test:tls_rsa_generate --lockfile_mode=error -- "$PWD/lean/Test/tls-rsa-certs"'
-```
+The original generator was `//Test:tls_rsa_generate`. Run
+`bazel test //Test:tls_rsa_test` to check the committed files in this repository.
 
 The generator samples new keys and changes certificate issuance times when it
 is run again. Tests consume fixed committed bytes and independently verify key

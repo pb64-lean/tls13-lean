@@ -72,7 +72,8 @@ structure Config where
   /-- Typed private material matching the leaf certificate's public key. -/
   signingKey : Signing.Key
   signingEntropy : Signing.Entropy := {}
-  /-- Source GODEBUG compatibility; the minimum is enforced at signing. -/
+  /-- Legacy compatibility for signing, peer CertificateVerify and ticket restoration. This
+  relaxes the 2048-bit RSA minimum while retaining the maximum. -/
   allowWeakRSA : Bool := false
   /-- Enforce local leaf KeyUsage/EKU admission. Disabling this leaves peer
   certificate validation unchanged and matches servers that load any matching
@@ -83,9 +84,12 @@ structure Config where
   alpnProtocols : List String := []
   clientAuth : Option ClientAuthPolicy := none
   requestClientCertificate : Bool := false
-  maximumPeerRSABits : Nat := 8192
+  maximumPeerRSABits : Nat := TLS13.X509.RSA.maxRSABits
   ticketConfig : Option SessionTicket.Config := none
   cipherSuites : List CipherSuite := CipherSuite.all
+  /-- Caller-supplied cipher preference hint. AES-GCM acceleration requires
+  the x86_64 Vale backend. ARM64 uses portable BearSSL even if
+  `HaclStar.AesGcm.hardwareFeatures` reports AES and PMULL. -/
   hasAesGcmHardware : Bool := false
   deriving Inhabited
 
@@ -235,7 +239,7 @@ def fatalAlertDescription? : Error → Option UInt8
   | .handshakeTooLarge _ _ => some 80
   | .handshakeCodec _ => some 50            -- decode_error
   | .invalidClientHelloEncoding _ => some 10 -- unexpected_message before version selection
-  | .recordLayer .authenticationFailed => some 20 -- bad_record_mac
+  | .recordLayer error => some error.fatalAlertDescription
   | .unexpectedHandshake _ _ => some 10     -- unexpected_message
   | .unexpectedRecord _ _ => some 10
   | .interleavedHandshake => some 10
@@ -294,7 +298,7 @@ structure State where
   alpnProtocols : List String := []
   clientAuth : Option ClientAuthPolicy := none
   requestClientCertificate : Bool := false
-  maximumPeerRSABits : Nat := 8192
+  maximumPeerRSABits : Nat := TLS13.X509.RSA.maxRSABits
   ticketConfig : Option SessionTicket.Config := none
   cipherSuites : List CipherSuite := CipherSuite.all
   hasAesGcmHardware : Bool := false
@@ -487,21 +491,18 @@ private def validCompatibilityChangeCipherSpec (fragment : ByteArray) : Bool :=
 
 /-! ## Handshake construction. -/
 
-/-- Ticket authentication stays in the provider; this filter implements the
-request-only certificate admission before binder validation. -/
-def requestedTicketConfig (requested : Bool) (config : SessionTicket.Config) : SessionTicket.Config :=
-  { config with «open» := fun ticket => do
-      let session ← config.open ticket
-      let identity : PeerCertificate.Identity := {
-        certificates := session.peerCertificates
-        ocspResponse := session.ocspResponse
-        signedCertificateTimestamps := session.signedCertificateTimestamps }
-      if PeerCertificate.restorable identity requested config.timeNanoseconds then some session else none }
-
 def sessionPeerIdentity (session : SessionTicket.Session) : PeerCertificate.Identity := {
   certificates := session.peerCertificates
   ocspResponse := session.ocspResponse
   signedCertificateTimestamps := session.signedCertificateTimestamps }
+
+/-- Filter authenticated tickets by the current request mode, time and RSA
+policy before testing their binders. -/
+def requestedTicketConfig (requested : Bool) (config : SessionTicket.Config) : SessionTicket.Config :=
+  { config with «open» := fun ticket => do
+      let session ← config.open ticket
+      if PeerCertificate.restorableWithRSA (sessionPeerIdentity session) requested
+          config.timeNanoseconds config.allowWeakRSA then some session else none }
 
 /-- Retain the provider's authenticated ticket while adding the identity whose
 possession was established on this connection or restored by its accepted PSK. -/
@@ -533,7 +534,7 @@ def start (config : Config) : State :=
     clientAuth := config.clientAuth
     requestClientCertificate := config.requestClientCertificate
     maximumPeerRSABits := config.maximumPeerRSABits
-    ticketConfig := config.ticketConfig
+    ticketConfig := config.ticketConfig.map fun tickets => {tickets with allowWeakRSA := config.allowWeakRSA}
     cipherSuites := config.cipherSuites
     hasAesGcmHardware := config.hasAesGcmHardware
   }

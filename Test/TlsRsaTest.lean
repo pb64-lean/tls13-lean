@@ -1,5 +1,6 @@
 import Tls.Client
 import Tls.Server
+import Tls.PeerTrust.Signature
 import HaclStar.Hex
 
 open Tls TLS13.X509
@@ -88,20 +89,34 @@ private def rawCases (key : HaclStar.RSA.Key) : IO Unit := do
   check ((HaclStar.RSA.privateOp { key with d := wrongD, crt := none } input blind).isNone)
     "bad raw private exponent published unchecked"
 
-private def signingCases (key : HaclStar.RSA.Key) : IO Unit := do
+private def verifyPSS (key : RSAPublicKey) (allowWeakRSA : Bool) (scheme : Signing.Scheme)
+    (message signature : ByteArray) : Bool :=
+  if allowWeakRSA then
+    scheme.rsaHash?.any fun hash =>
+      RSA.verifyPeerPSS key hash (hash.digest message) signature (allowWeakRSA := true)
+  else Signature.verify scheme.signatureScheme (.rsa key) message signature
+
+private def signingCases (key : HaclStar.RSA.Key) (allowWeakRSA : Bool := false) : IO Unit := do
   for scheme in schemes do
     let hash ← need scheme.rsaHash?
     if (Signing.Key.rsa key).supports scheme then
       let message := "TLS RSA sign-path test content".toUTF8
       let supplied ← entropy key
-      let signature ← result (Signing.sign (.rsa key) scheme message supplied)
-      check (Signature.verify scheme.signatureScheme (.rsa (publicKey key)) message signature)
-        "RSA-PSS signed content did not verify"
-      check (!Signature.verify scheme.signatureScheme (.rsa (publicKey key))
-        (message.push 1) signature) "RSA-PSS changed message verified"
-      check (!Signature.verify scheme.signatureScheme (.rsa (publicKey key)) message
-        (signature.set! 0 (signature[0]! ^^^ 1))) "RSA-PSS changed signature verified"
-      let different ← result (Signing.sign (.rsa key) scheme message (← entropy key 0x6b))
+      let signature ← result (Signing.sign (.rsa key) scheme message supplied allowWeakRSA)
+      let verify := verifyPSS (publicKey key) allowWeakRSA scheme
+      check (verify message signature) "RSA-PSS signed content did not verify"
+      check (!verify (message.push 1) signature) "RSA-PSS changed message verified"
+      check (!verify message (signature.set! 0 (signature[0]! ^^^ 1))) "RSA-PSS changed signature verified"
+      if allowWeakRSA then
+        check (!(Signing.signRaw (.rsa key) scheme message supplied).isOk &&
+          !(Signing.sign (.rsa key) scheme message supplied).isOk) "weak RSA signed by default"
+        check (!Signature.verify scheme.signatureScheme (.rsa (publicKey key)) message signature &&
+          !RSA.verifyPeerPSS (publicKey key) hash (hash.digest message) signature)
+          "weak RSA-PSS verified by default"
+        let receive := fun weak => PeerCertificate.verifyPrepared (.rsaPSS hash) (.rsa (publicKey key))
+          (hash.digest message) signature (allowWeakRSA := weak)
+        check (!receive false && receive true) "weak peer CertificateVerify policy"
+      let different ← result (Signing.sign (.rsa key) scheme message (← entropy key 0x6b) allowWeakRSA)
       check (different != signature) "RSA-PSS salt did not affect signature"
       let encoded ← result (RSA.encodePSS hash (hash.digest message) (bytes hash.length 0x5a)
         (Signing.rsaBits key-1))
@@ -110,33 +125,36 @@ private def signingCases (key : HaclStar.RSA.Key) : IO Unit := do
       for invalid in [({ blind := supplied.blind } : Signing.Entropy),
           { supplied with nonce := some (bytes 63 1) },
           { supplied with nonce := some (bytes 65 1) }, { supplied with blind := none }] do
-        check (!(Signing.sign (.rsa key) scheme message invalid).isOk) "missing/wrong entropy accepted"
+        check (!(Signing.sign (.rsa key) scheme message invalid allowWeakRSA).isOk)
+          "missing/wrong entropy accepted"
 
-/-- The three signatures were produced by pinned OpenSSL, independently of both
+/-- These signatures were produced by pinned OpenSSL, independently of both
 our PSS encoder and our native raw private operation. -/
-private def independentCases (directory : System.FilePath) (key : HaclStar.RSA.Key) (fixtureName : String := "rsa2048") : IO Unit := do
+private def independentCases (directory : System.FilePath) (key : HaclStar.RSA.Key)
+    (fixtureName : String := "rsa2048") (allowWeakRSA : Bool := false) : IO Unit := do
   let message ← IO.FS.readBinFile (directory/"rsa-pss-message.bin")
+  let verify := verifyPSS (publicKey key) allowWeakRSA
   for (name,scheme) in [("sha256",(Signature.CertificateVerifyScheme.rsaPssRsaeSha256)),
       ("sha384",.rsaPssRsaeSha384),("sha512",.rsaPssRsaeSha512)] do
     if !(Signing.Key.rsa key).supports scheme then continue
     let signature ← IO.FS.readBinFile (directory/s!"{fixtureName}-pss-{name}.sig")
-    check (Signature.verify scheme.signatureScheme (.rsa (publicKey key)) message signature)
-      s!"independent OpenSSL {name} vector rejected"
+    check (verify scheme message signature) s!"independent OpenSSL {name} vector rejected"
     for bad in [signature.extract 0 (signature.size-1), signature.push 0,
         signature.set! (signature.size-1) (signature[signature.size-1]! ^^^ 1)] do
-      check (!Signature.verify scheme.signatureScheme (.rsa (publicKey key)) message bad)
-        s!"independent {name} malformed signature accepted"
+      check (!verify scheme message bad) s!"independent {name} malformed signature accepted"
     for other in schemes do
       if other != scheme then
-        check (!Signature.verify other.signatureScheme (.rsa (publicKey key)) message signature)
-          "RSA-PSS accepted a different hash"
+        check (!verify other message signature) "RSA-PSS accepted a different hash"
     let hash ← need scheme.rsaHash?
+    let representative := RSA.modPow (RSA.os2ip signature) (RSA.os2ip key.e) (RSA.os2ip key.n)
+    let encoded ← fixed (Signing.pssEncodedBytes (Signing.rsaBits key)) representative
     for saltLength in [hash.length-1,hash.length+1] do
       let wrongSalt : Signature.Scheme := match hash with
         | .sha256 => .rsaPSSSha256 saltLength
         | .sha384 => .rsaPSSSha384 saltLength
         | .sha512 => .rsaPSSSha512 saltLength
-      check (!Signature.verify wrongSalt (.rsa (publicKey key)) message signature)
+      check (!RSA.emsaPSS hash (hash.digest message) encoded (Signing.rsaBits key - 1) saltLength &&
+        !Signature.verify wrongSalt (.rsa (publicKey key)) message signature)
         "RSA-PSS accepted a different salt length"
 
 /-- Loading compares the modulus only, as Go does. That admission rule must
@@ -161,6 +179,38 @@ private def modulusCompatibility (directory : System.FilePath)
   check (!Signature.verify (.rsaPSSSha256 32) (.rsa wrongExponent) message signature)
     "modulus-only admission bypassed actual signature verification"
 
+private def legacyCertificateCase (der : ByteArray) : IO Unit := do
+  let certificate ← result (Certificate.decodePeer der)
+  let .rsa key := certificate.tbsCertificate.subjectPublicKeyInfo.key
+    | throw (IO.userError "expected RSA certificate")
+  let message := certificate.tbsCertificate.encoded
+  let signature := certificate.signature
+  let digest := HaclStar.sha256 message
+  check (key.modulus.log2 + 1 == 1024 && !RSA.verify key .pkcs1v15Sha256 message signature &&
+    !RSA.verifyPeerPKCS1 key .sha256 digest signature &&
+    !(PeerTrust.Signature.verify certificate certificate).isOk)
+    "1024-bit PKCS#1 signature accepted by default"
+  check (RSA.verifyPeerPKCS1 key .sha256 digest signature (allowWeakRSA := true) &&
+    (PeerTrust.Signature.verify certificate certificate (allowWeakRSA := true)).isOk)
+    "legacy 1024-bit PKCS#1 fixture rejected with explicit opt-in"
+
+private def capacityCases : IO Unit := do
+  check (Signing.pssEncodedBytes 0 == 0) "invalid zero-size RSA modulus"
+  for scheme in schemes do
+    let hash ← need scheme.rsaHash?
+    let required := hash.length * 2 + 2
+    let digest := bytes hash.length 0x5a
+    -- With one bit beyond an octet boundary the top bit is reserved for PSS.
+    -- With two bits the extra octet becomes usable.
+    for extra in [1,2,8] do
+      let bits := (required - 1) * 8 + extra
+      let n ← fixed required (2^(bits-1) + 1)
+      let key := Signing.Key.rsa {n, e := ⟨#[3]⟩, d := ⟨#[1]⟩}
+      let fits := extra != 1
+      check (key.supports scheme == fits && Signing.smallRSA key scheme == !fits &&
+        (RSA.encodePSS hash digest digest (bits - 1)).isOk == fits)
+        s!"inconsistent PSS capacity at {bits} bits for hash width {hash.length}"
+
 private def serverConfig (certificate : ByteArray) (key : HaclStar.RSA.Key)
     (suite : CipherSuite) : IO Server.Config := do
   let supplied ← entropy key
@@ -171,6 +221,60 @@ private def serverConfig (certificate : ByteArray) (key : HaclStar.RSA.Key)
     signingKey := .rsa key
     signingEntropy := supplied
     cipherSuites := [suite] }
+
+/-- Issue a request-only ticket with a legacy RSA leaf and offer its valid
+binder again after changing only the server's RSA policy. -/
+private def legacyTicketCase (config : Server.Config) (der : ByteArray) : IO Unit := do
+  let suite := CipherSuite.chacha20Poly1305Sha256
+  let leaf ← result (Certificate.decodePeer der)
+  let now := (leaf.tbsCertificate.validity.notBefore.unixSeconds + 1) * 1000000000
+  let label := "legacy ticket".toUTF8
+  let provider : SessionTicket.Config := {
+    timeNanoseconds := now, ageAdd := bytes 4 0
+    «seal» := fun session => if session.peerCertificates == #[der] then some label else none
+    «open» := fun _ => none }
+  let issuer := Server.start {config with
+    requestClientCertificate := true, allowWeakRSA := true
+    ticketConfig := some provider}
+  let tickets ← need (Server.ticketStateWithIdentity issuer {certificates := #[der]}).ticketConfig
+  let master := bytes 32 0x61
+  let transcript := "legacy handshake".toUTF8
+  let finished := bytes 32 0x62
+  let issued ← need (SessionTicket.issue tickets suite master transcript finished)
+  let ticket ← result (Handshake.parseNewSessionTicket issued)
+  let session ← need (SessionTicket.issueSession tickets suite master transcript finished)
+  let saved := {session with peerCertificates := #[der]}
+  let restored := {tickets with «open» := fun value => if value == label then some saved else none}
+  let truncated := "resumption ClientHello".toUTF8
+  let offer : SessionTicket.Offer := {
+    modes := ByteArray.mk #[1], truncated
+    identities := #[{label := ticket.ticket, obfuscatedAge := 0}]
+    binders := #[SessionTicket.binder suite.hash saved.secret truncated] }
+  for allowWeakRSA in [false, true] do
+    let state := Server.start {config with
+      requestClientCertificate := true, allowWeakRSA
+      ticketConfig := some restored}
+    let current := Server.requestedTicketConfig state.requestClientCertificate (← need state.ticketConfig)
+    let .ok selected := SessionTicket.select current suite offer .empty
+      | throw (IO.userError "valid legacy ticket binder rejected")
+    check (selected.map (·.session) == if allowWeakRSA then some saved else none)
+      "1024-bit client ticket restoration ignored current RSA policy"
+
+private def legacyHandshakeCase (directory : System.FilePath) : IO Unit := do
+  let chain ← result (PEM.decodeCertificates (← IO.FS.readFile (directory/"rsa1024.crt")))
+  let certificate ← need chain[0]?
+  legacyCertificateCase certificate
+  let config ← serverConfig certificate (← readKey directory "rsa1024") .chacha20Poly1305Sha256
+  legacyTicketCase config certificate
+  let initial ← result (Client.start {
+    clientRandom := bytes 32 0x11, x25519Private := bytes 32 0x22 })
+  match Server.feed (Server.start config) initial.wireBytes with
+  | .error .signingFailed => pure ()
+  | _ => throw (IO.userError "expected a default 1024-bit RSA server signing failure")
+  let flight ← result (Server.feed (Server.start {config with allowWeakRSA := true}) initial.wireBytes)
+  match Client.feed initial.state flight.wireBytes with
+  | .error .certificateVerifyFailed => pure ()
+  | _ => throw (IO.userError "client did not reject a 1024-bit server CertificateVerify")
 
 /-- Reorder only the existing three RSA-PSS offers; preserve the encoded length
 and update the test client's exact transcript before any server bytes arrive. -/
@@ -263,17 +367,23 @@ def main (args : List String) : IO Unit := do
   modulusCompatibility directory key certificate
   for suite in CipherSuite.all do
     for scheme in schemes do handshakeCase certificate key suite scheme
-  for name in ["rsa1025","rsa-multiprime"] do
+  let multiprime ← readKey directory "rsa-multiprime"
+  rawCases multiprime
+  signingCases multiprime
+  legacyHandshakeCase directory
+  capacityCases
+  for name in ["rsa1024","rsa1025"] do
     let key ← readKey directory name
     rawCases key
-    signingCases key
-    if name == "rsa1025" then independentCases directory key name
-  for (name,selects,encodes) in [("rsa512",false,false),("rsa521",true,false),("rsa528",true,true)] do
+    signingCases key (allowWeakRSA := true)
+    if name == "rsa1025" then independentCases directory key name (allowWeakRSA := true)
+  for (name,fits) in [("rsa512",false),("rsa521",false),("rsa528",true)] do
     let key ← readKey directory name
-    check (((Signing.Key.rsa key).supports .rsaPssRsaeSha256) == selects)
+    check (((Signing.Key.rsa key).supports .rsaPssRsaeSha256) == fits)
       "RSA-PSS selection byte-bound differs"
-    let signed := Signing.sign (.rsa key) .rsaPssRsaeSha256 "weak test".toUTF8 (← entropy key) true
-    check (signed.isOk == encodes) "RSA-PSS non-byte modulus encoding boundary"
+    let signed := Signing.sign (.rsa key) .rsaPssRsaeSha256 "weak test".toUTF8 (← entropy key)
+      (allowWeakRSA := true)
+    check (signed.isOk == fits) "RSA-PSS non-byte modulus encoding boundary"
     check (!(Signing.sign (.rsa key) .rsaPssRsaeSha256 "weak test".toUTF8 (← entropy key)).isOk)
       "weak RSA accepted without explicit policy"
   IO.println "RSA: independent PSS vectors, raw CRT/fault/blinding bounds, raw-D multiprime, non-byte moduli, all nine handshakes, authenticated signature tampering and KeyUpdate passed"

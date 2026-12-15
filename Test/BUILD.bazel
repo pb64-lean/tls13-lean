@@ -145,6 +145,15 @@ lean_test(
     deps = ["//Tls:tls"],
 )
 
+lean_test(
+    name = "tls_client_test",
+    srcs = ["TlsClientTest.lean"],
+    args = ["$(rootpath :Fixtures/Tls/server_cert.pem)"],
+    data = ["Fixtures/Tls/server_cert.pem"],
+    deps = ["//Tls:engine"],
+    size = "small",
+)
+
 # Full sans-I/O authenticated handshake, server-flight ordering, RFC 9846
 # KeyUpdate limits/errors/order, unsupported-ticket handling, and directional
 # alert/half-close behavior.

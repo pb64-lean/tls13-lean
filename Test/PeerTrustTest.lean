@@ -160,7 +160,15 @@ private def trust (base : String) : IO Unit := do
   let critical := {leaf with tbsCertificate := {leaf.tbsCertificate with extensions :=
     {leaf.tbsCertificate.extensions with unhandled := #[unknown]}}}
   check (errorIs (PeerTrust.verify critical #[] #[critical] (after+1)) "x509: unhandled critical extension") "critical extension precedes time"
-  check (PeerTrust.alreadyInChain leaf #[{leaf with encoded := "different-certificate".toUTF8}]) "cross-signature identity"
+  let crossSigned := {leaf with encoded := "different-certificate".toUTF8}
+  let localLeaf ← need (Certificate.decode leaf.encoded)
+  check (PeerTrust.alreadyInChain localLeaf #[leaf]) "both certificate decoders must preserve SAN identity"
+  let withoutSAN := {leaf with tbsCertificate := {leaf.tbsCertificate with extensions :=
+    {leaf.tbsCertificate.extensions with subjectAltName := none}}}
+  check (PeerTrust.alreadyInChain leaf #[crossSigned]) "cross-signature identity"
+  check (!PeerTrust.alreadyInChain leaf #[withoutSAN]) "SAN presence distinguishes otherwise identical subjects and keys"
+  check (PeerTrust.alreadyInChain leaf #[withoutSAN,crossSigned]) "missing SAN must not hide a later SAN match"
+  check (PeerTrust.alreadyInChain withoutSAN #[crossSigned,withoutSAN]) "extra SAN must not hide a later absent SAN"
   check (!(PeerTrust.alreadyInChain leaf #[intermediate])) "different identity is not a loop"
 
 def main (args : List String) : IO Unit := do

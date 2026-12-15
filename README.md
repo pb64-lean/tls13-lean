@@ -3,9 +3,11 @@
 [![CI](https://github.com/pb64-lean/tls13-lean/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/pb64-lean/tls13-lean/actions/workflows/ci.yml)
 [![Assurance](https://github.com/pb64-lean/tls13-lean/actions/workflows/assurance.yml/badge.svg?branch=main)](https://github.com/pb64-lean/tls13-lean/actions/workflows/assurance.yml)
 
-A sans-I/O **TLS 1.3 (RFC 9846)** implementation in **Lean 4** — record layer, handshake codecs, client and server state machines, key schedule, and X.509/PKIX validation — backed by **self-contained, zero-OpenSSL verified and constant-time C/ASM primitives** and **373 kernel-checked theorems** enforced on every build.
+A sans-I/O **TLS 1.3 (RFC 9846)** implementation in **Lean 4** — record layer, handshake codecs, client and server state machines, key schedule, and X.509/PKIX validation — backed by **self-contained C/ASM primitives** and **373 kernel-checked theorems** enforced by three exact Bazel assurance targets (`bazel test //...`).
 
-> **Own the protocol logic, borrow the primitives.** All TLS state transitions, wire codecs, key-schedule derivations, padding/PSS/DER validation, and X.509 path verification are pure Lean. Native code is isolated behind a single audited FFI package (`HaclStar`) with zero system crypto dependencies and no hidden RNG.
+> **Own the protocol logic, borrow the primitives.** All TLS state transitions, wire codecs, key-schedule derivations, padding/PSS/DER validation, and X.509 path verification are pure Lean. The `HaclStar` FFI package isolates native code and uses only caller-supplied entropy.
+
+The TLS implementation and its cryptographic primitives link no OpenSSL. The Lean runtime (`libleanshared.so`) may transitively link system libraries, including OpenSSL, depending on the Lean distribution.
 
 ---
 
@@ -21,6 +23,8 @@ A sans-I/O **TLS 1.3 (RFC 9846)** implementation in **Lean 4** — record layer,
 | **Client auth & mTLS** | Strict workload-identity mTLS ([docs/workload-identity.md](docs/workload-identity.md)), plus opt-in request-only client-certificate possession mode (`CertificateRequest` / `CertificateVerify`) |
 | **X.509 & PKIX** | Strict DER + RFC 7468 PEM, exact TBS byte retention, strict RFC 5280 chain + hostname + RFC 5929 `tls-server-end-point` channel binding, plus `Tls.PeerTrust` (bounded multi-path search, policy graphs, DNS/IP/URI/email name constraints, P-224/P-256/P-384/P-521/Ed25519/RSA verification) |
 
+RSA signing and signature verification default to **2048–8192 bits**. Where available, `allowWeakRSA := true` relaxes only the minimum for legacy compatibility. The strict X.509 verifier and the client's server CertificateVerify check retain the minimum.
+
 **Out of scope:** 0-RTT early data, client-side `HelloRetryRequest`, client-side PSK resumption, post-handshake client authentication, server-side TLS exporters (the client has the RFC 8446 §7.5 exporter, `Tls.Client.exportKeyingMaterial`), CRL/OCSP revocation, and TLS 1.2 protocol state machines (though `HaclStar.ECDSA.signHandshakeDigest` / `verifyHandshakeDigest` expose bounded SHA-1/SHA-2 digest primitives for downstream TLS 1.2 callers).
 
 *(RFC 9846 obsoletes RFC 8446; compatibility identifiers such as `rfc8446` and `masterSecret` remain where they name unchanged wire labels or RFC 8448 vectors.)*
@@ -32,7 +36,7 @@ A sans-I/O **TLS 1.3 (RFC 9846)** implementation in **Lean 4** — record layer,
 Bazel 8.5 (`.bazelversion`) is the authoritative build and links the native C/ASM primitives using the Lean 4.35.0 toolchain from `pb64-lean/rules_lean`.
 
 ```sh
-# Run all 32 hermetic test suites + all 3 exact proof-assurance audits
+# Run all 33 hermetic test suites + all 3 exact proof-assurance audits
 bazel test //...
 
 # Exercise the portable scalar fallbacks (BearSSL AES-GCM + scalar SHA-256) on x86_64
@@ -65,21 +69,25 @@ Depend on `@tls13_lean//Tls:tls` (or `//TLS13:tls13`, `//HaclStar:haclstar`). Do
 ```text
 @hacl          (HACL* / Vale)      SHA-2/HMAC/HKDF, ChaCha20-Poly1305, X25519, Ed25519, P-256, Bignum64, Vale SHA-NI & AES-GCM
 @bearssl       (BearSSL 0.6)       Constant-time portable aes_ct64 + ghash_ctmul64 AES-GCM fallback
-@fiat_crypto   (MIT Fiat-Crypto)   Coq-verified constant-time 64-bit P-224, P-384, P-521 field arithmetic
-@mlkem_native  (mlkem-native v2)   CBMC + HOL-Light verified deterministic portable C90 ML-KEM-768
+@fiat_crypto   (MIT Fiat-Crypto)   64-bit P-224, P-256, P-384, P-521 field arithmetic and P-384 scalar arithmetic
+@mlkem_native  (mlkem-native v2)   Portable C90 ML-KEM-768 (CBMC memory and type safety)
        │
        ▼  third_party/*/*.BUILD  (pinned http_archive, sha256-verified, zero OpenSSL)
 //HaclStar:hacl_shim               HaclStar/shim/*.{c,h} (-std=gnu11 -Wall -Wextra -Werror)
        │
-       ▼  @[extern] boundary       (33 pinned externs; 0 externs anywhere outside HaclStar)
+       ▼  @[extern] boundary       (33 pinned externs, all in HaclStar)
 //HaclStar:haclstar                Lean bindings + guard theorems
        │
        ▼  100% pure Lean
 //TLS13:tls13                      Key schedule (Spec + Refinement), strict DER/PEM, X.509, PeerURI/IP/Policies
-//Tls:tls                          Record layer, handshake codecs, Client & Server engines, PeerTrust, Auth proofs
+//Tls:engine                       Record layer, handshake codecs, Client & Server engines, PeerTrust
+//Tls:tls                          Engine and protocol laws
+//Tls:authentication               Authentication proofs audited by //Tls:tls_assurance
 ```
 
-Every native primitive compiles cleanly across **Linux and macOS on both `x86_64` and `arm64`**, consumes only explicit caller-owned entropy (no hidden RNG), validates buffer dimensions before entering C, and wipes transient secret buffers before returning:
+The native code targets **Linux and macOS on both `x86_64` and `arm64`**. The shims check buffer dimensions before invoking the primitives. On both operating systems, the RSA shim explicitly wipes its sensitive local buffers and Montgomery contexts. Linux additionally runs RSA on a guard-paged worker stack that is wiped after use, covering upstream HACL\* variable-length arrays. On macOS, upstream RSA stack frames are outside that wipe. Upstream HACL\* and BearSSL scratch frames in other primitives are outside the shims’ zeroization scope on both platforms.
+
+`HaclStar.AesGcm.hardwareFeatures` reports raw CPU instruction flags. Only the x86_64 Vale backend currently accelerates AES-GCM. ARM64 uses portable BearSSL even when the CPU advertises AES and PMULL.
 
 | Component | Upstream Source | Verification / Implementation Notes |
 | --- | --- | --- |
@@ -87,7 +95,7 @@ Every native primitive compiles cleanly across **Linux and macOS on both `x86_64
 | AES-128/256-GCM | HACL\* Vale + [BearSSL 0.6](https://bearssl.org/) | Vale `aesgcm-x86_64-{linux,darwin}.S` (when CPUID confirms AES-NI + PCLMUL + AVX/OSXSAVE + SSE + MOVBE); constant-time `aes_ct64` + `ghash_ctmul64` fallback on ARM64 / older x86_64 |
 | RSA private ops (raw & 2-prime CRT) | HACL\* `Hacl_Bignum64` | Constant-time `Hacl_Bignum64` exponentiation, fixed-round constant-time composite blinding inverse, double public-exponent fault check (never falls back to `d` in CRT mode), wipeable guard-paged worker stack on Linux |
 | NIST P-224 / P-384 / P-521 ECDSA & P-384 / P-521 ECDH | [MIT Fiat-Crypto](https://github.com/mit-plv/fiat-crypto) (`5899c99a`) + `Hacl_Bignum64` | Coq-verified 64-bit field arithmetic, Renes–Costello–Batina complete homogeneous projective curve ops (`a = -3`, cofactor 1), 4-bit fixed-window constant-time scalar multiplication |
-| ML-KEM-768 | [mlkem-native](https://github.com/pq-code-package/mlkem-native) v2.0.0 (`d1b2fe78`) | CBMC + HOL-Light verified deterministic C90 (`MLK_CONFIG_NO_RANDOMIZED_API`) |
+| ML-KEM-768 | [mlkem-native](https://github.com/pq-code-package/mlkem-native) v2.0.0 (`d1b2fe78`) | Deterministic portable C90 (`MLK_CONFIG_NO_RANDOMIZED_API`) with CBMC proofs of memory and type safety. Upstream HOL Light proofs cover native assembly backends disabled in this build. |
 
 ---
 
@@ -95,10 +103,10 @@ Every native primitive compiles cleanly across **Linux and macOS on both `x86_64
 
 | Directory | Contents |
 | --- | --- |
-| `HaclStar/` | 16 Lean modules (`Aead`, `AesGcm`, `ConstantTime`, `Curve25519`, `ECDH`, `ECDSA`, `Hex`, `Hkdf`, `Hmac`, `MLKEM768`, `Model`, `P256`, `Pbkdf2`, `RSA`, `Sha256`, `Signature`) and `shim/` (~2,020 lines of C/H adapters) |
+| `HaclStar/` | 16 Lean modules (`Aead`, `AesGcm`, `ConstantTime`, `Curve25519`, `ECDH`, `ECDSA`, `Hex`, `Hkdf`, `Hmac`, `MLKEM768`, `Model`, `P256`, `Pbkdf2`, `RSA`, `Sha256`, `Signature`) and `shim/` (C adapters and headers) |
 | `TLS13/` | RFC 8446 §7.1 / §7.5 key schedule (`KeySchedule`, `Spec`, `Refinement`) and X.509 stack (`DER`, `PEM`, `Time`, `OID`, `Certificate`, `Chain`, `Hostname`, `RSA`, `Signature`, `ChannelBinding`, `PeerIP`, `PeerURI`, `PeerNames`, `PeerPolicies`, `PeerQuote`, `PeerUnicode`) |
 | `Tls/` | Record layer (`Record`), cipher suites (`CipherSuite`), signing (`Signing`), hybrid PQ (`Hybrid`), session tickets (`SessionTicket`), handshake codecs (`Handshake`), `Client` and `Server` engines, `Identity`, `PeerCertificate`, `PeerTrust`, and `Authentication/` proofs |
-| `Test/` | 32 hermetic test suites, fixtures (`Test/Fixtures/`), loopback harness (`TlsExternalServer.lean`), and manual `external_interop_test` |
+| `Test/` | 33 hermetic test suites, fixtures (`Test/Fixtures/`), loopback harness (`TlsExternalServer.lean`), and manual `external_interop_test` |
 | `third_party/` | Bazel overlays (`hacl`, `bearssl`, `fiat_crypto`, `mlkem_native`) and Vale SHA-NI dispatch patch |
 | `docs/` | [docs/workload-identity.md](docs/workload-identity.md); see also [AUTHENTICATION.md](AUTHENTICATION.md) |
 
@@ -109,10 +117,11 @@ Every native primitive compiles cleanly across **Linux and macOS on both `x86_64
 `Tls.Client` and `Tls.Server` perform no network I/O, read no system clock, and draw no entropy:
 
 - **Single-threaded state:** Lean values are freely duplicable; the caller must thread each connection `State` linearly and never reuse an earlier state snapshot across two writes (which would reuse AEAD nonces).
-- **Fresh per-connection entropy:** `Config` takes caller-supplied randoms, ephemeral scalars, ML-KEM seeds/coins, ECDSA nonces, and RSA blinding factors. Generate these independently per connection/signature from a CSPRNG (e.g. `IO.getRandomBytes`).
-- **Fatal error discipline:** `feedWithFailure` returns the latest `State` solely so the caller can call `sealFatalAlert` under the active epoch; discard that state and any prior aliases immediately afterward.
+- **Fresh per-connection entropy:** `Config` takes caller-supplied randoms, ephemeral scalars, ML-KEM seeds/coins, ECDSA nonces, and RSA blinding factors. Callers must draw fresh, independent entropy for each connection and signature from an OS CSPRNG such as `getrandom`, `arc4random_buf`, or `/dev/urandom`. Lean’s `IO.getRandomBytes` is not guaranteed to be cryptographically secure.
+- **Close immediately on a peer fatal alert** without sending a reply or flushing pending application writes ([RFC 9846 §6.2](https://www.rfc-editor.org/rfc/rfc9846.html#section-6.2)).
+- **For local errors** reported by `Tls.Client.feedWithFailure` that call for a fatal alert, send the committed records in `Failure.wireBytes` before the alert sealed from `Failure.state`. The alert is plaintext before ServerHello and uses the current write keys afterward. Close immediately after sending it. In both fatal cases, discard the connection state and all prior aliases.
 - **Explicit time, trust, and tickets:** Certificate validity takes an explicit `now` timestamp, trust anchors are supplied pre-parsed, and `Tls.SessionTicket` delegates ticket encryption/sealing to a caller-supplied codec.
-- **Decoder chunk boundary:** `Record.Decoder.feed` frames an entire input chunk before handing records to the state machine. Malformed trailing bytes in the *same* chunk after `close_notify` can fail framing, whereas bytes in subsequent chunks are ignored.
+- **The client processes complete records in order** before reporting a later framing error and ignores bytes after `close_notify`, even in the same chunk. The server uses `Record.Decoder.feed` to frame the entire chunk, so a malformed header following `close_notify` in that chunk can still fail framing.
 
 Used in sibling repositories including `lean-object-store`, `pg-lean`, `grpc-lean`, `http2-lean`, and `ws-lean`.
 
@@ -127,11 +136,11 @@ Two distinct layers are machine-checked, and their boundary is enforced mechanic
    - **DER & X.509:** Strict DER single-TLV framing canonicity (`Reader.readTLV_canonical`, `decode_canonical`), exact-slice retention (`Certificate.decode_tbs_encoded`), issuer verification over retained TBS bytes (`Chain.checkIssuer_verifies`), RFC 9846 leaf KeyUsage policy, RSA-PSS guards, and `PeerTrust` / `PeerPolicies` / `PeerURI` / `PeerIP` invariants.
    - **Record & Handshake codecs:** Byte conservation, fragmentation independence, `open`/`seal` inversion parametric over the AEAD, non-wrapping sequence progression, ClientHello canonicity (`parseClientHello_canonical`), HelloRetryRequest retry equality (`checkRetryClientHello_body_eq`), and finite write-trace `(key, nonce)` distinctness (`run_nonce_nodup`, `run_nonce_trace_spec` with explicit finite-run `aeadKeys.Nodup`).
    - **State machines & Authentication:** Phase-indexed `State.WellFormed` invariants, `Finished`-gated transition to `connected`, plaintext delivery only while `connected`, orderly half-close / KeyUpdate laws, session-ticket & client-certificate laws, and conditional peer-authentication / application-origin theorems in `//Tls:authentication` (see [AUTHENTICATION.md](AUTHENTICATION.md)).
-2. **Native C/ASM primitives (external verification + empirical KATs):** HACL\*/Vale, Fiat-Crypto, and `mlkem-native` carry external F\*/Coq/CBMC+HOL-Light proofs; this repo trusts those upstream proofs and its `HaclStar/shim/*.c` glue, anchoring them empirically with NIST/RFC/Wycheproof/OpenSSL/Go known-answer tests. **If a theorem and a known-answer test ever disagree, the test wins and the specification is wrong.**
+2. **Native C/ASM primitives (external verification + empirical KATs):** The build relies on upstream F\*/Vale, Coq, and CBMC proofs within the scopes described above. NIST, RFC, OpenSSL, and Go test vectors exercise the primitives through the `HaclStar/shim/*.c` adapters. **If a theorem and a known-answer test ever disagree, the test wins and the specification is wrong.**
 
 ### Exact Assurance Audits
 
-Three `lean_assurance_test` targets (`policy_mode = "exact"`, see [assurance.bzl](assurance.bzl)) inspect the compiled Lean environment on every build:
+`bazel test //...` runs three `lean_assurance_test` targets that inspect the compiled Lean environment with `policy_mode = "exact"` (see [assurance.bzl](assurance.bzl)).
 
 | Target | Principal Theorems | `@[extern]` Decls | Opaques | Scope |
 | --- | ---: | ---: | ---: | --- |
@@ -139,7 +148,7 @@ Three `lean_assurance_test` targets (`policy_mode = "exact"`, see [assurance.bzl
 | `//TLS13:tls13_assurance` | 63 | 0 | 0 | Key schedule & exporter refinement, DER canonicity, X.509 chain/hostname/RSA/P-224, `PeerPolicies`, `PeerURI`, `PeerIP` |
 | `//Tls:tls_assurance` | 277 | 0 | 0 | Record layer, cipher suites, signing, KEX/hybrid, session tickets, client certs, `PeerTrust`, state machines, exporter, authentication |
 
-Every audited constant closes over **at most** the three standard Lean axioms (`propext`, `Classical.choice`, `Quot.sound`) — no `sorryAx`, no `native_decide`, no `bv_decide`/LRAT axioms, and **zero `@[extern]` declarations outside `HaclStar`**.
+Every audited constant closes over **at most** the three standard Lean axioms (`propext`, `Classical.choice`, `Quot.sound`) — no `sorryAx`, no `native_decide`, no `bv_decide`/LRAT axioms, and **zero production `@[extern]` declarations outside `HaclStar`**.
 
 ### Trusted Computing Base
 
@@ -149,12 +158,12 @@ Beyond the Lean protocol proofs themselves, the TCB consists of: `HaclStar/shim/
 
 ## Test Suite
 
-`bazel test //...` runs **35 hermetic, offline targets** (32 test binaries + 3 exact assurance audits):
+`bazel test //...` runs **36 hermetic, offline targets** (33 test binaries + 3 exact assurance audits):
 
 | Group | Targets |
 | --- | --- |
 | **Native crypto KATs & edge cases** | `hacl_kat_test`, `aes_gcm_test` (Vale + BearSSL), `rsa_test` (raw & CRT, blinding, faults), `nist_ec_test` (P-224/256/384/521 ECDSA & ECDH), `mlkem768_test` (FIPS 203 ACVP + implicit rejection), `pbkdf2_test`, `tls_ecdh_primitive_test`, `tls_mlkem_primitive_test` (100 Go vectors), `tls_p224_primitive_test` |
-| **TLS 1.3 protocol & engines** | `tls_record_test`, `tls_handshake_test`, `tls_cipher_suite_test`, `tls_signing_test`, `tls_rsa_test`, `tls_ecdsa_test`, `tls_p224_test`, `tls_key_exchange_test`, `tls_session_test`, `tls_peer_certificate_test`, `tls_server_interop_test`, `workload_identity_test`, `exporter_test` (RFC 8446 §7.5 against OpenSSL) |
+| **TLS 1.3 protocol & engines** | `tls_record_test`, `tls_client_test`, `tls_handshake_test`, `tls_cipher_suite_test`, `tls_signing_test`, `tls_rsa_test`, `tls_ecdsa_test`, `tls_p224_test`, `tls_key_exchange_test`, `tls_session_test`, `tls_peer_certificate_test`, `tls_server_interop_test`, `workload_identity_test`, `exporter_test` (RFC 8446 §7.5 against OpenSSL) |
 | **X.509 & PKIX** | `x509_der_test`, `x509_certificate_test`, `x509_chain_test`, `x509_signature_test`, `x509_hostname_test`, `x509_channel_binding_test`, `peer_ip_test`, `peer_uri_test` (2,946 Go vectors), `peer_trust_test`, `peer_policies_test` |
 | **Assurance audits** | `//HaclStar:haclstar_assurance`, `//TLS13:tls13_assurance`, `//Tls:tls_assurance` |
 | **Manual external interop** | `//Test:external_interop_test` — drives `//Test:tls_external_server` over loopback TCP with host OpenSSL `s_client`, `curl` (including 7-byte fragmented reads), mTLS, and Go `crypto/tls` |
@@ -163,4 +172,4 @@ Beyond the Lean protocol proofs themselves, the TCB consists of: `HaclStar/shim/
 
 ## License
 
-Licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)). Selected Go-derived X.509 policy and URI test fixtures carry BSD-3-Clause notices ([GO-LICENSE](GO-LICENSE)). The four pinned native archives retain their own permissive licenses (HACL\*: MIT/Apache-2.0, BearSSL: MIT, MIT Fiat-Crypto: MIT/Apache-2.0/BSD-1-Clause, `mlkem-native`: MIT/Apache-2.0/ISC).
+Licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)). The Go Authors’ [BSD-3-Clause license](GO-LICENSE) covers Go-derived production X.509 and peer-trust code in `Tls/PeerTrust*`, `Tls/PeerCertificate.lean`, and `TLS13/X509/Peer*`, as well as Go-derived test fixtures. The four pinned native archives retain their own permissive licenses (HACL\*: MIT/Apache-2.0, BearSSL: MIT, MIT Fiat-Crypto: MIT/Apache-2.0/BSD-1-Clause, `mlkem-native`: MIT/Apache-2.0/ISC).

@@ -45,7 +45,7 @@ theorem encode_checks {hash : Hash} {digest salt encoded : ByteArray} {bits : Na
   obtain ⟨verified, success⟩ := guard_ok success
   cases success
   exact ⟨by simpa using digestWidth, by simpa using saltWidth,
-    by simpa using encodedWidth, verified⟩
+    by simpa [pssEncodedBytes] using encodedWidth, verified⟩
 
 theorem hash_length (hash : Hash) : hash.length = 32 ∨ hash.length = 48 ∨ hash.length = 64 := by
   cases hash <;> decide

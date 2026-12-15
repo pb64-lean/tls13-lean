@@ -137,6 +137,10 @@ structure Graph where
 private def atDepth (graph : Graph) (depth : Nat) : Array Nat :=
   (Array.range graph.nodes.size).filter fun id => graph.nodes[id]!.active && graph.nodes[id]!.depth == depth
 
+-- RFC 9618 §5.2: pruning the last policy at the current depth ends graph processing.
+private def liveGraph? (graph : Graph) : Option Graph :=
+  if (atDepth graph graph.depth).isEmpty then none else some graph
+
 private def findPolicy (graph : Graph) (depth : Nat) (policy : Policy) : Option Nat :=
   (atDepth graph depth).find? fun id => graph.nodes[id]!.policy == policy
 
@@ -177,15 +181,13 @@ private def grow (graph : Graph) (data : Data) (allowAny : Bool) : Graph := Id.r
           graph := insert graph expected (expectedParents previous expected) #[expected]
   return prune graph
 
-private def applyMappings (graph : Graph) (data : Data) (allowMapping : Bool) : Option Graph := do
+private def applyMappings (graph : Graph) (data : Data) (allowMapping : Bool) : Graph := Id.run do
   let mut graph := graph
   if !allowMapping then
     for (issuer,_) in data.mappings do
       if let some id := findPolicy graph graph.depth issuer then graph := remove graph id
       graph := prune graph
   else
-    for (issuer,subject) in data.mappings do
-      if issuer == anyPolicy || subject == anyPolicy then failure
     let mut seen : Array Policy := #[]
     for (issuer,_) in data.mappings do
       if seen.any (· == issuer) then continue
@@ -194,7 +196,8 @@ private def applyMappings (graph : Graph) (data : Data) (allowMapping : Bool) : 
       if let some id := findPolicy graph graph.depth issuer then
         graph := {graph with nodes := graph.nodes.modify id fun node => {node with expected}}
       else if let some id := findPolicy graph graph.depth anyPolicy then
-        graph := insert graph issuer #[id] expected
+        -- RFC 9618 §5.4 gives the new issuer and anyPolicy the same parent at depth i-1.
+        graph := insert graph issuer graph.nodes[id]!.parents expected
   return graph
 
 def constrain (current : Nat) (counter : Option Int) : Nat :=
@@ -215,13 +218,18 @@ def initial (count : Nat) (options : Options) : State :=
 None is a policy failure; a state with graph=None can still be acceptable when
 no certificate has required an explicit policy. -/
 def step (state : State) (certificate : CertificateData) (leaf : Bool) : Option State := do
+  -- RFC 5280 §6.1.4(a) applies even when there is no graph or mapping is inhibited.
+  if !leaf && certificate.data.mappings.any (fun (issuer,subject) =>
+      issuer == anyPolicy || subject == anyPolicy) then failure
   let mut state := state
   if certificate.data.policies.isEmpty then state := {state with graph := none}
-  if state.explicitPolicy == 0 && state.graph.isNone then failure
   if let some graph := state.graph then
     let graph := grow graph certificate.data (state.inhibitAny > 0 || (!leaf && certificate.selfIssued))
-    let graph ← if leaf then some graph else applyMappings graph certificate.data (state.policyMapping > 0)
-    state := {state with graph := some graph}
+    state := {state with graph := liveGraph? graph}
+  if !leaf && !certificate.data.mappings.isEmpty then
+    if let some graph := state.graph then
+      state := {state with graph := liveGraph? (applyMappings graph certificate.data (state.policyMapping > 0))}
+  if state.explicitPolicy == 0 && state.graph.isNone then failure
   if !leaf then
     let subtract := if certificate.selfIssued then 0 else 1
     state := {state with

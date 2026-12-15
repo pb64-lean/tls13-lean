@@ -139,14 +139,15 @@ LEAN_EXPORT lean_object *tls13_hacl_hkdf_extract_sha256(b_lean_obj_arg salt,
   return out;
 }
 
-/* `len` is the desired output length; RFC 5869 caps it at 255*HashLen. */
+/* RFC 5869 §2.3 requires at least HashLen bytes of PRK and caps the
+ * desired output length at 255*HashLen. */
 LEAN_EXPORT lean_object *tls13_hacl_hkdf_expand_sha256(b_lean_obj_arg prk,
                                                        b_lean_obj_arg info,
                                                        uint32_t len) {
   size_t prk_len = lean_sarray_size(prk);
   size_t info_len = lean_sarray_size(info);
-  if (!tls13_fits_u32(prk_len) || info_len > TLS13_MAX_HKDF_INFO ||
-      len > 255U * 32U) {
+  if (prk_len < 32U || !tls13_fits_u32(prk_len) ||
+      info_len > TLS13_MAX_HKDF_INFO || len > 255U * 32U) {
     return tls13_empty_bytes();
   }
   lean_object *out = tls13_alloc_bytes(len);
@@ -180,8 +181,8 @@ LEAN_EXPORT lean_object *tls13_hacl_hkdf_expand_sha384(b_lean_obj_arg prk,
                                                        uint32_t len) {
   size_t prk_len = lean_sarray_size(prk);
   size_t info_len = lean_sarray_size(info);
-  if (!tls13_fits_u32(prk_len) || info_len > TLS13_MAX_HKDF_INFO ||
-      len > 255U * 48U) {
+  if (prk_len < 48U || !tls13_fits_u32(prk_len) ||
+      info_len > TLS13_MAX_HKDF_INFO || len > 255U * 48U) {
     return tls13_empty_bytes();
   }
   lean_object *out = tls13_alloc_bytes(len);
@@ -220,6 +221,7 @@ LEAN_EXPORT lean_object *tls13_hacl_x25519_ecdh(b_lean_obj_arg priv,
                                      lean_sarray_cptr(priv),
                                      lean_sarray_cptr(pub));
   if (!ok) {
+    Lib_Memzero0_memzero0(lean_sarray_cptr(out), 32);
     lean_dec_ref(out);
     return lean_box(0); /* Option.none */
   }
@@ -333,6 +335,7 @@ LEAN_EXPORT lean_object *tls13_hacl_chachapoly_decrypt(b_lean_obj_arg key,
                                                   lean_sarray_cptr(nonce),
                                                   ct + clen); /* tag */
   if (r != 0) {
+    Lib_Memzero0_memzero0(lean_sarray_cptr(out), ciphertext_len);
     lean_dec_ref(out);
     return lean_box(0); /* Option.none — auth failed */
   }

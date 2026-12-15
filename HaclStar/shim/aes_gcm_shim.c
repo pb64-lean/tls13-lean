@@ -1,5 +1,6 @@
 /* One-shot TLS AES-GCM. Inputs are borrowed Lean ByteArrays. */
 #include <lean/lean.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -31,6 +32,7 @@ static bool arm_feature(const char *name) {
 
 enum { NONCE_BYTES = 12, TAG_BYTES = 16, MAX_PLAIN_BYTES = 16640, MAX_AAD_BYTES = 65535 };
 
+/* Raw ISA flags, independent of the selected backend and build options. */
 LEAN_EXPORT lean_obj_res tls13_hardware_features(void) {
   uint8_t flags = 0;
 #if defined(__x86_64__)
@@ -54,17 +56,24 @@ LEAN_EXPORT lean_obj_res tls13_hardware_features(void) {
 
 LEAN_EXPORT uint32_t tls13_aes_gcm_backend(void) {
 #ifdef TLS13_USE_VALE_AESGCM
+  static _Atomic int cached_backend = -1;
+  int selected = atomic_load_explicit(&cached_backend, memory_order_relaxed);
+  if (selected >= 0) return (uint32_t)selected;
+
   unsigned int eax, ebx, ecx, edx;
   const unsigned int required_ecx = bit_AES | bit_PCLMUL | bit_AVX | bit_XSAVE |
                                     bit_OSXSAVE | bit_SSSE3 | bit_SSE4_1 | bit_MOVBE;
   const unsigned int required_edx = bit_SSE | bit_SSE2;
-  if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx) ||
-      (ecx & required_ecx) != required_ecx || (edx & required_edx) != required_edx) {
-    return 0U;
+  selected = 0;
+  if (__get_cpuid(1, &eax, &ebx, &ecx, &edx) &&
+      (ecx & required_ecx) == required_ecx && (edx & required_edx) == required_edx) {
+    /* XGETBV is legal after the OSXSAVE check. XCR0[2:1] enables YMM and XMM. */
+    __asm__ volatile ("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0));
+    selected = (eax & 6U) == 6U;
   }
-  /* XGETBV is legal after the OSXSAVE check. XCR0[2:1] enables YMM and XMM. */
-  __asm__ volatile ("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0));
-  return (eax & 6U) == 6U;
+  /* Concurrent probes compute the same value and publish no other state. */
+  atomic_store_explicit(&cached_backend, selected, memory_order_relaxed);
+  return (uint32_t)selected;
 #else
   return 0U;
 #endif
@@ -116,6 +125,22 @@ static bool vale_gcm(bool encrypt, uint8_t *key, size_t key_len, uint8_t *nonce,
 }
 #endif
 
+/* BearSSL 0.6 GCM only calls the CTR vtable's run method. Its stock ct64
+ * table casts the function pointer to an incompatible type. Adapt the
+ * first-member pointer back to its enclosing context in a typed call. */
+static uint32_t tls13_aes_ct64_ctr_run_thunk(const br_block_ctr_class *const *ctx,
+                                             const void *iv, uint32_t cc, void *data, size_t len) {
+  return br_aes_ct64_ctr_run((const br_aes_ct64_ctr_keys *)ctx, iv, cc, data, len);
+}
+
+static const br_block_ctr_class tls13_aes_ct64_ctr_vtable = {
+  .context_size = sizeof(br_aes_ct64_ctr_keys),
+  .block_size = 16,
+  .log_block_size = 4,
+  .init = NULL,  /* Already initialized directly in crypt_record. */
+  .run = tls13_aes_ct64_ctr_run_thunk,
+};
+
 static bool crypt_record(bool encrypt, b_lean_obj_arg key, b_lean_obj_arg nonce,
                          b_lean_obj_arg aad, b_lean_obj_arg input, size_t len, lean_object *out) {
   uint8_t *dst = lean_sarray_cptr(out);
@@ -130,6 +155,7 @@ static bool crypt_record(bool encrypt, b_lean_obj_arg key, b_lean_obj_arg nonce,
   br_aes_ct64_ctr_keys bc;
   br_gcm_context gc;
   br_aes_ct64_ctr_init(&bc, lean_sarray_cptr(key), lean_sarray_size(key));
+  bc.vtable = &tls13_aes_ct64_ctr_vtable;
   br_gcm_init(&gc, &bc.vtable, br_ghash_ctmul64);
   br_gcm_reset(&gc, lean_sarray_cptr(nonce), NONCE_BYTES);
   br_gcm_aad_inject(&gc, lean_sarray_cptr(aad), lean_sarray_size(aad));

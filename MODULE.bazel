@@ -62,8 +62,10 @@ http_archive(
     build_file = "//third_party/bearssl:bearssl.BUILD",
 )
 
-# MIT Fiat-Crypto (MIT/Apache-2.0) — Coq-verified constant-time 64-bit field &
-# scalar arithmetic for NIST P-224, P-384, and P-521.
+# MIT Fiat-Crypto (MIT/Apache-2.0/BSD-1-Clause) — Coq-verified constant-time
+# 64-bit field arithmetic for P-224, P-384, and P-521, plus P-256 in the
+# generic ECDSA shim. Fiat also supplies P-384 modular scalar multiplication.
+# Other scalar operations in that shim use HACL* Bignum64.
 http_archive(
     name = "fiat_crypto",
     strip_prefix = "fiat-crypto-5899c99a657329d6453530345e23d5898f96dcf4",
@@ -72,8 +74,9 @@ http_archive(
     build_file = "//third_party/fiat_crypto:fiat_crypto.BUILD",
 )
 
-# pq-code-package/mlkem-native v2.0.0 (MIT/Apache-2.0/ISC) — CBMC + HOL-Light
-# formally verified portable C90 ML-KEM-768 with zero RNG dependency.
+# pq-code-package/mlkem-native v2.0.0 (MIT/Apache-2.0/ISC) — portable C90
+# ML-KEM-768 with CBMC memory and type safety proofs and no RNG dependency.
+# The upstream HOL Light proofs cover assembly backends disabled here.
 http_archive(
     name = "mlkem_native",
     strip_prefix = "mlkem-native-d1b2fe782888bdb761a50336012923180be7f502",

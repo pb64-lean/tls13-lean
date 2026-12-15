@@ -10,16 +10,19 @@ compiler preservation of the full scan remain environmental boundaries.
 
 namespace HaclStar.ConstantTime
 
+-- Index the packed bytes directly. Projecting ByteArray.data here would
+-- allocate a boxed copy of the entire array on every iteration.
+@[inline] private def byteOrZero (a : ByteArray) (i : Nat) : UInt8 :=
+  if h : i < a.size then a[i] else 0
+
 private def foldXor (a b : ByteArray) : Nat → UInt8 → UInt8
   | 0, acc => acc
   | n + 1, acc =>
-    let x := a.data[n]?.getD 0
-    let y := b.data[n]?.getD 0
-    foldXor a b n (acc ||| (x ^^^ y))
+    foldXor a b n (acc ||| (byteOrZero a n ^^^ byteOrZero b n))
 
 private theorem foldXor_eq_zero {a b : ByteArray} (n : Nat) :
     ∀ {acc : UInt8}, foldXor a b n acc = 0 →
-      acc = 0 ∧ ∀ i, i < n → a.data[i]?.getD 0 = b.data[i]?.getD 0 := by
+      acc = 0 ∧ ∀ i, i < n → byteOrZero a i = byteOrZero b i := by
   induction n with
   | zero =>
     intro acc h
@@ -57,13 +60,10 @@ theorem bytesEqual_iff (a b : ByteArray) :
       by_cases heq : a.size = b.size
       · exact heq
       · simp [heq] at hlen
-    apply ByteArray.ext
-    apply Array.ext hsz
+    apply ByteArray.ext_getElem hsz
     intro i ha hb
     have hlt : i < max a.size b.size := Nat.lt_of_lt_of_le ha (Nat.le_max_left _ _)
-    have hget := hbytes i hlt
-    simp only [Array.getElem?_eq_getElem ha, Array.getElem?_eq_getElem hb, Option.getD_some] at hget
-    exact hget
+    simpa only [byteOrZero, dite_eq_left ha, dite_eq_left hb] using hbytes i hlt
   · intro h
     subst h
     unfold bytesEqual

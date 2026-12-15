@@ -362,8 +362,8 @@ theorem checkRequestedMessageBound_limit {buffer : ByteArray}
   all_goals simp_all
   all_goals omega
 
-/-- A resumed certificate identity is admitted by the exact captured opener
-and the production expiration/mode filter, before the PSK binder is checked. -/
+/-- A resumed certificate identity passes the provider, request mode, expiry
+and RSA key checks before the PSK binder is checked. -/
 theorem requestedTicketConfig_source {config : SessionTicket.Config} {requested : Bool}
     {ticket : ByteArray} {session : SessionTicket.Session}
     (opened : (requestedTicketConfig requested config).open ticket = some session) :
@@ -375,7 +375,9 @@ theorem requestedTicketConfig_source {config : SessionTicket.Config} {requested 
   · cases opened
   · dsimp only at opened
     split at opened
-    · cases opened; exact ⟨by assumption, by assumption⟩
+    · rename_i accepted
+      cases opened
+      exact ⟨by assumption, PeerCertificate.restorableWithRSA_restorable accepted⟩
     · cases opened
 
 /-- This statement retains the actual CertificateVerify parser, transcript

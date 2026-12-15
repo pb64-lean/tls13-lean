@@ -75,15 +75,23 @@ def rsaBits (key : HaclStar.RSA.Key) : Nat :=
   let n := TLS13.X509.RSA.os2ip key.n
   if n == 0 then 0 else n.log2 + 1
 
+export TLS13.X509.RSA (pssEncodedBytes)
+
+/-- TLS PSS needs room for a digest, a digest-sized salt and two framing
+octets. Scheme selection and signing failure alerts use the same test. -/
+def smallRSA (key : Key) (scheme : Scheme) : Bool :=
+  match key, scheme.rsaHash? with
+  | .rsa material, some hash => pssEncodedBytes (rsaBits material) < hash.length * 2 + 2
+  | _, _ => false
+
 def Key.supports (key : Key) (scheme : Scheme) : Bool :=
   match key, scheme with
   | .ed25519 _, .ed25519 => true
   | .p256 _, .ecdsaSecp256r1Sha256 => true
   | .p384 _, .ecdsaSecp384r1Sha384 => true
   | .p521 _, .ecdsaSecp521r1Sha512 => true
-  | .rsa material, .rsaPssRsaeSha256 => (rsaBits material + 7) / 8 ≥ 66
-  | .rsa material, .rsaPssRsaeSha384 => (rsaBits material + 7) / 8 ≥ 98
-  | .rsa material, .rsaPssRsaeSha512 => (rsaBits material + 7) / 8 ≥ 130
+  | .rsa _, .rsaPssRsaeSha256 | .rsa _, .rsaPssRsaeSha384 | .rsa _, .rsaPssRsaeSha512 =>
+    !smallRSA key scheme
   | _, _ => false
 
 def schemeOfCode? (code : UInt16) : Option Scheme :=
@@ -101,13 +109,6 @@ def selectScheme (key : Key) (offers : Array UInt16) : Option Scheme :=
   offers.toList.findSome? fun code => do
     let scheme ← schemeOfCode? code
     if key.supports scheme then some scheme else none
-
-/-- Go reports a signing failure as handshake_failure for this exact key-size
-condition; other native/entropy failures use internal_error. -/
-def smallRSA (key : Key) (scheme : Scheme) : Bool :=
-  match key, scheme.rsaHash? with
-  | .rsa material, some hash => rsaBits material / 8 < hash.length * 2 + 2
-  | _, _ => false
 
 /-- Check a supplied signing nonce without reducing it modulo the group order.
 Rejection sampling and entropy ownership belong to the caller. -/
@@ -191,13 +192,15 @@ def signRaw (key : Key) (scheme : Scheme) (content : ByteArray)
   | .p384 scalar => signECDSA .p384 scalar content entropy
   | .p521 scalar => signECDSA .p521 scalar content entropy
   | .rsa material =>
-    unless allowWeakRSA || rsaBits material ≥ 1024 do throw "RSA signing key is smaller than 1024 bits"
+    let bits := rsaBits material
+    unless bits ≤ TLS13.X509.RSA.maxRSABits && (allowWeakRSA || bits ≥ TLS13.X509.RSA.minRSABits) do
+      throw s!"RSA signing key size of {bits} bits is outside the allowed range"
     let some hash := scheme.rsaHash? | throw "RSA signing requires PSS"
     let some pool := entropy.nonce | throw "RSA signing requires a salt pool"
     unless pool.size == 64 do throw "RSA salt pool must contain 64 bytes"
     let some blind := entropy.blind | throw "RSA signing requires explicit blinding"
     let salt := pool.extract 0 hash.length
-    let encoded ← TLS13.X509.RSA.encodePSS hash (hash.digest content) salt (rsaBits material - 1)
+    let encoded ← TLS13.X509.RSA.encodePSS hash (hash.digest content) salt (bits - 1)
     let input ← TLS13.X509.RSA.i2osp (TLS13.X509.RSA.os2ip encoded) material.n.size
     let some signature := HaclStar.RSA.privateOp material input blind | throw "RSA private operation failed"
     unless signature.size == material.n.size do throw "RSA signature width mismatch"

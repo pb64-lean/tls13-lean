@@ -76,7 +76,8 @@ security reduction or a confidentiality or timing theorem.
 
 The three Bazel assurance targets audit the complete first-party import closure,
 pin principal theorem statements, and allow only Lean's standard axioms. The
-native boundary remains the 16 existing HACL* extern declarations.
+native boundary comprises 33 existing HACL* extern declarations across 13 modules
+in the 16-module `HaclStar` package.
 
 Run `bazel test //...` for the hermetic tests and proof audits. The separate
 `//Test:external_interop_test` gate exercises OpenSSL, curl, Go, fragmented reads,

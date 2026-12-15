@@ -56,12 +56,13 @@ static void decode(b_lean_obj_arg v, uint32_t len, uint64_t *out) {
 /* Same verified precomputations as Hacl_Bignum64_mont_ctx_init. Borrow
  * caller-owned limbs so every copy, including mu and R^2, can be wiped.
  * Canonical odd moduli > 1 have 2^(64*(value_limbs-1)) < modulus. */
-static MontCtx mont_context(uint32_t value_limbs, uint64_t *modulus, uint64_t *r2) {
+static void mont_context(MontCtx *ctx, uint32_t value_limbs, uint64_t *modulus, uint64_t *r2) {
   uint32_t len = storage_limbs(value_limbs);
   Hacl_Bignum_Montgomery_bn_precomp_r2_mod_n_u64(len, 64U * (value_limbs - 1U), modulus, r2);
-  MontCtx ctx = { .len = len, .n = modulus,
-                  .mu = Hacl_Bignum_ModInvLimb_mod_inv_uint64(modulus[0]), .r2 = r2 };
-  return ctx;
+  ctx->len = len;
+  ctx->n = modulus;
+  ctx->mu = Hacl_Bignum_ModInvLimb_mod_inv_uint64(modulus[0]);
+  ctx->r2 = r2;
 }
 
 /* The first operand is reduced. Even if a malformed CRT coefficient
@@ -70,6 +71,7 @@ static void mul_mod(MontCtx *ctx, uint64_t *a, uint64_t *b, uint64_t *out) {
   uint64_t wide[2U * ctx->len];
   Hacl_Bignum64_mul(ctx->len, a, b, wide);
   Hacl_Bignum64_mod_precomp(ctx, wide, out);
+  Lib_Memzero0_memzero0(wide, sizeof(wide));
 }
 
 /* Keep GCC and Clang from turning a secret bitmask back into conditional
@@ -133,7 +135,14 @@ static uint64_t inverse_mask(MontCtx *ctx, uint32_t value_limbs, uint64_t *r, ui
   mul_mod(ctx, r, inv, du);
   memset(a, 0, bytes);
   a[0] = 1;
-  return Hacl_Bignum64_eq_mask(len, v, a) & Hacl_Bignum64_eq_mask(len, du, a);
+  uint64_t ok = Hacl_Bignum64_eq_mask(len, v, a) & Hacl_Bignum64_eq_mask(len, du, a);
+  Lib_Memzero0_memzero0(u, sizeof(u));
+  Lib_Memzero0_memzero0(v, sizeof(v));
+  Lib_Memzero0_memzero0(a, sizeof(a));
+  Lib_Memzero0_memzero0(du, sizeof(du));
+  Lib_Memzero0_memzero0(da, sizeof(da));
+  Lib_Memzero0_memzero0(wide, sizeof(wide));
+  return ok;
 }
 
 /* Reduce double value-width chunks, keeping the guard limbs zero.
@@ -152,6 +161,7 @@ static void reduce_limbs(MontCtx *ctx, uint32_t chunk, uint32_t input_len,
     memcpy(wide, input + offset, chunk * sizeof(*wide));
     Hacl_Bignum64_mod_precomp(ctx, wide, out);
   }
+  Lib_Memzero0_memzero0(wide, sizeof(wide));
 }
 
 typedef struct {
@@ -196,7 +206,9 @@ static uint64_t crt_private(Request *req, MontCtx *n, uint64_t *blinded,
 
   const uint32_t ps = storage_limbs(plen), qs = storage_limbs(qlen);
   uint64_t pr2[ps], qr2[qs], bp[ps], bq[qs], m1[ps], diff[ps], m2[len], h[len];
-  MontCtx mp = mont_context(plen, p, pr2), mq = mont_context(qlen, q, qr2);
+  MontCtx mp, mq;
+  mont_context(&mp, plen, p, pr2);
+  mont_context(&mq, qlen, q, qr2);
   reduce_limbs(&mp, plen, limb_count(req->n), blinded, bp);
   reduce_limbs(&mq, qlen, limb_count(req->n), blinded, bq);
   Hacl_Bignum64_mod_exp_consttime_precomp(&mp, bp, 64U * plen, dp, m1);
@@ -208,7 +220,24 @@ static uint64_t crt_private(Request *req, MontCtx *n, uint64_t *blinded,
   mul_mod(&mp, diff, qi, h);
   Hacl_Bignum64_mul(len, h, q, product);
   uint64_t carry = Hacl_Bignum64_add(len, product, m2, sig);
-  return ok & (carry - 1U) & Hacl_Bignum64_eq_mask(len, product + len, zero);
+  ok &= (carry - 1U) & Hacl_Bignum64_eq_mask(len, product + len, zero);
+  Lib_Memzero0_memzero0(&mp, sizeof(mp));
+  Lib_Memzero0_memzero0(&mq, sizeof(mq));
+  Lib_Memzero0_memzero0(p, sizeof(p));
+  Lib_Memzero0_memzero0(q, sizeof(q));
+  Lib_Memzero0_memzero0(dp, sizeof(dp));
+  Lib_Memzero0_memzero0(dq, sizeof(dq));
+  Lib_Memzero0_memzero0(qi, sizeof(qi));
+  Lib_Memzero0_memzero0(product, sizeof(product));
+  Lib_Memzero0_memzero0(pr2, sizeof(pr2));
+  Lib_Memzero0_memzero0(qr2, sizeof(qr2));
+  Lib_Memzero0_memzero0(bp, sizeof(bp));
+  Lib_Memzero0_memzero0(bq, sizeof(bq));
+  Lib_Memzero0_memzero0(m1, sizeof(m1));
+  Lib_Memzero0_memzero0(diff, sizeof(diff));
+  Lib_Memzero0_memzero0(m2, sizeof(m2));
+  Lib_Memzero0_memzero0(h, sizeof(h));
+  return ok;
 }
 
 /* Enforce the HACL exponentiation precondition on all paths, including
@@ -225,13 +254,14 @@ static void *private_worker(void *arg) {
   const uint32_t value_limbs = limb_count(req->n), len = storage_limbs(value_limbs);
   uint64_t n[len], e, d[len], original[len], r[len], r2[len], one[len];
   uint64_t inv[len], re[len], blinded[len], sig_blinded[len], verified[len], sig[len];
+  MontCtx mn;
   decode(req->n, len, n);
   decode(req->e, 1, &e);
   memset(one, 0, sizeof(one));
   one[0] = 1;
   if (!(n[0] & 1U) || !Hacl_Bignum64_lt_mask(len, one, n) ||
       !(e & 1U) || e <= 1U || e >= (1ULL << 31))
-    return NULL;
+    goto cleanup;
 
   decode(req->d, len, d);
   decode(req->input, len, original);
@@ -240,7 +270,7 @@ static void *private_worker(void *arg) {
   ok &= Hacl_Bignum64_lt_mask(len, d, n) & Hacl_Bignum64_lt_mask(len, one, r);
   ok &= require_reduced(len, original, n);
   ok &= require_reduced(len, r, n);
-  MontCtx mn = mont_context(value_limbs, n, r2);
+  mont_context(&mn, value_limbs, n, r2);
   ok &= inverse_mask(&mn, value_limbs, r, inv);
   Hacl_Bignum64_mod_exp_consttime_precomp(&mn, r, 31U, &e, re);
   mul_mod(&mn, original, re, blinded);
@@ -259,19 +289,31 @@ static void *private_worker(void *arg) {
   ok &= Hacl_Bignum64_eq_mask(len, verified, original);
   Hacl_Bignum64_bn_to_bytes_be((uint32_t)lean_sarray_size(req->n), sig, req->out);
   req->ok = ok;
+cleanup:
+  Lib_Memzero0_memzero0(&mn, sizeof(mn));
+  Lib_Memzero0_memzero0(d, sizeof(d));
+  Lib_Memzero0_memzero0(original, sizeof(original));
+  Lib_Memzero0_memzero0(r, sizeof(r));
+  Lib_Memzero0_memzero0(r2, sizeof(r2));
+  Lib_Memzero0_memzero0(inv, sizeof(inv));
+  Lib_Memzero0_memzero0(re, sizeof(re));
+  Lib_Memzero0_memzero0(blinded, sizeof(blinded));
+  Lib_Memzero0_memzero0(sig_blinded, sizeof(sig_blinded));
+  Lib_Memzero0_memzero0(verified, sizeof(verified));
+  Lib_Memzero0_memzero0(sig, sizeof(sig));
   return NULL;
 }
 
-/* The pinned HACL arithmetic uses private VLAs (including a 16-entry
- * Montgomery table) and does not erase its stack frames. Give this call its
- * own guarded stack and erase it after join, including HACL scratch and
- * compiler spills. All bignum storage and contexts live on this stack.
+/* The shim wipes its own private buffers on both macOS and Linux. On Linux
+ * we also run the operation on a guard-paged worker stack and erase it after
+ * join to cover compiler spills and HACL's private VLAs (including a 16-entry
+ * Montgomery table).
  * At 131 storage limbs the table occupies < 17 KiB, with ample room for nested
  * products, reductions, CRT operands and pthread overhead. */
 static void run_on_wipeable_stack(Request *req) {
 #if defined(__APPLE__)
-  /* macOS libpthread does not support caller-allocated pthread_attr_setstack;
-   * execute directly on the calling stack (local buffers are wiped below). */
+  /* Run directly on the calling stack on macOS. The explicit wipes above
+   * cover shim locals only. Upstream HACL scratch frames remain out of reach. */
   private_worker(req);
 #else
   const size_t stack_size = 256U * 1024U;

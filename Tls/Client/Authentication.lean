@@ -387,12 +387,8 @@ theorem feedWithFailure_authentication {config : Config}
     {state : State} {chunk : ByteArray} {out : Output}
     (h : feedWithFailure state chunk = .ok out)
     (history : AuthenticationHistory config state) : AuthenticationHistory config out.state := by
-  unfold feedWithFailure at h
-  split at h
-  · cases h; exact history
-  · split at h
-    · cases h
-    · exact processRecords_authentication h (.administrative history rfl rfl)
+  obtain ⟨_, _, hp⟩ := feedWithFailure_ok h
+  exact processRecords_authentication hp (.administrative history rfl rfl)
 
 theorem feed_authentication {config : Config}
     {state : State} {chunk : ByteArray} {out : Output}
@@ -441,12 +437,8 @@ private theorem sealFatalAlert_authenticationView {state : State} {out : Output}
     {description : UInt8} (h : sealFatalAlert state description = .ok out) :
     authenticationView out.state = authenticationView state ∧
       out.state.readKeys? = state.readKeys? := by
-  unfold sealFatalAlert at h
-  simp only [pure_bind] at h
-  obtain ⟨_, h⟩ := if_throw_ok h
-  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
-  obtain ⟨⟨_, _⟩, _, h⟩ := except_bind_ok_inv h
-  cases h; exact ⟨rfl, rfl⟩
+  obtain ⟨_, _, rfl, _⟩ := sealFatalAlert_ok h
+  exact ⟨rfl, rfl⟩
 
 theorem step_authentication {config : Config}
     {state : State} {op : Op} {out : Output} (h : step state op = .ok out)
@@ -1120,14 +1112,9 @@ theorem feedWithFailure_deliveries {config : Config}
     (h : feedWithFailure state chunk = .ok out)
     (history : AuthenticationHistory config state) :
     ∃ events : List (Delivery config), out.plaintext = deliveryBytes events := by
-  unfold feedWithFailure at h
-  split at h
-  · cases h; exact ⟨[], rfl⟩
-  · split at h
-    · cases h
-    · obtain ⟨events, result⟩ := processRecords_deliveries h
-        (.administrative history rfl rfl)
-      exact ⟨events, by simpa using result⟩
+  obtain ⟨_, _, hp⟩ := feedWithFailure_ok h
+  obtain ⟨events, result⟩ := processRecords_deliveries hp (.administrative history rfl rfl)
+  exact ⟨events, by simpa using result⟩
 
 theorem feed_deliveries {config : Config}
     {state : State} {chunk : ByteArray} {out : Output}

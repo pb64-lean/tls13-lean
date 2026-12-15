@@ -32,10 +32,7 @@ complete. Certificate-chain and hostname validation remain separate policy
 steps for verification modes.
 -/
 
-/-- Fresh values and policy used to construct a TLS connection. The X25519
-and optional NIST-curve scalars must be independently generated for this connection
-and must never be reused across connections; the pure API cannot enforce that
-RFC 9846 §4.3.8 caller obligation. -/
+/-- Server identity and trust policy for in-engine certificate verification. -/
 structure PeerAuthPolicy where
   trustStore : TLS13.X509.Chain.TrustStore
   now : Int
@@ -43,6 +40,9 @@ structure PeerAuthPolicy where
   requireExplicitPurpose : Bool := false
   deriving Inhabited
 
+/-- Fresh values and policy used to construct a TLS connection. The X25519
+and optional NIST-curve scalars must be independently generated for this connection
+and must never be reused across connections (RFC 9846 §4.3.8). -/
 structure Config where
   clientRandom : ByteArray
   x25519Private : ByteArray
@@ -52,6 +52,8 @@ structure Config where
   p521Private : Option ByteArray := none
   mlkemSeed : Option ByteArray := none
   legacySessionId : ByteArray := ByteArray.empty
+  /-- Optional ASCII DNS hostname for SNI. One trailing root dot is removed.
+  This routing name is independent of the authenticated peer identity. -/
   serverName : Option String := none
   /-- ALPN protocols to offer, in preference order (empty omits ALPN). -/
   alpnProtocols : Array String := #[]
@@ -164,10 +166,12 @@ def render : Error → String
   | .invalidExporterRequest message => s!"invalid TLS exporter request: {message}"
   | .internalState message => s!"invalid internal TLS client state: {message}"
 
-/-- Fatal TLS alert description associated with a locally detected handshake
-failure. The I/O shell seals and sends this alert before discarding the
-connection when handshake write keys are available. -/
+/-- Fatal alert for a locally detected protocol failure. Send any committed
+records in `Failure.wireBytes` before the alert sealed from `Failure.state`. -/
 def fatalAlertDescription? : Error → Option UInt8
+  | .recordLayer error => some error.fatalAlertDescription
+  | .invalidCompatibilityChangeCipherSpec => some 10
+  | .invalidAlertLevel _ => some 47
   | .badCertificate _ => some 42
   | .illegalParameter _ => some 47
   | .certificateVerifySchemeMismatch _ => some 47
@@ -272,6 +276,8 @@ must not be resumed. -/
 structure Failure where
   state : State
   error : Error
+  /-- Records already committed by earlier steps in this feed, in wire order. -/
+  wireBytes : ByteArray := ByteArray.empty
 
 private def liftHandshake {α : Type} (result : Except String α) : Except Error α :=
   match result with
@@ -472,6 +478,14 @@ def start (config : Config) : Except Error Output := do
     peerAuth := config.peerAuth
   }
   pure { state, wireBytes }
+
+/-- Start with server verification enabled. Use the verified DNS name as SNI
+unless the caller supplied a name. IP literals are verified without implicit SNI. -/
+def startAuthenticated (config : Config) (peerAuth : PeerAuthPolicy) : Except Error Output :=
+  let serverName := config.serverName.orElse fun _ =>
+    if (TLS13.X509.Hostname.parseIPLiteral peerAuth.hostname).isSome then none
+    else some peerAuth.hostname
+  start { config with peerAuth := some peerAuth, serverName }
 
 /-- The ServerHello checks that touch no key state: the session-id echo, and the
 requirement that the selected cipher suite and key-share group are ones this
@@ -731,26 +745,24 @@ def exportKeyingMaterial (state : State) (label : String) (length : Nat)
   | .ok out => pure out
   | .error message => throw (.internalState message)
 
-/-- Seal a fatal, level-2 TLS alert under the current write traffic keys.
-Callers must discard the connection after sending the returned bytes; the
-retained exporter master secret is cleared immediately. -/
+/-- Emit a level-2 alert under the current write keys, or in plaintext before
+ServerHello. Clear the exporter secret and close the local write direction.
+Discard the connection after sending the returned bytes. -/
 def sealFatalAlert (state : State) (description : UInt8) :
     Except Error Output := do
   if state.localClosed then
     throw .connectionClosed
-  let writeKeys ← requireWriteKeys state
   let fragment := ByteArray.mk #[2, description]
-  let (writeKeys, wireBytes) ←
-    liftRecord (Record.«seal» writeKeys .alert fragment)
-  pure {
-    state := {
-      state with
-      writeKeys? := some writeKeys
-      exporterMasterSecret? := none
-      localClosed := true
-    }
-    wireBytes
-  }
+  let closed := { state with exporterMasterSecret? := none, localClosed := true }
+  match state.writeKeys? with
+  | some keys =>
+      let (next, wireBytes) ← liftRecord (Record.«seal» keys .alert fragment)
+      pure { state := { closed with writeKeys? := some next }, wireBytes }
+  | none =>
+      unless state.phase == .waitingServerHello do
+        throw (.internalState "missing write traffic keys")
+      let wireBytes ← liftRecord (Record.encodePlaintext .alert fragment)
+      pure { state := closed, wireBytes }
 
 private def sendKeyUpdateResponse (state : State) : Except Error (State × ByteArray) := do
   if state.sendingKeyUpdates < maxSendingKeyUpdates then
@@ -1014,6 +1026,7 @@ private def processAlert (state : State) (fragment : ByteArray) (duringHandshake
       -- directions are closed, drop the exporter master secret.
       pure ({
         state with
+        decoder := {}
         exporterMasterSecret? := if state.localClosed then none else state.exporterMasterSecret?
         peerClosed := true
       }, ByteArray.empty)
@@ -1119,22 +1132,27 @@ private def processRecords (state : State) (records : List Record.RawRecord)
       .ok { state, wireBytes, plaintext }
     else
       match processRecord state record with
-      | .error error => .error { state, error }
+      | .error error => .error { state, error, wireBytes }
       | .ok (next, cleartext, outbound) =>
           processRecords next rest (plaintext ++ cleartext) (wireBytes ++ outbound)
 
-/-- Incrementally consume arbitrary transport bytes, retaining the latest
-successfully advanced state on failure for fatal-alert emission. -/
+/-- Process the complete prefix before acting on a malformed header. An
+earlier protocol failure takes precedence, and after close_notify the rest
+of the input is ignored (RFC 9846 §6.1). -/
 def feedWithFailure (initial : State) (chunk : ByteArray) :
     Except Failure Output :=
   if initial.peerClosed then
     .ok { state := initial }
   else
-    match liftRecord (initial.decoder.feed chunk) with
-    | .error error => .error { state := initial, error }
-    | .ok (decoder, records) =>
-        processRecords { initial with decoder } records.toList ByteArray.empty
-          ByteArray.empty
+    let (decoder, records, trailingError) := initial.decoder.feedIncremental chunk
+    match processRecords { initial with decoder } records.toList .empty .empty with
+    | .error failure => .error failure
+    | .ok out =>
+        match trailingError with
+        | none => .ok out
+        | some error =>
+            if out.state.peerClosed then .ok out
+            else .error { state := out.state, error := .recordLayer error, wireBytes := out.wireBytes }
 
 /--
 Incrementally consume arbitrary transport bytes. The returned plaintext is

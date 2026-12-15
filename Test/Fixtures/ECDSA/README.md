@@ -10,13 +10,9 @@ public message in `ecdsa-message.bin`; files are named `p384-sha256.sig`, etc.
 These generic ECDSA vectors test hash/curve independence and do not broaden the
 TLS 1.3 CertificateVerify scheme rules.
 
-Generation is an explicit maintenance operation. Ordinary tests consume the
-committed bytes and independently verify signatures and key correspondence.
-For a deliberate regeneration:
-
-```sh
-nix-shell --run 'bazel run //lean/Test:tls_ecdsa_generate --lockfile_mode=error -- "$PWD/lean/Test/tls-ecdsa-certs"'
-```
+The original generator was `//Test:tls_ecdsa_generate`. In this repository,
+`bazel test //Test:tls_ecdsa_test` checks the committed signatures and key
+correspondence without regenerating the fixtures.
 
 The `--generate-vectors` mode preserves keys and certificates while refreshing
 only the committed signatures. OpenSSL chooses each signature's nonce; the
@@ -24,12 +20,9 @@ committed DER signature bytes are the independent oracle, not a deterministic
 nonce assumption.
 
 The P-224 prerequisite fixtures use the same public scalar-1/scalar-2
-convention. They are generated separately, without rewriting the older curve
-fixtures:
-
-```sh
-nix-shell --run 'bazel run //lean/Test:tls_p224_generate --lockfile_mode=error -- "$PWD/lean/Test/tls-ecdsa-certs"'
-```
+convention. The original `//Test:tls_p224_generate` generator produced these
+separately. Run `bazel test //Test:tls_p224_test //Test:tls_p224_primitive_test`
+to check the committed files in this repository.
 
 `TLSP224Fixtures.lean` invokes pinned OpenSSL 3.5.9 to export both SEC1 and
 PKCS#8 keys, issue the SHA256 self-signed localhost certificate with serial
@@ -38,8 +31,7 @@ without a newline. The four signatures use SHA1/SHA256/SHA384/SHA512 and test
 TLS 1.2's independence between ECDSA curve and hash. P-224 remains unsupported
 as a TLS 1.3 server signing identity and is not an added ECDHE exchange group.
 Certificate dates and signing nonces are generated; the committed bytes are
-frozen test inputs. The ordinary fixture test verifies them with the pinned
-independent CLI, including wrong-key/hash and tampered-signature controls.
+frozen test inputs.
 
 Frozen P-224 SHA256 checksums:
 

@@ -113,6 +113,15 @@ def toString : Error → String
   | .aeadOutputLengthMismatch expected actual =>
     s!"TLS AEAD returned {actual} bytes (expected {expected})"
 
+/-- RFC 9846 fatal alert description for a record failure on either endpoint. -/
+@[expose] def fatalAlertDescription : Error → UInt8
+  | .authenticationFailed | .ciphertextTooShort _ => 20 -- bad_record_mac
+  | .plaintextTooLong _ | .ciphertextTooLong _ | .innerPlaintextTooLong _ => 22 -- record_overflow
+  | .unsupportedContentType _ | .missingInnerContentType => 10 -- unexpected_message
+  | .invalidLegacyVersion _ => 50 -- decode_error: fixed TLSCiphertext field (§5.2)
+  | .invalidTrafficSecretLength _ | .invalidKeyLength _ | .invalidIvLength _
+  | .sequenceExhausted | .aeadOutputLengthMismatch _ _ => 80 -- internal_error
+
 end Error
 
 instance : ToString Error := ⟨Error.toString⟩
@@ -256,14 +265,28 @@ theorem decodeStep_size_lt {buffered rest : ByteArray} {record : RawRecord}
 -- The named scrutinee hypothesis is consumed by `decreasing_by`, which the
 -- unused-variable linter does not see.
 set_option linter.unusedVariables false in
-def decodeBuffered (buffered : ByteArray) (records : Array RawRecord) :
-    Except Error (ByteArray × Array RawRecord) :=
+private def decodePrefix (buffered : ByteArray) (records : Array RawRecord) :
+    Decoder × Array RawRecord × Option Error :=
   match h : decodeStep buffered with
-  | .error e => .error e
-  | .ok none => .ok (buffered, records)
-  | .ok (some (record, rest)) => decodeBuffered rest (records.push record)
+  | .error e => ({ buffered }, records, some e)
+  | .ok none => ({ buffered }, records, none)
+  | .ok (some (record, rest)) => decodePrefix rest (records.push record)
   termination_by buffered.size
   decreasing_by exact decodeStep_size_lt h
+
+/-- Return every complete record preceding the first incomplete or malformed
+header. The decoder retains that suffix. A framing error is terminal and must
+be handled only after processing the preceding records in wire order. -/
+def Decoder.feedIncremental (decoder : Decoder) (chunk : ByteArray) :
+    Decoder × Array RawRecord × Option Error :=
+  decodePrefix (decoder.buffered ++ chunk) #[]
+
+/-- The all-or-error view of the same framing loop, used by `Decoder.feed`. -/
+def decodeBuffered (buffered : ByteArray) (records : Array RawRecord) :
+    Except Error (ByteArray × Array RawRecord) :=
+  match decodePrefix buffered records with
+  | (_, _, some e) => .error e
+  | (decoder, emitted, none) => .ok (decoder.buffered, emitted)
 
 /-- Feed an arbitrary transport chunk and return every complete record in wire
 order. Header errors and oversized lengths are reported as soon as the header

@@ -69,17 +69,33 @@ private def u16be (n : Nat) : ByteArray :=
 
 /-- The `HkdfLabel` structure serialized per RFC 8446 §7.1:
 `length` (uint16), then `"tls13 " ++ label` and `context`, each with a one-byte
-length prefix. `label` is expected to be ≤ 249 bytes and `context` ≤ 255. -/
+length prefix. `label` is expected to be 1..249 bytes and `context` ≤ 255. -/
 def hkdfLabel (length : Nat) (label context : ByteArray) : ByteArray :=
   let full := "tls13 ".toUTF8 ++ label
   u16be length
     ++ ByteArray.mk #[UInt8.ofNat full.size] ++ full
     ++ ByteArray.mk #[UInt8.ofNat context.size] ++ context
 
+/-- Check the RFC 9846 §7.1 length bounds, including the seven-byte minimum
+for the prefixed label. -/
+def hkdfLabel? (length : Nat) (label context : ByteArray) : Option ByteArray := do
+  guard (length ≤ 65535 && 1 ≤ label.size && 6 + label.size ≤ 255 && context.size ≤ 255)
+  pure (hkdfLabel length label context)
+
 /-- `HKDF-Expand-Label(secret, label, context, length)`. -/
 def expandLabelFor (hash : Hash) (secret : ByteArray) (label : String) (context : ByteArray)
     (length : Nat) : ByteArray :=
   hash.expand secret (hkdfLabel length label.toUTF8 context) (UInt32.ofNat length)
+
+/-- Check the PRK, label encoding and RFC 5869 expansion limit before calling
+the native primitive. A valid zero-length expansion returns `some ByteArray.empty`. -/
+def expandLabelFor? (hash : Hash) (secret : ByteArray) (label : String) (context : ByteArray)
+    (length : Nat) : Option ByteArray := do
+  guard (hash.length ≤ secret.size && secret.size < UInt32.size && length ≤ 255 * hash.length)
+  let info ← hkdfLabel? length label.toUTF8 context
+  let out := hash.expand secret info (UInt32.ofNat length)
+  guard (out.size == length)
+  pure out
 
 /-- `Derive-Secret(secret, label, transcriptHash)` — `HKDF-Expand-Label` with the
 transcript hash as context and the hash length as the output length. The caller
