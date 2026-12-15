@@ -1390,53 +1390,138 @@ finite run are distinct (`secrets.Nodup`). This is intentionally a trace-local
 condition. A fixed-size KDF cannot be globally injective, so the key schedule's
 structural order does not discharge it deterministically. -/
 
+/-- The preallocated copy loop in both engines' `concatByteArrays`. The two
+implementations reduce to this definition, so the proof also covers the exact
+bytes returned by multi-record application writes. -/
+@[expose] def concatWire (parts : Array ByteArray) : ByteArray := Id.run do
+  let total := parts.foldl (fun size part => size + part.size) 0
+  let mut out := ByteArray.mk (Array.replicate total 0)
+  let mut offset := 0
+  for part in parts do
+    out := part.copySlice 0 out offset part.size
+    offset := offset + part.size
+  return out
+
+private theorem size_le_total (parts : List ByteArray) (n : Nat) :
+    n ≤ parts.foldl (fun size part => size + part.size) n := by
+  induction parts generalizing n with
+  | nil => exact Nat.le_refl _
+  | cons part _ ih => exact Nat.le_trans (Nat.le_add_right n part.size) (ih _)
+
+/-- The copy loop preserves the prefix already written and fills the remaining
+space with the concatenation of the remaining parts. -/
+private theorem copyParts_eq (parts : List ByteArray) (pre dest : ByteArray)
+    (hsize : dest.size = parts.foldl (fun n part => n + part.size) pre.size)
+    (hwritten : dest.extract 0 pre.size = pre) :
+    (parts.foldl (fun (b : MProd Nat ByteArray) part =>
+      ⟨b.fst + part.size, part.copySlice 0 b.snd b.fst part.size⟩)
+      ⟨pre.size, dest⟩).snd = parts.foldl (· ++ ·) pre := by
+  induction parts generalizing pre dest with
+  | nil =>
+      simp only [List.foldl_nil] at *
+      rwa [← hsize, ByteArray.extract_zero_size] at hwritten
+  | cons part rest ih =>
+      simp only [List.foldl_cons, ByteArray.copySlice_eq_append, hwritten, Nat.zero_add,
+        ByteArray.extract_zero_size, ByteArray.size_data, Nat.sub_zero, Nat.min_self] at *
+      have bound : pre.size + part.size ≤ dest.size := by
+        rw [hsize]
+        exact size_le_total rest _
+      rw [← ByteArray.size_append]
+      apply ih
+      · simp only [ByteArray.size_append, ByteArray.size_extract, Nat.min_self]
+        omega
+      · exact ByteArray.extract_append_eq_left rfl
+
+private theorem concatWire_eq (parts : Array ByteArray) :
+    concatWire parts = parts.foldl (· ++ ·) ByteArray.empty := by
+  simp only [concatWire, pure_bind, Array.forIn_pure_yield_eq_foldl, ← Array.foldl_toList]
+  exact copyParts_eq parts.toList .empty ⟨Array.replicate _ 0⟩
+    Array.size_replicate (by simp)
+
+theorem concatWire_empty : concatWire #[] = ByteArray.empty := rfl
+
+theorem concatWire_push (parts : Array ByteArray) (w : ByteArray) :
+    concatWire (parts.push w) = concatWire parts ++ w := by
+  rw [concatWire_eq, concatWire_eq, Array.foldl_push]
+
+/-- The sole unprotected record permitted after installation of write keys
+(RFC 8446 §D.4). -/
+@[expose] def compatCCS : ByteArray := ⟨#[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]⟩
+
+theorem encodePlaintext_compatCCS :
+    encodePlaintext .changeCipherSpec (ByteArray.mk #[1]) = .ok compatCCS := by
+  rfl
+
+/-- Even before key installation, only a framed plaintext handshake or fatal
+alert can precede the rest of the run. In particular, a ciphertext cannot be
+absorbed into an unconstrained prefix when starting from `none`. -/
+inductive PlainWrite : Option TrafficKeys → ByteArray → Prop where
+  | handshake {fragment wire : ByteArray}
+      (h : encodePlaintext .handshake fragment = .ok wire) : PlainWrite none wire
+  | alert {description : UInt8} {wire : ByteArray}
+      (h : encodePlaintext .alert (ByteArray.mk #[2, description]) = .ok wire) :
+      PlainWrite none wire
+  | ccs {src : Option TrafficKeys} : PlainWrite src compatCCS
+
+theorem PlainWrite.of_ccs {src : Option TrafficKeys} {wire : ByteArray}
+    (h : encodePlaintext .changeCipherSpec (ByteArray.mk #[1]) = .ok wire) :
+    PlainWrite src wire := by
+  rw [encodePlaintext_compatCCS] at h
+  cases h
+  exact .ccs
+
 /-- A write-side run of one connection direction.
-`WriteRun before after secrets nonces` holds when a state machine starting from
+`WriteRun before after secrets nonces wire` holds when a state machine starting from
 write traffic state `before` (`none` when no epoch has been installed yet)
 reached `after` by protecting records, using the traffic-secret epochs `secrets`
 (oldest first) and consuming exactly `nonces`, in order, each paired with the
-secret of the epoch that consumed it.
+secret of the epoch that consumed it. The final index is the exact byte stream
+produced by the steps, including any permitted plaintext records.
 
 Every step is pinned to the executable record layer: `protect` carries an actual
 successful `seal` of the state the previous step returned, together with the
 `TrafficKeys.nonce` that `seal` used. Nothing here models the record layer — a
 `WriteRun` witness *is* a certificate about real `seal` calls. -/
 inductive WriteRun : Option TrafficKeys → Option TrafficKeys → List ByteArray →
-    List (ByteArray × ByteArray) → Prop where
+    List (ByteArray × ByteArray) → ByteArray → Prop where
   /-- No traffic epoch was ever installed, so nothing was protected. -/
-  | idle : WriteRun none none [] []
+  | idle : WriteRun none none [] [] .empty
   /-- The run ends in epoch `keys` without protecting anything more. -/
-  | done (keys : TrafficKeys) : WriteRun (some keys) (some keys) [keys.secret] []
+  | done (keys : TrafficKeys) : WriteRun (some keys) (some keys) [keys.secret] [] .empty
+  | plain {src dst : Option TrafficKeys} {wire rest : ByteArray}
+      {secrets : List ByteArray} {nonces : List (ByteArray × ByteArray)}
+      (hw : PlainWrite src wire) (hrest : WriteRun src dst secrets nonces rest) :
+      WriteRun src dst secrets nonces (wire ++ rest)
   /-- One record protected under the current epoch: `seal` consumed exactly the
   epoch's nonce at its current sequence number and returned the state the rest
   of the run continues from. -/
   | protect {keys next : TrafficKeys} {dst : Option TrafficKeys}
       {contentType : ContentType} {fragment wire nonce : ByteArray}
       {paddingLength : Nat} {secrets : List ByteArray}
-      {nonces : List (ByteArray × ByteArray)}
+      {nonces : List (ByteArray × ByteArray)} {rest : ByteArray}
       (hnonce : keys.nonce = .ok nonce)
       (hseal : «seal» keys contentType fragment paddingLength = .ok (next, wire))
-      (hrest : WriteRun (some next) dst secrets nonces) :
-      WriteRun (some keys) dst secrets ((keys.secret, nonce) :: nonces)
+      (hrest : WriteRun (some next) dst secrets nonces rest) :
+      WriteRun (some keys) dst secrets ((keys.secret, nonce) :: nonces) (wire ++ rest)
   /-- The current epoch is abandoned for a fresh one: `TrafficKeys.update` after
   a KeyUpdate, or the key schedule's handshake → application transition. The new
   epoch is unconstrained here; distinctness of the concrete secret byte strings
   used by this finite run is exactly the `secrets.Nodup` hypothesis of
   `WriteRun.nodup`. -/
   | rekey {keys next : TrafficKeys} {dst : Option TrafficKeys}
-      {secrets : List ByteArray} {nonces : List (ByteArray × ByteArray)}
-      (hrest : WriteRun (some next) dst secrets nonces) :
-      WriteRun (some keys) dst (keys.secret :: secrets) nonces
-  /-- The first epoch is installed; nothing could have been protected before. -/
+      {secrets : List ByteArray} {nonces : List (ByteArray × ByteArray)} {rest : ByteArray}
+      (hrest : WriteRun (some next) dst secrets nonces rest) :
+      WriteRun (some keys) dst (keys.secret :: secrets) nonces rest
+  /-- The first epoch is installed without emitting bytes. -/
   | install {keys : TrafficKeys} {dst : Option TrafficKeys}
-      {secrets : List ByteArray} {nonces : List (ByteArray × ByteArray)}
-      (hrest : WriteRun (some keys) dst secrets nonces) :
-      WriteRun none dst secrets nonces
+      {secrets : List ByteArray} {nonces : List (ByteArray × ByteArray)} {rest : ByteArray}
+      (hrest : WriteRun (some keys) dst secrets nonces rest) :
+      WriteRun none dst secrets nonces rest
 
 /-- The epoch a run starts in heads its epoch list. -/
 theorem WriteRun.secrets_head {keys : TrafficKeys} {dst : Option TrafficKeys}
-    {secrets : List ByteArray} {nonces : List (ByteArray × ByteArray)}
-    (h : WriteRun (some keys) dst secrets nonces) :
+    {secrets : List ByteArray} {nonces : List (ByteArray × ByteArray)} {wire : ByteArray}
+    (h : WriteRun (some keys) dst secrets nonces wire) :
     ∃ rest, secrets = keys.secret :: rest := by
   generalize hsrc : (some keys : Option TrafficKeys) = src at h
   induction h generalizing keys with
@@ -1448,11 +1533,12 @@ theorem WriteRun.secrets_head {keys : TrafficKeys} {dst : Option TrafficKeys}
       exact ⟨rest, by rw [hrest', seal_secret_eq hseal]⟩
   | rekey hrest ih => cases hsrc; exact ⟨_, rfl⟩
   | install hrest ih => cases hsrc
+  | plain _ _ ih => exact ih hsrc
 
 /-- Every nonce a run consumes is attributed to one of the run's epochs. -/
 theorem WriteRun.mem_secrets {src dst : Option TrafficKeys}
-    {secrets : List ByteArray} {nonces : List (ByteArray × ByteArray)}
-    (h : WriteRun src dst secrets nonces) : ∀ p ∈ nonces, p.1 ∈ secrets := by
+    {secrets : List ByteArray} {nonces : List (ByteArray × ByteArray)} {wire : ByteArray}
+    (h : WriteRun src dst secrets nonces wire) : ∀ p ∈ nonces, p.1 ∈ secrets := by
   induction h with
   | idle => intro p hp; cases hp
   | done k => intro p hp; cases hp
@@ -1466,14 +1552,15 @@ theorem WriteRun.mem_secrets {src dst : Option TrafficKeys}
       | tail _ hp => exact ih p hp
   | rekey hrest ih => intro p hp; exact List.mem_cons_of_mem _ (ih p hp)
   | install hrest ih => exact ih
+  | plain _ _ ih => exact ih
 
 /-- Everything a run still consumes under the epoch it is currently in uses that
 epoch's IV at a sequence number at or after the current one. Records protected
 under a *later* epoch carry that epoch's secret, and the epochs are distinct, so
 they cannot masquerade as this one. -/
 theorem WriteRun.mem_epoch {keys : TrafficKeys} {dst : Option TrafficKeys}
-    {secrets : List ByteArray} {nonces : List (ByteArray × ByteArray)}
-    (h : WriteRun (some keys) dst secrets nonces) (hfresh : secrets.Nodup) :
+    {secrets : List ByteArray} {nonces : List (ByteArray × ByteArray)} {wire : ByteArray}
+    (h : WriteRun (some keys) dst secrets nonces wire) (hfresh : secrets.Nodup) :
     ∀ p ∈ nonces, p.1 = keys.secret →
       ∃ s : UInt64, keys.seq.toNat ≤ s.toNat ∧ p.2 = nonceOf keys.iv s := by
   generalize hsrc : (some keys : Option TrafficKeys) = src at h
@@ -1497,6 +1584,7 @@ theorem WriteRun.mem_epoch {keys : TrafficKeys} {dst : Option TrafficKeys}
       exact absurd (hp1 ▸ WriteRun.mem_secrets hrest p hp)
         (List.nodup_cons.mp hfresh).1
   | install hrest ih => cases hsrc
+  | plain _ _ ih => exact ih hfresh hsrc
 
 /-- **Nonce non-reuse.** Across a whole write-side run, no two records were
 protected under the same traffic secret with the same nonce.
@@ -1512,14 +1600,14 @@ Cryptographic collision resistance justifies treating `hfresh` as overwhelmingly
 likely for a feasible connection, but it is not a deterministic Lean theorem
 about the opaque HACL\* binding. -/
 theorem WriteRun.nodup {src dst : Option TrafficKeys}
-    {secrets : List ByteArray} {nonces : List (ByteArray × ByteArray)}
-    (h : WriteRun src dst secrets nonces) (hfresh : secrets.Nodup) :
+    {secrets : List ByteArray} {nonces : List (ByteArray × ByteArray)} {wire : ByteArray}
+    (h : WriteRun src dst secrets nonces wire) (hfresh : secrets.Nodup) :
     nonces.Nodup := by
   induction h with
   | idle => exact List.nodup_nil
   | done k => exact List.nodup_nil
   | protect hnonce hseal hrest ih =>
-      rename_i keys next _ _ _ _ nonce _ _ _
+      rename_i keys next _ _ _ _ nonce _ _ _ _
       refine List.nodup_cons.mpr ⟨?_, ih hfresh⟩
       intro hmem
       obtain ⟨s, hle, heq⟩ :=
@@ -1532,6 +1620,7 @@ theorem WriteRun.nodup {src dst : Option TrafficKeys}
       omega
   | rekey hrest ih => exact ih (List.nodup_cons.mp hfresh).2
   | install hrest ih => exact ih hfresh
+  | plain _ _ ih => exact ih hfresh
 
 /-! ### The actual AEAD key--nonce trace
 
@@ -1550,38 +1639,43 @@ pairwise distinct. -/
 /-- A write-side run whose trace is tagged by the actual AEAD key used for each
 record. `aeadKeys` lists the concrete AEAD key of every epoch, oldest first;
 `keyNonces` lists the `(AEAD key, nonce)` pair consumed by each successful
-`seal`, in wire order. -/
+`seal`, in wire order. The wire index includes every byte, including
+pre-key plaintext and any compatibility CCS. -/
 inductive AeadWriteRun : Option TrafficKeys → Option TrafficKeys →
-    List ByteArray → List (ByteArray × ByteArray) → Prop where
-  | idle : AeadWriteRun none none [] []
+    List ByteArray → List (ByteArray × ByteArray) → ByteArray → Prop where
+  | idle : AeadWriteRun none none [] [] .empty
   | done (keys : TrafficKeys) :
-      AeadWriteRun (some keys) (some keys) [keys.key] []
+      AeadWriteRun (some keys) (some keys) [keys.key] [] .empty
+  | plain {src dst : Option TrafficKeys} {wire rest : ByteArray}
+      {aeadKeys : List ByteArray} {keyNonces : List (ByteArray × ByteArray)}
+      (hw : PlainWrite src wire) (hrest : AeadWriteRun src dst aeadKeys keyNonces rest) :
+      AeadWriteRun src dst aeadKeys keyNonces (wire ++ rest)
   | protect {keys next : TrafficKeys} {dst : Option TrafficKeys}
       {contentType : ContentType} {fragment wire nonce : ByteArray}
       {paddingLength : Nat} {aeadKeys : List ByteArray}
-      {keyNonces : List (ByteArray × ByteArray)}
+      {keyNonces : List (ByteArray × ByteArray)} {rest : ByteArray}
       (hnonce : keys.nonce = .ok nonce)
       (hseal : «seal» keys contentType fragment paddingLength = .ok (next, wire))
-      (hrest : AeadWriteRun (some next) dst aeadKeys keyNonces) :
-      AeadWriteRun (some keys) dst aeadKeys ((keys.key, nonce) :: keyNonces)
+      (hrest : AeadWriteRun (some next) dst aeadKeys keyNonces rest) :
+      AeadWriteRun (some keys) dst aeadKeys ((keys.key, nonce) :: keyNonces) (wire ++ rest)
   | rekey {keys next : TrafficKeys} {dst : Option TrafficKeys}
-      {aeadKeys : List ByteArray} {keyNonces : List (ByteArray × ByteArray)}
-      (hrest : AeadWriteRun (some next) dst aeadKeys keyNonces) :
-      AeadWriteRun (some keys) dst (keys.key :: aeadKeys) keyNonces
+      {aeadKeys : List ByteArray} {keyNonces : List (ByteArray × ByteArray)} {rest : ByteArray}
+      (hrest : AeadWriteRun (some next) dst aeadKeys keyNonces rest) :
+      AeadWriteRun (some keys) dst (keys.key :: aeadKeys) keyNonces rest
   | install {keys : TrafficKeys} {dst : Option TrafficKeys}
-      {aeadKeys : List ByteArray} {keyNonces : List (ByteArray × ByteArray)}
-      (hrest : AeadWriteRun (some keys) dst aeadKeys keyNonces) :
-      AeadWriteRun none dst aeadKeys keyNonces
+      {aeadKeys : List ByteArray} {keyNonces : List (ByteArray × ByteArray)} {rest : ByteArray}
+      (hrest : AeadWriteRun (some keys) dst aeadKeys keyNonces rest) :
+      AeadWriteRun none dst aeadKeys keyNonces rest
 
 /-- Forget the key-schedule tag of a `WriteRun` and recover the trace of actual
 AEAD key--nonce pairs for the same successful `seal` steps.  The final equality
 makes explicit that this conversion preserves the nonce sequence exactly; only
 the first component of each trace entry changes. -/
 theorem WriteRun.toAeadWriteRun {src dst : Option TrafficKeys}
-    {secrets : List ByteArray} {nonces : List (ByteArray × ByteArray)}
-    (h : WriteRun src dst secrets nonces) :
+    {secrets : List ByteArray} {nonces : List (ByteArray × ByteArray)} {wire : ByteArray}
+    (h : WriteRun src dst secrets nonces wire) :
     ∃ aeadKeys keyNonces,
-      AeadWriteRun src dst aeadKeys keyNonces ∧
+      AeadWriteRun src dst aeadKeys keyNonces wire ∧
         keyNonces.map Prod.snd = nonces.map Prod.snd := by
   induction h with
   | idle => exact ⟨[], [], AeadWriteRun.idle, rfl⟩
@@ -1596,11 +1690,14 @@ theorem WriteRun.toAeadWriteRun {src dst : Option TrafficKeys}
   | install hrest ih =>
       obtain ⟨aeadKeys, keyNonces, haead, hnonces⟩ := ih
       exact ⟨aeadKeys, keyNonces, AeadWriteRun.install haead, hnonces⟩
+  | plain hw _ ih =>
+      obtain ⟨aeadKeys, keyNonces, haead, hnonces⟩ := ih
+      exact ⟨aeadKeys, keyNonces, .plain hw haead, hnonces⟩
 
 private theorem AeadWriteRun.keys_head {keys : TrafficKeys}
     {dst : Option TrafficKeys} {aeadKeys : List ByteArray}
-    {keyNonces : List (ByteArray × ByteArray)}
-    (h : AeadWriteRun (some keys) dst aeadKeys keyNonces) :
+    {keyNonces : List (ByteArray × ByteArray)} {wire : ByteArray}
+    (h : AeadWriteRun (some keys) dst aeadKeys keyNonces wire) :
     ∃ rest, aeadKeys = keys.key :: rest := by
   generalize hsrc : (some keys : Option TrafficKeys) = src at h
   induction h generalizing keys with
@@ -1612,10 +1709,11 @@ private theorem AeadWriteRun.keys_head {keys : TrafficKeys}
       exact ⟨rest, by rw [hrest', seal_key_eq hseal]⟩
   | rekey hrest ih => cases hsrc; exact ⟨_, rfl⟩
   | install hrest ih => cases hsrc
+  | plain _ _ ih => exact ih hsrc
 
 private theorem AeadWriteRun.mem_keys {src dst : Option TrafficKeys}
-    {aeadKeys : List ByteArray} {keyNonces : List (ByteArray × ByteArray)}
-    (h : AeadWriteRun src dst aeadKeys keyNonces) :
+    {aeadKeys : List ByteArray} {keyNonces : List (ByteArray × ByteArray)} {wire : ByteArray}
+    (h : AeadWriteRun src dst aeadKeys keyNonces wire) :
     ∀ p ∈ keyNonces, p.1 ∈ aeadKeys := by
   induction h with
   | idle => intro p hp; cases hp
@@ -1630,11 +1728,12 @@ private theorem AeadWriteRun.mem_keys {src dst : Option TrafficKeys}
       | tail _ hp => exact ih p hp
   | rekey hrest ih => intro p hp; exact List.mem_cons_of_mem _ (ih p hp)
   | install hrest ih => exact ih
+  | plain _ _ ih => exact ih
 
 private theorem AeadWriteRun.mem_epoch {keys : TrafficKeys}
     {dst : Option TrafficKeys} {aeadKeys : List ByteArray}
-    {keyNonces : List (ByteArray × ByteArray)}
-    (h : AeadWriteRun (some keys) dst aeadKeys keyNonces)
+    {keyNonces : List (ByteArray × ByteArray)} {wire : ByteArray}
+    (h : AeadWriteRun (some keys) dst aeadKeys keyNonces wire)
     (hfresh : aeadKeys.Nodup) :
     ∀ p ∈ keyNonces, p.1 = keys.key →
       ∃ s : UInt64, keys.seq.toNat ≤ s.toNat ∧
@@ -1660,6 +1759,7 @@ private theorem AeadWriteRun.mem_epoch {keys : TrafficKeys}
       exact absurd (hp1 ▸ AeadWriteRun.mem_keys hrest p hp)
         (List.nodup_cons.mp hfresh).1
   | install hrest ih => cases hsrc
+  | plain _ _ ih => exact ih hfresh hsrc
 
 /-- **AEAD key--nonce non-reuse.** If the concrete AEAD keys installed by the
 epochs of a finite executable write run are pairwise distinct, no two records
@@ -1667,14 +1767,14 @@ in that run use the same `(AEAD key, nonce)` pair.  Within an epoch this follows
 unconditionally from sequence advancement and nonce injectivity; `hfresh` is
 the explicit sufficient collision condition across epochs. -/
 theorem AeadWriteRun.nodup {src dst : Option TrafficKeys}
-    {aeadKeys : List ByteArray} {keyNonces : List (ByteArray × ByteArray)}
-    (h : AeadWriteRun src dst aeadKeys keyNonces)
+    {aeadKeys : List ByteArray} {keyNonces : List (ByteArray × ByteArray)} {wire : ByteArray}
+    (h : AeadWriteRun src dst aeadKeys keyNonces wire)
     (hfresh : aeadKeys.Nodup) : keyNonces.Nodup := by
   induction h with
   | idle => exact List.nodup_nil
   | done keys => exact List.nodup_nil
   | protect hnonce hseal hrest ih =>
-      rename_i keys next _ _ _ _ nonce _ _ _
+      rename_i keys next _ _ _ _ nonce _ _ _ _
       refine List.nodup_cons.mpr ⟨?_, ih hfresh⟩
       intro hmem
       obtain ⟨s, hle, heq⟩ :=
@@ -1687,75 +1787,188 @@ theorem AeadWriteRun.nodup {src dst : Option TrafficKeys}
       omega
   | rekey hrest ih => exact ih (List.nodup_cons.mp hfresh).2
   | install hrest ih => exact ih hfresh
+  | plain _ _ ih => exact ih hfresh
+
+private theorem feed_single {wire : ByteArray} {record : RawRecord} (hw : record.WellFormed)
+    (eq : wire = record.encode) :
+    Decoder.feed {} wire = .ok ({}, #[record]) := by
+  rw [eq, Decoder.feed_ok_iff]
+  unfold Decoder.feedIncremental
+  change decodePrefix (.empty ++ record.encode) #[] = _
+  have h := decodeStep_encode_append .empty hw
+  rw [ByteArray.append_empty] at h
+  rw [ByteArray.empty_append, decodePrefix, h]
+  simp only
+  rw [decodePrefix]
+  rfl
+
+private theorem seal_frame {keys next : TrafficKeys} {contentType : ContentType}
+    {fragment wire : ByteArray} {paddingLength : Nat}
+    (h : «seal» keys contentType fragment paddingLength = .ok (next, wire)) :
+    ∃ record : RawRecord, Decoder.feed {} wire = .ok ({}, #[record]) ∧
+      (record.contentType == .applicationData) = true := by
+  unfold «seal» at h
+  repeat' first | split at h | cases h
+  rename_i limit _ nonce _ hsize _
+  have size := Decidable.of_not_not hsize
+  let ct := sealedCiphertext keys contentType fragment paddingLength nonce
+  have wf : RawRecord.WellFormed ⟨.applicationData, legacyRecordVersion, ct⟩ := by
+    change aeadTagLength + 1 ≤ ct.size ∧ ct.size ≤ maxCiphertextLength
+    rw [show ct.size = _ from size]
+    exact ⟨by omega, Nat.le_of_not_lt limit⟩
+  rw [← size]
+  exact ⟨_, feed_single wf rfl, rfl⟩
+
+private theorem PlainWrite.frame {src : Option TrafficKeys} {wire : ByteArray}
+    (h : PlainWrite src wire) :
+    ∃ record : RawRecord, Decoder.feed {} wire = .ok ({}, #[record]) ∧
+      (record.contentType == .applicationData) = false := by
+  suffices ∃ ct fragment, encodePlaintext ct fragment = .ok wire ∧
+      (ct == .applicationData) = false by
+    obtain ⟨ct, fragment, encoded, plain⟩ := this
+    unfold encodePlaintext at encoded
+    split at encoded
+    · cases encoded
+    · rename_i len
+      cases encoded
+      have wf : RawRecord.WellFormed ⟨ct, legacyRecordVersion, fragment⟩ := by
+        cases ct <;> first | exact Nat.le_of_not_lt len | cases plain
+      exact ⟨_, feed_single wf rfl, plain⟩
+  cases h with
+  | ccs => exact ⟨_, _, encodePlaintext_compatCCS, rfl⟩
+  | alert hw | handshake hw => exact ⟨_, _, hw, rfl⟩
+
+/-- Decoding the emitted stream consumes every byte. The number of outer
+application-data records equals the number of nonce uses, even for a run that
+begins before the first key installation. No AEAD round-trip premise is
+needed to check record boundaries. -/
+theorem AeadWriteRun.protected_count {src dst : Option TrafficKeys}
+    {aeadKeys : List ByteArray} {keyNonces : List (ByteArray × ByteArray)} {wire : ByteArray}
+    (h : AeadWriteRun src dst aeadKeys keyNonces wire) :
+    ∃ records, Decoder.feed {} wire = .ok ({}, records) ∧
+      keyNonces.length = records.toList.countP (fun r => r.contentType == .applicationData) := by
+  induction h with
+  | idle | done =>
+      refine ⟨#[], ?_, rfl⟩
+      rw [Decoder.feed_ok_iff]
+      unfold Decoder.feedIncremental
+      rw [decodePrefix]
+      rfl
+  | install _ ih | rekey _ ih => exact ih
+  | plain hw _ ih =>
+      obtain ⟨record, decoded, ty⟩ := hw.frame
+      obtain ⟨records, rest, count⟩ := ih
+      refine ⟨_, Decoder.feed_append decoded rest, ?_⟩
+      simp [ty, count]
+  | protect _ hs _ ih =>
+      obtain ⟨record, decoded, ty⟩ := seal_frame hs
+      obtain ⟨records, rest, count⟩ := ih
+      refine ⟨_, Decoder.feed_append decoded rest, ?_⟩
+      simp [ty, count]
+
+/-- With write keys installed, an empty nonce trace accounts for exactly zero
+or more copies of the six-byte compatibility CCS. Rekeying cannot reset this
+restriction, and a protected record always contributes a nonce. -/
+theorem AeadWriteRun.protected_nonempty_of_wire {keys : TrafficKeys}
+    {dst : Option TrafficKeys} {aeadKeys : List ByteArray}
+    {keyNonces : List (ByteArray × ByteArray)} {wire : ByteArray}
+    (h : AeadWriteRun (some keys) dst aeadKeys keyNonces wire) (hempty : keyNonces = []) :
+    ∃ n : Nat, wire = (List.replicate n compatCCS).foldr (· ++ ·) ByteArray.empty := by
+  generalize hsrc : (some keys : Option TrafficKeys) = src at h
+  induction h generalizing keys with
+  | idle | install => cases hsrc
+  | done => exact ⟨0, rfl⟩
+  | protect => cases hempty
+  | rekey _ ih => exact ih hempty rfl
+  | plain hw _ ih =>
+      cases hsrc
+      cases hw
+      obtain ⟨n, rfl⟩ := ih hempty rfl
+      exact ⟨n + 1, by rw [List.replicate_succ, List.foldr_cons]⟩
 
 /-- The write-side effect of one state-machine step, phrased as a transformer
 over whatever the connection does next. Steps compose by `Extends.trans`, so a
 whole run's `WriteRun` is assembled from one lemma per engine operation without
 ever naming an intermediate trace. -/
-def Extends (before after : Option TrafficKeys) : Prop :=
-  ∀ dst secrets nonces, WriteRun after dst secrets nonces →
-    ∃ opened emitted, WriteRun before dst (opened ++ secrets) (emitted ++ nonces)
+def Extends (before after : Option TrafficKeys) (wire : ByteArray) : Prop :=
+  ∀ dst secrets nonces rest, WriteRun after dst secrets nonces rest →
+    ∃ opened emitted, WriteRun before dst (opened ++ secrets) (emitted ++ nonces) (wire ++ rest)
 
-/-- A step that leaves the write traffic state alone protects nothing. -/
-theorem Extends.refl (a : Option TrafficKeys) : Extends a a :=
-  fun _ _ _ h => ⟨[], [], h⟩
+theorem Extends.plain {a : Option TrafficKeys} {wire : ByteArray}
+    (hw : PlainWrite a wire) : Extends a a wire :=
+  fun _ _ _ _ h => ⟨[], [], .plain hw h⟩
 
-theorem Extends.trans {a b c : Option TrafficKeys}
-    (h1 : Extends a b) (h2 : Extends b c) : Extends a c := by
-  intro dst secrets nonces h
-  obtain ⟨o2, e2, h2'⟩ := h2 dst secrets nonces h
-  obtain ⟨o1, e1, h1'⟩ := h1 dst _ _ h2'
-  exact ⟨o1 ++ o2, e1 ++ e2, by rwa [List.append_assoc, List.append_assoc]⟩
+theorem Extends.refl (a : Option TrafficKeys) : Extends a a .empty :=
+  fun _ _ _ _ h => ⟨[], [], by rwa [ByteArray.empty_append]⟩
+
+theorem Extends.trans {a b c : Option TrafficKeys} {x y : ByteArray}
+    (h1 : Extends a b x) (h2 : Extends b c y) : Extends a c (x ++ y) := by
+  intro dst secrets nonces rest h
+  obtain ⟨o2, e2, h2'⟩ := h2 dst secrets nonces rest h
+  obtain ⟨o1, e1, h1'⟩ := h1 dst _ _ _ h2'
+  exact ⟨o1 ++ o2, e1 ++ e2, by rwa [List.append_assoc, List.append_assoc, ByteArray.append_assoc]⟩
 
 theorem Extends.protect {keys next : TrafficKeys} {contentType : ContentType}
     {fragment wire nonce : ByteArray} {paddingLength : Nat}
     (hnonce : keys.nonce = .ok nonce)
     (hseal : «seal» keys contentType fragment paddingLength = .ok (next, wire)) :
-    Extends (some keys) (some next) :=
-  fun _ _ _ h => ⟨[], [(keys.secret, nonce)], WriteRun.protect hnonce hseal h⟩
+    Extends (some keys) (some next) wire :=
+  fun _ _ _ _ h => ⟨[], [(keys.secret, nonce)], WriteRun.protect hnonce hseal h⟩
 
 /-- Protecting one record with the state machine's own write keys, storing the
 returned state back. -/
 theorem Extends.of_seal {keys next : TrafficKeys} {contentType : ContentType}
     {fragment wire : ByteArray} {paddingLength : Nat}
     (h : «seal» keys contentType fragment paddingLength = .ok (next, wire)) :
-    Extends (some keys) (some next) :=
+    Extends (some keys) (some next) wire :=
   Extends.protect (seal_nonce h) h
 
 /-- Replacing the write epoch outright (KeyUpdate, or handshake → application
 traffic keys). -/
 theorem Extends.rekey (keys next : TrafficKeys) :
-    Extends (some keys) (some next) :=
-  fun _ _ _ h => ⟨[keys.secret], [], WriteRun.rekey h⟩
+    Extends (some keys) (some next) .empty :=
+  fun _ _ _ _ h => ⟨[keys.secret], [], by rw [ByteArray.empty_append]; exact .rekey h⟩
 
 /-- Installing the first write epoch. -/
-theorem Extends.install (keys : TrafficKeys) : Extends none (some keys) :=
-  fun _ _ _ h => ⟨[], [], WriteRun.install h⟩
+theorem Extends.install (keys : TrafficKeys) : Extends none (some keys) .empty :=
+  fun _ _ _ _ h => ⟨[], [], by rw [ByteArray.empty_append]; exact .install h⟩
 
 /-- Read back the run a chain of steps certifies. -/
-theorem Extends.run {before after : Option TrafficKeys} (h : Extends before after) :
-    ∃ secrets nonces, WriteRun before after secrets nonces := by
+theorem Extends.run {before after : Option TrafficKeys} {wire : ByteArray}
+    (h : Extends before after wire) :
+    ∃ secrets nonces, WriteRun before after secrets nonces wire := by
   cases after with
   | none =>
-      obtain ⟨o, e, h'⟩ := h none [] [] WriteRun.idle
+      obtain ⟨o, e, h'⟩ := h none [] [] .empty WriteRun.idle
+      rw [ByteArray.append_empty] at h'
       exact ⟨_, _, h'⟩
   | some k =>
-      obtain ⟨o, e, h'⟩ := h (some k) _ _ (WriteRun.done k)
+      obtain ⟨o, e, h'⟩ := h (some k) _ _ .empty (WriteRun.done k)
+      rw [ByteArray.append_empty] at h'
       exact ⟨_, _, h'⟩
+
+/-- A successful first seal fixes the first key and nonce, even when more
+records follow or the tail of the run changes epochs. -/
+theorem Extends.seal_mem_nonces {keys next : TrafficKeys} {dst : Option TrafficKeys}
+    {contentType : ContentType} {fragment wire rest : ByteArray} {paddingLength : Nat}
+    (hs : «seal» keys contentType fragment paddingLength = .ok (next, wire))
+    (h : Extends (some next) dst rest) :
+    ∃ aeadKeys keyNonces nonce, keys.nonce = .ok nonce ∧
+      AeadWriteRun (some keys) dst aeadKeys ((keys.key, nonce) :: keyNonces) (wire ++ rest) := by
+  obtain ⟨_, _, run⟩ := h.run
+  obtain ⟨_, _, tail, _⟩ := run.toAeadWriteRun
+  exact ⟨_, _, _, seal_nonce hs, .protect (seal_nonce hs) hs tail⟩
 
 /-! ## Refining a finite trace by the key schedule
 
-`EpochsFrom` states that the traffic-secret list of a run is the evaluation of a
-strictly increasing list of RFC 8446 §7.1 / §7.2 derivation histories, and
-`SpecExtends` is the `Extends` transformer refined to carry that fact. The
-engines prove `SpecExtends` step by step exactly as they prove `Extends`; the
-extra obligation appears only where an epoch is installed.
+`Traced` indexes the write path by its exact installations. `SpecExtends`
+adds a §7.3 key and IV derivation for each one and a schedule proof for the
+same secrets. `EpochsFrom` records the strictly increasing RFC 8446 §7.1 /
+§7.2 derivation histories.
 
-This structural refinement does not turn distinct derivation histories into
-distinct byte strings. `SpecExtends.finite_nonce_trace` therefore returns both
-the traffic-secret schedule bookkeeping and the actual `(AEAD key, nonce)`
-trace. Its non-repetition result uses the explicit, satisfiable finite-run
-condition that the concrete AEAD keys installed in that trace are distinct. -/
+Distinct derivation histories can yield identical bytes.
+`SpecExtends.finite_nonce_trace` proves non-repetition under the finite
+condition that the installed AEAD keys are distinct. -/
 
 open TLS13.KeySchedule
 
@@ -1867,152 +2080,6 @@ theorem EpochsFrom.mono {H : CipherSuite → Spec.Hkdf} {o o' : Option Epoch}
   obtain ⟨epochs, hmap, hchain, hmem⟩ := h
   exact ⟨epochs, hmap, hchain, fun e he => ⟨(hmem e he).1, hle e (hmem e he).2⟩⟩
 
-/-- `Extends`, refined by the key schedule: a step from a write state in epoch
-`o` to one in epoch `o'`, which extends any strictly-increasing-epoch run of the
-rest of the connection to a strictly-increasing-epoch run of the whole. -/
-def SpecExtends (H : CipherSuite → Spec.Hkdf) (o o' : Option Epoch)
-    (before after : Option TrafficKeys) : Prop :=
-  ∀ dst secrets nonces, WriteRun after dst secrets nonces → EpochsFrom H o' secrets →
-    ∃ opened emitted, WriteRun before dst (opened ++ secrets) (emitted ++ nonces) ∧
-      EpochsFrom H o (opened ++ secrets)
-
-theorem SpecExtends.refl {H : CipherSuite → Spec.Hkdf} (o : Option Epoch)
-    (a : Option TrafficKeys) : SpecExtends H o o a a :=
-  fun _ _ _ h hl => ⟨[], [], h, hl⟩
-
-theorem SpecExtends.trans {H : CipherSuite → Spec.Hkdf} {o₁ o₂ o₃ : Option Epoch}
-    {a b c : Option TrafficKeys} (h1 : SpecExtends H o₁ o₂ a b)
-    (h2 : SpecExtends H o₂ o₃ b c) : SpecExtends H o₁ o₃ a c := by
-  intro dst secrets nonces h hl
-  obtain ⟨p2, e2, h2', hl2⟩ := h2 dst secrets nonces h hl
-  obtain ⟨p1, e1, h1', hl1⟩ := h1 dst _ _ h2' hl2
-  exact ⟨p1 ++ p2, e1 ++ e2, by rwa [List.append_assoc, List.append_assoc],
-    by rwa [List.append_assoc]⟩
-
-/-- Protecting one record leaves the epoch alone. -/
-theorem SpecExtends.of_seal {H : CipherSuite → Spec.Hkdf} {o : Option Epoch}
-    {keys next : TrafficKeys} {contentType : ContentType}
-    {fragment wire : ByteArray} {paddingLength : Nat}
-    (h : «seal» keys contentType fragment paddingLength = .ok (next, wire)) :
-    SpecExtends H o o (some keys) (some next) :=
-  fun _ _ _ hrun hl =>
-    ⟨[], [(keys.secret, _)], WriteRun.protect (seal_nonce h) h hrun, hl⟩
-
-/-- Installing the first epoch: nothing was protected before it. -/
-theorem SpecExtends.install {H : CipherSuite → Spec.Hkdf} {o' : Option Epoch}
-    {keys : TrafficKeys} : SpecExtends H none o' none (some keys) :=
-  fun _ _ _ hrun hl => ⟨[], [], WriteRun.install hrun, hl.mono (fun _ _ => trivial)⟩
-
-/-- **Replacing the write epoch, accounted for by the schedule.** The step
-abandons epoch `e` for a strictly later epoch `e'`; the abandoned epoch joins the
-run's epoch list ahead of everything the rest of the connection uses. -/
-theorem SpecExtends.rekey {H : CipherSuite → Spec.Hkdf} {e e' : Epoch}
-    {keys next : TrafficKeys} (hsecret : keys.secret = e.secret H)
-    (hvalid : e.Valid) (hlt : e.Lt e') :
-    SpecExtends H (some e) (some e') (some keys) (some next) := by
-  intro dst secrets nonces hrun hl
-  obtain ⟨epochs, hmap, hchain, hmem⟩ := hl
-  refine ⟨[keys.secret], [], WriteRun.rekey hrun, e :: epochs, ?_, ?_, ?_⟩
-  · rw [hmap, hsecret]; rfl
-  · exact List.pairwise_cons.mpr
-      ⟨fun x hx => Epoch.lt_of_lt_of_le hlt (hmem x hx).2, hchain⟩
-  · intro x hx
-    cases hx with
-    | head => exact ⟨hvalid, Epoch.Le.refl e⟩
-    | tail _ hx =>
-        exact ⟨(hmem x hx).1,
-          Or.inr (Epoch.lt_of_lt_of_le hlt (hmem x hx).2)⟩
-
-/-- A stretch of the write path that stays inside one epoch: it may protect any
-number of records, but the traffic secret it ends on is the one it started on.
-This is the shape of every engine step except the three that install an epoch,
-and it composes by `trans`. -/
-def WithinEpoch (H : CipherSuite → Spec.Hkdf) (before after : Option TrafficKeys) : Prop :=
-  ∀ o, EpochOf H o before → EpochOf H o after ∧ SpecExtends H o o before after
-
-/-- Apply a `WithinEpoch` step to the epoch the connection is in. -/
-theorem WithinEpoch.apply {H : CipherSuite → Spec.Hkdf} {a b : Option TrafficKeys}
-    (h : WithinEpoch H a b) {o : Option Epoch} (ho : EpochOf H o a) :
-    EpochOf H o b ∧ SpecExtends H o o a b := h o ho
-
-theorem WithinEpoch.refl {H : CipherSuite → Spec.Hkdf} (a : Option TrafficKeys) :
-    WithinEpoch H a a := fun o ho => ⟨ho, SpecExtends.refl o a⟩
-
-theorem WithinEpoch.trans {H : CipherSuite → Spec.Hkdf} {a b c : Option TrafficKeys}
-    (h1 : WithinEpoch H a b) (h2 : WithinEpoch H b c) : WithinEpoch H a c :=
-  fun o ho => ⟨(h2 o (h1 o ho).1).1, (h1 o ho).2.trans (h2 o (h1 o ho).1).2⟩
-
-/-- Protecting one record with the state machine's own write keys. `seal`
-advances the sequence number and leaves the traffic secret alone, so the epoch
-is unchanged. -/
-theorem WithinEpoch.of_seal {H : CipherSuite → Spec.Hkdf} {keys next : TrafficKeys}
-    {contentType : ContentType} {fragment wire : ByteArray} {paddingLength : Nat}
-    (h : «seal» keys contentType fragment paddingLength = .ok (next, wire)) :
-    WithinEpoch H (some keys) (some next) := by
-  intro o ho
-  obtain ⟨e, rfl, hsec, hsuite⟩ := EpochOf.some_inv ho
-  exact ⟨EpochOf.intro (by rw [seal_secret_eq h]; exact hsec)
-    (by rw [seal_keys h]; exact hsuite), SpecExtends.of_seal h⟩
-
-/-- Read back the run a chain of refined steps certifies, together with the
-strictly increasing list of key-schedule derivation histories it traversed. -/
-theorem SpecExtends.run {H : CipherSuite → Spec.Hkdf} {o o' : Option Epoch}
-    {before after : Option TrafficKeys} (h : SpecExtends H o o' before after)
-    (hafter : EpochOf H o' after) (hvalid : ∀ e, o' = some e → e.Valid) :
-    ∃ secrets nonces, WriteRun before after secrets nonces ∧ EpochsFrom H o secrets := by
-  cases o' with
-  | none =>
-      cases after with
-      | none =>
-          obtain ⟨p, e, h', hl⟩ := h none [] [] WriteRun.idle ⟨[], rfl, List.Pairwise.nil,
-            fun _ hx => absurd hx (List.not_mem_nil)⟩
-          exact ⟨_, _, h', hl⟩
-      | some k => exact absurd hafter (fun x => x)
-  | some e' =>
-      cases after with
-      | none => exact absurd hafter (fun x => x)
-      | some k =>
-          obtain ⟨p, em, h', hl⟩ := h (some k) _ _ (WriteRun.done k)
-            ⟨[e'], by rw [hafter.secret_eq]; rfl,
-              List.pairwise_singleton _ _,
-              fun x hx => by
-                cases hx with
-                | head => exact ⟨hvalid e' rfl, Epoch.Le.refl e'⟩
-                | tail _ hx => exact absurd hx (List.not_mem_nil)⟩
-          exact ⟨_, _, h', hl⟩
-
-/-- **A finite, schedule-refined AEAD key--nonce trace.** A refined run yields
-both the traffic-secret tags used to connect the executable path to its strictly
-increasing key-schedule nodes and the actual `(AEAD key, nonce)` pairs consumed
-by that path. The two traces have exactly the same nonce sequence.
-
-Within an epoch, key--nonce non-repetition is unconditional. Across epochs, the
-explicit sufficient condition is that the concrete AEAD keys in this finite
-trace are distinct. This keeps the relevant collision boundary visible instead
-of replacing it with an impossible global injectivity premise. -/
-theorem SpecExtends.finite_nonce_trace {H : CipherSuite → Spec.Hkdf}
-    {o o' : Option Epoch} {before after : Option TrafficKeys}
-    (h : SpecExtends H o o' before after) (hafter : EpochOf H o' after)
-    (hvalid : ∀ e, o' = some e → e.Valid) :
-    ∃ secrets taggedNonces aeadKeys keyNonces,
-      WriteRun before after secrets taggedNonces ∧
-        EpochsFrom H o secrets ∧
-        AeadWriteRun before after aeadKeys keyNonces ∧
-        keyNonces.map Prod.snd = taggedNonces.map Prod.snd ∧
-        (aeadKeys.Nodup → keyNonces.Nodup) := by
-  obtain ⟨secrets, taggedNonces, hrun, hepochs⟩ := h.run hafter hvalid
-  obtain ⟨aeadKeys, keyNonces, haead, hsame⟩ := hrun.toAeadWriteRun
-  exact ⟨secrets, taggedNonces, aeadKeys, keyNonces, hrun, hepochs,
-    haead, hsame, fun hfresh => haead.nodup hfresh⟩
-
-/-! ## Rolling an epoch forward
-
-Once an epoch is installed, the only thing the engines do to it is protect or
-open records under it — which changes the sequence number and nothing else — or
-replace it by its RFC 8446 §7.2 successor at a KeyUpdate. `Rolled` is that
-relation, and it is what lets a law about the epochs a transition *installs*
-survive the transitions that follow it in the same `feed`. -/
-
 /-- `keys` protects records under traffic secret `secret` per RFC 8446 §7.3.
 The same as `DerivedFrom` except that the record sequence number may already
 have advanced, which is what a `DerivedFrom` epoch becomes after it has
@@ -2029,6 +2096,244 @@ theorem TrafficKeys.DerivedFrom.protectsWith {H : Spec.Hkdf} {keys : TrafficKeys
 
 theorem TrafficKeys.ProtectsWith.secret_eq {H : Spec.Hkdf} {keys : TrafficKeys}
     {secret : ByteArray} (h : keys.ProtectsWith H secret) : keys.secret = secret := h.1
+
+/-- The write path, indexed by the concrete keys installed *during* it.
+A seal advances the active state without adding an epoch. Each installation
+contributes its exact input keys, even when their bytes equal an older epoch's.
+The initially active keys are supplied separately by the source index. -/
+inductive Traced : Option TrafficKeys → Option TrafficKeys → ByteArray → List TrafficKeys → Prop where
+  | refl (a : Option TrafficKeys) : Traced a a .empty []
+  | plain {a : Option TrafficKeys} {wire : ByteArray} (hw : PlainWrite a wire) :
+      Traced a a wire []
+  | of_seal {keys next : TrafficKeys} {contentType : ContentType}
+      {fragment wire : ByteArray} {paddingLength : Nat}
+      (h : «seal» keys contentType fragment paddingLength = .ok (next, wire)) :
+      Traced (some keys) (some next) wire []
+  | install (keys : TrafficKeys) : Traced none (some keys) .empty [keys]
+  | rekey (keys next : TrafficKeys) : Traced (some keys) (some next) .empty [next]
+  | trans {a b c : Option TrafficKeys} {x y : ByteArray} {xs ys : List TrafficKeys}
+      (h1 : Traced a b x xs) (h2 : Traced b c y ys) : Traced a c (x ++ y) (xs ++ ys)
+
+/-- Project both tags from the same sequence of successful seals. The
+continuation accounts for the active epoch and any further installations. -/
+private def ParallelRuns (src dst : Option TrafficKeys) (wire : ByteArray)
+    (epochs : List TrafficKeys) : Prop :=
+  ∃ taggedNonces keyNonces,
+    WriteRun src dst (epochs.map TrafficKeys.secret) taggedNonces wire ∧
+    AeadWriteRun src dst (epochs.map TrafficKeys.key) keyNonces wire ∧
+    keyNonces.map Prod.snd = taggedNonces.map Prod.snd
+
+private theorem Traced.prepend {a b dst : Option TrafficKeys} {wire rest : ByteArray}
+    {installed tail : List TrafficKeys} (h : Traced a b wire installed)
+    (cont : ParallelRuns b dst rest (b.toList ++ tail)) :
+    ParallelRuns a dst (wire ++ rest) (a.toList ++ (installed ++ tail)) := by
+  induction h generalizing rest tail with
+  | refl => rwa [ByteArray.empty_append]
+  | plain hw =>
+    obtain ⟨_, _, hs, hk, eq⟩ := cont
+    exact ⟨_, _, .plain hw hs, .plain hw hk, eq⟩
+  | of_seal h =>
+    obtain ⟨_, _, hs, hk, eq⟩ := cont
+    simp only [Option.toList_some, List.cons_append, List.nil_append, List.map_cons,
+      seal_secret_eq h, seal_key_eq h] at hs hk
+    exact ⟨_, _, .protect (seal_nonce h) h hs, .protect (seal_nonce h) h hk,
+      congrArg (List.cons _) eq⟩
+  | install =>
+    rw [ByteArray.empty_append]
+    obtain ⟨_, _, hs, hk, eq⟩ := cont
+    exact ⟨_, _, .install hs, .install hk, eq⟩
+  | rekey =>
+    rw [ByteArray.empty_append]
+    obtain ⟨_, _, hs, hk, eq⟩ := cont
+    exact ⟨_, _, .rekey hs, .rekey hk, eq⟩
+  | trans _ _ ih1 ih2 =>
+    rw [ByteArray.append_assoc, List.append_assoc]
+    exact ih1 (ih2 cont)
+
+theorem Traced.run {a b : Option TrafficKeys} {wire : ByteArray} {installed : List TrafficKeys}
+    (h : Traced a b wire installed) :
+    let epochs := a.toList ++ installed
+    ∃ taggedNonces keyNonces,
+      WriteRun a b (epochs.map TrafficKeys.secret) taggedNonces wire ∧
+      AeadWriteRun a b (epochs.map TrafficKeys.key) keyNonces wire ∧
+      keyNonces.map Prod.snd = taggedNonces.map Prod.snd := by
+  have done : ParallelRuns b b .empty (b.toList ++ []) := by
+    cases b with
+    | none => exact ⟨_, _, .idle, .idle, rfl⟩
+    | some k => exact ⟨_, _, .done k, .done k, rfl⟩
+  have runs := h.prepend done
+  rw [ByteArray.append_empty, List.append_nil] at runs
+  exact runs
+
+theorem Traced.nonce_nodup {before after : Option TrafficKeys} {wire : ByteArray}
+    {installed : List TrafficKeys} (h : Traced before after wire installed) :
+    ∃ keyNonces,
+      AeadWriteRun before after ((before.toList ++ installed).map TrafficKeys.key) keyNonces wire ∧
+      (((before.toList ++ installed).map TrafficKeys.key).Nodup → keyNonces.Nodup) := by
+  obtain ⟨_, _, _, haead, _⟩ := h.run
+  exact ⟨_, haead, haead.nodup⟩
+
+theorem protects_derive {H : CipherSuite → Spec.Hkdf}
+    (hi : ∀ suite, ImplementsFor suite.hash (H suite)) {suite : CipherSuite}
+    {secret : ByteArray} {keys : TrafficKeys} (hd : deriveTrafficKeys secret suite = .ok keys) :
+    keys.ProtectsWith (H keys.suite) keys.secret := by
+  have h := deriveTrafficKeys_spec (hi suite) hd
+  rw [deriveTrafficKeys_suite hd, h.secret_eq]
+  exact h.protectsWith
+
+theorem protects_update {H : CipherSuite → Spec.Hkdf}
+    (hi : ∀ suite, ImplementsFor suite.hash (H suite)) {keys next : TrafficKeys}
+    (hu : keys.update = .ok next) : next.ProtectsWith (H next.suite) next.secret := by
+  have h := TrafficKeys.update_spec (hi _) hu
+  rw [TrafficKeys.update_suite hu, h.secret_eq]
+  exact h.protectsWith
+
+/-- A concrete trace with §7.3 key and IV derivation at every installation.
+The schedule transformer prepends these same installations to any continuation
+whose active epoch is the one left by this step. -/
+structure SpecExtends (H : CipherSuite → Spec.Hkdf) (o o' : Option Epoch)
+    (before after : Option TrafficKeys) (wire : ByteArray) (installed : List TrafficKeys) : Prop where
+  traced : Traced before after wire installed
+  protects : ∀ k ∈ installed, k.ProtectsWith (H k.suite) k.secret
+  schedule : ∀ tail, EpochsFrom H o' ((after.toList ++ tail).map TrafficKeys.secret) →
+    EpochsFrom H o ((before.toList ++ (installed ++ tail)).map TrafficKeys.secret)
+
+theorem SpecExtends.plain {H : CipherSuite → Spec.Hkdf} {o : Option Epoch}
+    {a : Option TrafficKeys} {wire : ByteArray} (hw : PlainWrite a wire) :
+    SpecExtends H o o a a wire [] :=
+  ⟨.plain hw, by simp, fun _ h => h⟩
+
+theorem SpecExtends.refl {H : CipherSuite → Spec.Hkdf} (o : Option Epoch)
+    (a : Option TrafficKeys) : SpecExtends H o o a a .empty [] :=
+  ⟨.refl a, by simp, fun _ h => h⟩
+
+theorem SpecExtends.trans {H : CipherSuite → Spec.Hkdf} {o₁ o₂ o₃ : Option Epoch}
+    {a b c : Option TrafficKeys} {x y : ByteArray} {xs ys : List TrafficKeys}
+    (h1 : SpecExtends H o₁ o₂ a b x xs) (h2 : SpecExtends H o₂ o₃ b c y ys) :
+    SpecExtends H o₁ o₃ a c (x ++ y) (xs ++ ys) := by
+  refine ⟨h1.traced.trans h2.traced, ?_, ?_⟩
+  · intro k hk
+    exact (List.mem_append.mp hk).elim (h1.protects k) (h2.protects k)
+  · intro tail h
+    rw [List.append_assoc xs]
+    exact h1.schedule _ (h2.schedule _ h)
+
+theorem SpecExtends.of_seal {H : CipherSuite → Spec.Hkdf} {o : Option Epoch}
+    {keys next : TrafficKeys} {contentType : ContentType}
+    {fragment wire : ByteArray} {paddingLength : Nat}
+    (h : «seal» keys contentType fragment paddingLength = .ok (next, wire)) :
+    SpecExtends H o o (some keys) (some next) wire [] := by
+  refine ⟨.of_seal h, by simp, fun tail hs => ?_⟩
+  rw [seal_keys h] at hs
+  exact hs
+
+theorem SpecExtends.install {H : CipherSuite → Spec.Hkdf} {o' : Option Epoch}
+    {keys : TrafficKeys} (hp : keys.ProtectsWith (H keys.suite) keys.secret) :
+    SpecExtends H none o' none (some keys) .empty [keys] :=
+  ⟨.install keys, by simpa using hp, fun _ h => h.mono (fun _ _ => trivial)⟩
+
+theorem SpecExtends.rekey {H : CipherSuite → Spec.Hkdf} {e e' : Epoch}
+    {keys next : TrafficKeys} (hsecret : keys.secret = e.secret H)
+    (hvalid : e.Valid) (hlt : e.Lt e') (hp : next.ProtectsWith (H next.suite) next.secret) :
+    SpecExtends H (some e) (some e') (some keys) (some next) .empty [next] := by
+  refine ⟨.rekey keys next, by simpa using hp, ?_⟩
+  intro tail hl
+  obtain ⟨epochs, hmap, hchain, hmem⟩ := hl
+  refine ⟨e :: epochs, ?_, ?_, ?_⟩
+  · exact (congrArg (List.cons · _) hsecret).trans (congrArg (List.cons _) hmap)
+  · exact List.pairwise_cons.mpr
+      ⟨fun x hx => Epoch.lt_of_lt_of_le hlt (hmem x hx).2, hchain⟩
+  · intro x hx
+    cases hx with
+    | head => exact ⟨hvalid, Epoch.Le.refl e⟩
+    | tail _ hx =>
+        exact ⟨(hmem x hx).1, .inr (Epoch.lt_of_lt_of_le hlt (hmem x hx).2)⟩
+
+/-- Seals and plaintext emissions preserve the active epoch and contribute
+no new entries to the installation list. -/
+structure WithinEpoch (H : CipherSuite → Spec.Hkdf) (before after : Option TrafficKeys)
+    (wire : ByteArray) : Prop where
+  traced : Traced before after wire []
+  apply : ∀ {o}, EpochOf H o before → EpochOf H o after ∧ SpecExtends H o o before after wire []
+
+theorem WithinEpoch.plain {H : CipherSuite → Spec.Hkdf}
+    {a : Option TrafficKeys} {wire : ByteArray} (hw : PlainWrite a wire) :
+    WithinEpoch H a a wire :=
+  ⟨.plain hw, fun ho => ⟨ho, .plain hw⟩⟩
+
+theorem WithinEpoch.refl {H : CipherSuite → Spec.Hkdf} (a : Option TrafficKeys) :
+    WithinEpoch H a a .empty := ⟨.refl _, fun ho => ⟨ho, .refl _ _⟩⟩
+
+theorem WithinEpoch.trans {H : CipherSuite → Spec.Hkdf} {a b c : Option TrafficKeys}
+    {x y : ByteArray} (h1 : WithinEpoch H a b x) (h2 : WithinEpoch H b c y) :
+    WithinEpoch H a c (x ++ y) := by
+  refine ⟨h1.traced.trans h2.traced, fun ho => ?_⟩
+  obtain ⟨hb, hx⟩ := h1.apply ho
+  obtain ⟨hc, hy⟩ := h2.apply hb
+  exact ⟨hc, hx.trans hy⟩
+
+theorem WithinEpoch.of_seal {H : CipherSuite → Spec.Hkdf} {keys next : TrafficKeys}
+    {contentType : ContentType} {fragment wire : ByteArray} {paddingLength : Nat}
+    (h : «seal» keys contentType fragment paddingLength = .ok (next, wire)) :
+    WithinEpoch H (some keys) (some next) wire := by
+  refine ⟨.of_seal h, fun ho => ?_⟩
+  obtain ⟨e, rfl, hsec, hsuite⟩ := EpochOf.some_inv ho
+  exact ⟨EpochOf.intro (by rw [seal_secret_eq h]; exact hsec)
+    (by rw [seal_keys h]; exact hsuite), .of_seal h⟩
+
+theorem SpecExtends.epochs {H : CipherSuite → Spec.Hkdf} {o o' : Option Epoch}
+    {before after : Option TrafficKeys} {wire : ByteArray} {installed : List TrafficKeys}
+    (h : SpecExtends H o o' before after wire installed) (hafter : EpochOf H o' after)
+    (hvalid : ∀ e, o' = some e → e.Valid) :
+    EpochsFrom H o ((before.toList ++ installed).map TrafficKeys.secret) := by
+  have last : EpochsFrom H o' ((after.toList ++ []).map TrafficKeys.secret) := by
+    cases after with
+    | none =>
+      exact ⟨[], rfl, .nil, by simp⟩
+    | some k =>
+      obtain ⟨e, rfl, hk, _⟩ := EpochOf.some_inv hafter
+      exact ⟨[e], by simp [hk], List.pairwise_singleton _ _,
+        by simpa [Epoch.LeOpt] using And.intro (hvalid e rfl) (Epoch.Le.refl e)⟩
+  simpa only [List.append_nil] using h.schedule [] last
+
+theorem SpecExtends.run {H : CipherSuite → Spec.Hkdf} {o o' : Option Epoch}
+    {before after : Option TrafficKeys} {wire : ByteArray} {installed : List TrafficKeys}
+    (h : SpecExtends H o o' before after wire installed) (hafter : EpochOf H o' after)
+    (hvalid : ∀ e, o' = some e → e.Valid) :
+    let secrets := (before.toList ++ installed).map TrafficKeys.secret
+    ∃ nonces, WriteRun before after secrets nonces wire ∧ EpochsFrom H o secrets := by
+  obtain ⟨nonces, _, hs, _⟩ := h.traced.run
+  exact ⟨nonces, hs, h.epochs hafter hvalid⟩
+
+/-- Both projections are fixed by the same concrete installations. An active
+source epoch needs its own §7.3 evidence. From a fresh connection this premise
+is empty, and each installation supplies its own evidence. -/
+theorem SpecExtends.finite_nonce_trace {H : CipherSuite → Spec.Hkdf}
+    {o o' : Option Epoch} {before after : Option TrafficKeys}
+    {wire : ByteArray} {installed : List TrafficKeys}
+    (h : SpecExtends H o o' before after wire installed) (hafter : EpochOf H o' after)
+    (hvalid : ∀ e, o' = some e → e.Valid)
+    (hbefore : ∀ k ∈ before.toList, k.ProtectsWith (H k.suite) k.secret) :
+    let epochs := before.toList ++ installed
+    ∃ taggedNonces keyNonces,
+      EpochsFrom H o (epochs.map TrafficKeys.secret) ∧
+      (∀ k ∈ epochs, k.ProtectsWith (H k.suite) k.secret) ∧
+      WriteRun before after (epochs.map TrafficKeys.secret) taggedNonces wire ∧
+      AeadWriteRun before after (epochs.map TrafficKeys.key) keyNonces wire ∧
+      keyNonces.map Prod.snd = taggedNonces.map Prod.snd ∧
+      ((epochs.map TrafficKeys.key).Nodup → keyNonces.Nodup) := by
+  obtain ⟨_, _, hs, hk, same⟩ := h.traced.run
+  exact ⟨_, _, h.epochs hafter hvalid,
+    fun k hk => (List.mem_append.mp hk).elim (hbefore k) (h.protects k),
+    hs, hk, same, hk.nodup⟩
+
+/-! ## Rolling an epoch forward
+
+Once an epoch is installed, the only thing the engines do to it is protect or
+open records under it — which changes the sequence number and nothing else — or
+replace it by its RFC 8446 §7.2 successor at a KeyUpdate. `Rolled` is that
+relation, and it is what lets a law about the epochs a transition *installs*
+survive the transitions that follow it in the same `feed`. -/
 
 /-- **`open` advances the sequence number exactly once** and preserves the
 secret, key and IV — the read-side mirror of `seal_keys`. -/

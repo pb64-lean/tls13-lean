@@ -3,7 +3,7 @@
 [![CI](https://github.com/pb64-lean/tls13-lean/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/pb64-lean/tls13-lean/actions/workflows/ci.yml)
 [![Assurance](https://github.com/pb64-lean/tls13-lean/actions/workflows/assurance.yml/badge.svg?branch=main)](https://github.com/pb64-lean/tls13-lean/actions/workflows/assurance.yml)
 
-A sans-I/O **TLS 1.3 (RFC 9846)** implementation in **Lean 4** — record layer, handshake codecs, client and server state machines, key schedule, and X.509/PKIX validation — backed by **self-contained C/ASM primitives** and **373 kernel-checked theorems** enforced by three exact Bazel assurance targets (`bazel test //...`).
+A sans-I/O **TLS 1.3 (RFC 9846)** implementation in **Lean 4** — record layer, handshake codecs, client and server state machines, key schedule, and X.509/PKIX validation — backed by **self-contained C/ASM primitives** and **393 kernel-checked theorems** enforced by three exact Bazel assurance targets (`bazel test //...`).
 
 > **Own the protocol logic, borrow the primitives.** All TLS state transitions, wire codecs, key-schedule derivations, padding/PSS/DER validation, and X.509 path verification are pure Lean. The `HaclStar` FFI package isolates native code and uses only caller-supplied entropy.
 
@@ -134,7 +134,7 @@ Two distinct layers are machine-checked, and their boundary is enforced mechanic
 1. **Lean protocol & X.509 laws (checked by Lean's kernel in this repo):** Proofs are stated directly over the executable definitions — not a separate abstract model — covering:
    - **Key schedule:** `TLS13.KeySchedule.Spec` encodes RFC 8446 §7.1's derivation tree as data; `Refinement` proves the executable SHA-256 and SHA-384 schedules compute that exact tree for any abstract HKDF, plus byte-exact `HkdfLabel` encoding (`hkdfLabel_bytes`), linked directly into both engines.
    - **DER & X.509:** Strict DER single-TLV framing canonicity (`Reader.readTLV_canonical`, `decode_canonical`), exact-slice retention (`Certificate.decode_tbs_encoded`), issuer verification over retained TBS bytes (`Chain.checkIssuer_verifies`), RFC 9846 leaf KeyUsage policy, RSA-PSS guards, and `PeerTrust` / `PeerPolicies` / `PeerURI` / `PeerIP` invariants.
-   - **Record & Handshake codecs:** Byte conservation, fragmentation independence, `open`/`seal` inversion parametric over the AEAD, non-wrapping sequence progression, ClientHello canonicity (`parseClientHello_canonical`), HelloRetryRequest retry equality (`checkRetryClientHello_body_eq`), and finite write-trace `(key, nonce)` distinctness (`run_nonce_nodup`, `run_nonce_trace_spec` with explicit finite-run `aeadKeys.Nodup`).
+   - **Record & Handshake codecs:** Byte conservation, fragmentation independence, `open`/`seal` inversion parametric over the AEAD, non-wrapping sequence progression, ClientHello canonicity (`parseClientHello_canonical`), HelloRetryRequest retry equality (`checkRetryClientHello_body_eq`), and finite write-trace `(key, nonce)` distinctness. `run_nonce_nodup` requires distinct AEAD keys in the deterministic `runWriteEpochs` list. `run_nonce_trace_spec` also ties each key and IV to its scheduled traffic secret. The server’s `feedWithFailure_write_error` accounts for the full output retained on failure, including a terminal signing or ticket flight.
    - **State machines & Authentication:** Phase-indexed `State.WellFormed` invariants, `Finished`-gated transition to `connected`, plaintext delivery only while `connected`, orderly half-close / KeyUpdate laws, session-ticket & client-certificate laws, and conditional peer-authentication / application-origin theorems in `//Tls:authentication` (see [AUTHENTICATION.md](AUTHENTICATION.md)).
 2. **Native C/ASM primitives (external verification + empirical KATs):** The build relies on upstream F\*/Vale, Coq, and CBMC proofs within the scopes described above. NIST, RFC, OpenSSL, and Go test vectors exercise the primitives through the `HaclStar/shim/*.c` adapters. **If a theorem and a known-answer test ever disagree, the test wins and the specification is wrong.**
 
@@ -146,7 +146,7 @@ Two distinct layers are machine-checked, and their boundary is enforced mechanic
 | --- | ---: | ---: | ---: | --- |
 | `//HaclStar:haclstar_assurance` | 33 | 33 | 32 | Pins every FFI symbol, `HaclStar.Model.native_corresponds`, input/output guard theorems, and exact native target inventory |
 | `//TLS13:tls13_assurance` | 63 | 0 | 0 | Key schedule & exporter refinement, DER canonicity, X.509 chain/hostname/RSA/P-224, `PeerPolicies`, `PeerURI`, `PeerIP` |
-| `//Tls:tls_assurance` | 277 | 0 | 0 | Record layer, cipher suites, signing, KEX/hybrid, session tickets, client certs, `PeerTrust`, state machines, exporter, authentication |
+| `//Tls:tls_assurance` | 297 | 0 | 0 | Record layer, cipher suites, signing, KEX/hybrid, session tickets, client certs, `PeerTrust`, state machines, exporter, authentication |
 
 Every audited constant closes over **at most** the three standard Lean axioms (`propext`, `Classical.choice`, `Quot.sound`) — no `sorryAx`, no `native_decide`, no `bv_decide`/LRAT axioms, and **zero production `@[extern]` declarations outside `HaclStar`**.
 

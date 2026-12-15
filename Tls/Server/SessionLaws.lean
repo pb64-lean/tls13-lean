@@ -211,23 +211,38 @@ theorem issueTicketFlight_source {state : State} {hello : Handshake.ClientHello}
         · cases issued
     · cases issued; exact .inl ⟨rfl, rfl⟩
 
-theorem sealHandshakeFlight_within {H : CipherSuite → TLS13.KeySchedule.Spec.Hkdf}
+/-- Each step contributes exactly its own record to the accumulator, for both
+the executable write trace and the epoch refinement. -/
+private theorem sealHandshakeFlight_suffix
     {keys next : Record.TrafficKeys} {flight : ByteArray} {offset : Nat} {wire result : ByteArray}
     (sealed : TicketFlightSealed keys next flight offset wire result) :
-    Record.WithinEpoch H (some keys) (some next) := by
+    ∃ emitted, result = wire ++ emitted ∧
+      Record.Extends (some keys) (some next) emitted ∧
+      ∀ H, Record.WithinEpoch H (some keys) (some next) emitted := by
   unfold TicketFlightSealed sealHandshakeFlight at sealed
   split at sealed
-  · cases sealed; exact Record.WithinEpoch.refl _
+  · cases sealed
+    exact ⟨.empty, ByteArray.append_empty.symm, .refl _, fun _ => .refl _⟩
   · simp only [] at sealed
     split at sealed
     · cases sealed
     · rename_i nextKeys record protectedCall
-      exact Record.WithinEpoch.trans
-        (Record.WithinEpoch.of_seal (record_ok protectedCall)) (sealHandshakeFlight_within sealed)
+      obtain ⟨rest, bytes, writes, epochs⟩ := sealHandshakeFlight_suffix sealed
+      have step := record_ok protectedCall
+      exact ⟨record ++ rest, bytes.trans ByteArray.append_assoc,
+        .trans (.of_seal step) writes, fun H => .trans (.of_seal step) (epochs H)⟩
   termination_by flight.size - offset
   decreasing_by
     have : 0 < Record.maxPlaintextLength := by decide
     omega
+
+theorem sealHandshakeFlight_within {H : CipherSuite → TLS13.KeySchedule.Spec.Hkdf}
+    {keys next : Record.TrafficKeys} {flight : ByteArray} {offset : Nat} {wire : ByteArray}
+    (sealed : TicketFlightSealed keys next flight offset .empty wire) :
+    Record.WithinEpoch H (some keys) (some next) wire := by
+  obtain ⟨emitted, rfl, _, epochs⟩ := sealHandshakeFlight_suffix sealed
+  rw [ByteArray.empty_append]
+  exact epochs H
 
 theorem sealHandshakeFlight_fields {keys next : Record.TrafficKeys} {flight : ByteArray}
     {offset : Nat} {wire result : ByteArray}
@@ -253,8 +268,8 @@ theorem issueTicketFlight_within {H : CipherSuite → TLS13.KeySchedule.Spec.Hkd
     {state : State} {hello : Handshake.ClientHello} {master transcript expectedFinished : ByteArray}
     {keys next : Record.TrafficKeys} {wire : ByteArray}
     (issued : issueTicketFlight state hello master transcript expectedFinished keys = .ok (next, wire)) :
-    Record.WithinEpoch H (some keys) (some next) := by
-  rcases issueTicketFlight_source issued with ⟨rfl, _⟩ | ⟨_, _, _, _, _, _, _, _, sealed⟩
+    Record.WithinEpoch H (some keys) (some next) wire := by
+  rcases issueTicketFlight_source issued with ⟨rfl, rfl⟩ | ⟨_, _, _, _, _, _, _, _, sealed⟩
   · exact Record.WithinEpoch.refl _
   · exact sealHandshakeFlight_within sealed
 
@@ -318,8 +333,8 @@ theorem finishRequestedTicket_frame {state next : State} {wire : ByteArray}
 theorem finishRequestedTicket_within {H : CipherSuite → TLS13.KeySchedule.Spec.Hkdf}
     {state next : State} {wire : ByteArray}
     (issued : finishRequestedTicket state = .ok (next, wire)) :
-    Record.WithinEpoch H state.writeKeys? next.writeKeys? := by
-  rcases finishRequestedTicket_source issued with ⟨rfl, _⟩ | ⟨_, _, _, _, _, _, present, sealed, rfl⟩
+    Record.WithinEpoch H state.writeKeys? next.writeKeys? wire := by
+  rcases finishRequestedTicket_source issued with ⟨rfl, rfl⟩ | ⟨_, _, _, _, _, _, present, sealed, rfl⟩
   · exact Record.WithinEpoch.refl _
   · simp only [present]
     exact issueTicketFlight_within sealed

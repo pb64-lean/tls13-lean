@@ -243,6 +243,8 @@ lean_assurance_test(
         "Tls.Authentication.Session.server_origin",
         "Tls.Record.SealOrigins.application_source",
         "Tls.Server.Authentication.start_run_deliveries",
+        "Tls.Server.Authentication.start_run_deliveries_exact",
+        "Tls.Server.Authentication.RunDeliveries.unique",
         "Tls.Server.Authentication.Delivery.application_read_keys",
         "Tls.Authentication.Peers.client_policy_identity",
         "Tls.Authentication.Peers.client_run_peer_origin",
@@ -276,6 +278,10 @@ lean_assurance_test(
         "Tls.Authentication.Session.application_seal_origin",
         "Tls.Authentication.Session.client_run_authenticated",
         "Tls.Authentication.Session.server_run_authenticated",
+        "Tls.Authentication.Session.clientSecurity_nonempty",
+        "Tls.Authentication.Session.serverSecurity_nonempty",
+        "Tls.Authentication.Session.client_run_authenticated_shared",
+        "Tls.Authentication.Session.server_run_authenticated_shared",
         "Tls.Authentication.client_constantTimeEq_iff",
         "Tls.Authentication.server_constantTimeEq_iff",
         "Tls.Authentication.Role.signedContent_parts",
@@ -285,6 +291,8 @@ lean_assurance_test(
         "Tls.Record.open_has_encryption_origin",
         "Tls.Client.start_run_peer_authentication",
         "Tls.Client.start_run_deliveries",
+        "Tls.Client.start_run_deliveries_exact",
+        "Tls.Client.RunDeliveries.unique",
         "Tls.Client.Delivery.application_read_keys",
         "Tls.Client.PeerAuthentication.decoded_leaf",
         "Tls.Client.PeerAuthentication.finished_verified",
@@ -292,22 +300,31 @@ lean_assurance_test(
         "Tls.Authentication.Signing.ClientCall.authentication",
         "Tls.Authentication.record_has_peer_origin",
         "Tls.Authentication.client_run_authenticated_delivery",
-        # Finite executable write traces. WriteRun retains the key-schedule's
-        # traffic-secret bookkeeping; AeadWriteRun records the cryptographically
-        # relevant concrete `(AEAD key, nonce)` pairs. The latter's explicit
-        # sufficient condition is finite-run AEAD-key distinctness.
+        # Both finite write traces account for the emitted bytes. Decoding the
+        # stream counts one AEAD key and nonce pair per ciphertext record.
+        # Only installations in the deterministic replay count toward freshness.
         "Tls.Record.WriteRun.nodup",
         "Tls.Record.AeadWriteRun.nodup",
+        "Tls.Record.encodePlaintext_compatCCS",
+        "Tls.Record.WriteRun.toAeadWriteRun",
+        "Tls.Record.AeadWriteRun.protected_nonempty_of_wire",
+        "Tls.Record.AeadWriteRun.protected_count",
+        "Tls.Record.Extends.seal_mem_nonces",
+        "Tls.Client.sealApplication_nonce_nonempty",
+        "Tls.Server.sealApplication_nonce_nonempty",
+        "Tls.Client.runWriteEpochs_no_feed",
+        "Tls.Client.feedWriteEpochs_eq",
         "Tls.Client.run_nonce_nodup",
         "Tls.Client.feed_nonce_nodup",
+        "Tls.Server.runWriteEpochs_no_feed",
+        "Tls.Server.feedWriteEpochs_eq",
         "Tls.Server.run_nonce_nodup",
         "Tls.Server.feed_nonce_nodup",
         "Tls.Record.nonceOf_inj",
         # Finite write traces refined by the RFC 8446 key schedule. The engines
         # prove which strictly increasing derivation histories they traverse
-        # and connect that bookkeeping to the actual AEAD trace. Concrete
-        # AEAD-key distinctness remains the explicit sufficient finite-run
-        # condition for key--nonce pair distinctness.
+        # and bind each concrete key and IV to the same scheduled secret.
+        # Collision freedom is conditional on the actual finite list of keys.
         "Tls.Record.SpecExtends.finite_nonce_trace",
         "Tls.Client.run_epochs",
         "Tls.Client.run_nonce_trace_spec",
@@ -399,6 +416,7 @@ lean_assurance_test(
         "Tls.Server.State.WellFormed.noReadKeys",
         "Tls.Server.State.WellFormed.noWriteKeys",
         "Tls.Server.closeNotify_connected",
+        "Tls.Server.feedWithFailure_write_error",
         "Tls.Server.feedWithFailure_peerClosed_ignored",
         "Tls.Server.run_wellFormed",
     ],

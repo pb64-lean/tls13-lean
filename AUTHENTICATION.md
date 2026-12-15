@@ -5,8 +5,11 @@ authentication and application-data origin for the executable client and server.
 Import `Tls.Authentication.Session` for the composed contracts. Shipping clients
 and servers need only `//Tls:tls`.
 
-The complete-run entry points are `Session.client_run_authenticated`,
-`Session.server_run_authenticated`, and `Session.server_run_classified`.
+For a single signature registry covering the whole run, use
+`Session.client_run_authenticated_shared` or
+`Session.server_run_authenticated_shared`. The per-delivery contracts are
+`Session.client_run_authenticated` and `Session.server_run_authenticated`.
+`Session.server_run_classified` also covers optional and disabled client authentication.
 
 ## Executable evidence
 
@@ -15,6 +18,12 @@ plaintext concatenation is the API output. Inputs may contain arbitrary bytes
 and arbitrary record or handshake fragmentation. Each delivery retains the
 actual successful record opening, handshake source, and receiving-key generation.
 The histories preserve authentication across KeyUpdate and directional closure.
+
+Both shared contracts require `RunDeliveries`. It matches each event’s pre-open
+state and ciphertext to a replay of the run in record order. An application
+record with an empty fragment still contributes one event. In both roles,
+`start_run_deliveries_exact` constructs the history and `RunDeliveries.unique`
+proves that two histories of the same execution must be equal.
 
 Client evidence uses `Config.peerAuth`: the selected certificate path ends at a
 configured trust anchor; its certificates satisfy time, critical-extension,

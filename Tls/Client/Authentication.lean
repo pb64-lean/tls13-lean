@@ -1019,19 +1019,71 @@ theorem deliveryBytes_append {config : Config} (first second : List (Delivery co
       simp only [List.cons_append, deliveryBytes, List.foldr_cons] at *
       rw [ih, ByteArray.append_assoc]
 
+/-- The exact pre-open state and ciphertext determine all the data in a delivery. -/
+def Delivery.source {config : Config} (event : Delivery config) : State × Record.RawRecord :=
+  (event.before, event.record)
+
+private theorem Delivery.source_injective {config : Config} (x y : Delivery config)
+    (same : x.source = y.source) : x = y := by
+  rcases x with ⟨before, keys, next, record, plaintext, _, _, _, _, selected, opened, _⟩
+  rcases y with ⟨before', keys', next', record', plaintext', _, _, _, _, selected', opened', _⟩
+  obtain ⟨rfl, rfl⟩ := Prod.mk.inj same
+  cases Option.some.inj (selected.symm.trans selected')
+  cases Except.ok.inj (opened.symm.trans opened')
+  rfl
+
+/-- Called only after a successful record step. Classify by inner content type,
+so even an application record with an empty fragment contributes one entry. -/
+private def recordDeliverySources (state : State) (record : Record.RawRecord) :
+    List (State × Record.RawRecord) :=
+  match record.contentType with
+  | .applicationData =>
+    if state.peerClosed then [] else
+    match state.readKeys? with
+    | some keys =>
+      match Record.«open» keys record with
+      | .ok (_, plaintext) =>
+        match plaintext.contentType with
+        | .applicationData => if state.phase == .connected then [(state, record)] else []
+        | _ => []
+      | .error _ => []
+    | none => []
+  | _ => []
+
+/-- Project the pre-open state and ciphertext of each delivered application
+record from the same execution used to collect write epochs. -/
+def runDeliverySources (state : State) (ops : List Op) : List (State × Record.RawRecord) :=
+  replayRun (fun s r _ => recordDeliverySources s r) state ops
+
+/-- The delivery list must match the execution record for record, including
+order and multiplicity. Proofs attached to a delivery cannot affect its identity. -/
+def RunDeliveries {config : Config} {initial : Output} (_started : start config = .ok initial)
+    (ops : List Op) (events : List (Delivery config)) : Prop :=
+  (∃ out, run initial.state ops = .ok out) ∧
+  events.map Delivery.source = runDeliverySources initial.state ops
+
+theorem RunDeliveries.unique {config : Config} {initial : Output} {started : start config = .ok initial}
+    {ops : List Op} {xs ys : List (Delivery config)}
+    (hx : RunDeliveries started ops xs) (hy : RunDeliveries started ops ys) : xs = ys :=
+  (List.map_inj_right Delivery.source_injective).mp (hx.2.trans hy.2.symm)
+
 private theorem processProtectedRecord_deliveries {config : Config}
     {state next : State} {record : Record.RawRecord} {plain wire : ByteArray}
     (h : processProtectedRecord state record = .ok (next, plain, wire))
+    (outer : record.contentType = .applicationData)
     (history : AuthenticationHistory config state) :
-    ∃ events : List (Delivery config), plain = deliveryBytes events := by
+    ∃ events : List (Delivery config), events.map Delivery.source = recordDeliverySources state record ∧
+      plain = deliveryBytes events := by
   unfold processProtectedRecord at h
   simp only [pure_bind] at h
   obtain ⟨keys, hk, h⟩ := except_bind_ok_inv h
   obtain ⟨⟨nextKeys, plaintext⟩, ho, h⟩ := except_bind_ok_inv h
+  simp only [] at h
+  simp only [recordDeliverySources, outer, requireReadKeys_ok hk, liftRecord_ok ho]
   split at h
   · rename_i connected
     split at h
-    · cases h; exact ⟨[], rfl⟩
+    · cases h; exact ⟨[], by simp [*], rfl⟩
     · rename_i available
       split at h
       · rename_i application
@@ -1050,38 +1102,39 @@ private theorem processProtectedRecord_deliveries {config : Config}
           selectedKeys := requireReadKeys_ok hk
           opened := liftRecord_ok ho
           application := application }
-        exact ⟨[event], (ByteArray.append_empty).symm⟩
+        exact ⟨[event], by simp [event, Delivery.source, available, application, connected], ByteArray.append_empty.symm⟩
       · obtain ⟨_, h⟩ := if_throw_ok h
         obtain ⟨⟨_, _⟩, _, h⟩ := except_bind_ok_inv h
-        cases h; exact ⟨[], rfl⟩
+        cases h; exact ⟨[], by simp [*], rfl⟩
       · obtain ⟨_, h⟩ := unless_ok h
         obtain ⟨⟨_, _⟩, _, h⟩ := except_bind_ok_inv h
-        cases h; exact ⟨[], rfl⟩
+        cases h; exact ⟨[], by simp [*], rfl⟩
       · cases h
   · split at h
     · obtain ⟨_, h⟩ := if_throw_ok h
       obtain ⟨⟨_, _⟩, _, h⟩ := except_bind_ok_inv h
-      cases h; exact ⟨[], rfl⟩
+      cases h; exact ⟨[], by simp [*], rfl⟩
     · obtain ⟨_, h⟩ := unless_ok h
       obtain ⟨⟨_, _⟩, _, h⟩ := except_bind_ok_inv h
-      cases h; exact ⟨[], rfl⟩
+      cases h; exact ⟨[], by simp [*], rfl⟩
     · cases h
 
 private theorem processRecord_deliveries {config : Config}
     {state next : State} {record : Record.RawRecord} {plain wire : ByteArray}
     (h : processRecord state record = .ok (next, plain, wire))
     (history : AuthenticationHistory config state) :
-    ∃ events : List (Delivery config), plain = deliveryBytes events := by
+    ∃ events : List (Delivery config), events.map Delivery.source = recordDeliverySources state record ∧
+      plain = deliveryBytes events := by
   unfold processRecord at h
   simp only [pure_bind] at h
   split at h <;> split at h <;>
     first
-      | (obtain ⟨_, h⟩ := unless_ok h; cases h; exact ⟨[], rfl⟩)
-      | (obtain ⟨_, _, h⟩ := except_bind_ok_inv h; cases h; exact ⟨[], rfl⟩)
+      | (obtain ⟨_, h⟩ := unless_ok h; cases h; exact ⟨[], by simp [recordDeliverySources, *], rfl⟩)
+      | (obtain ⟨_, _, h⟩ := except_bind_ok_inv h; cases h; exact ⟨[], by simp [recordDeliverySources, *], rfl⟩)
       | (obtain ⟨_, h⟩ := unless_ok h
          obtain ⟨⟨_, _⟩, _, h⟩ := except_bind_ok_inv h
-         cases h; exact ⟨[], rfl⟩)
-      | exact processProtectedRecord_deliveries h history
+         cases h; exact ⟨[], by simp [recordDeliverySources, *], rfl⟩)
+      | exact processProtectedRecord_deliveries h (by assumption) history
       | cases h
 
 private theorem processRecords_deliveries {config : Config}
@@ -1089,61 +1142,116 @@ private theorem processRecords_deliveries {config : Config}
     ∀ {state : State} {plain wire : ByteArray} {out : Output},
       processRecords state records plain wire = .ok out →
       AuthenticationHistory config state →
-      ∃ events : List (Delivery config), out.plaintext = plain ++ deliveryBytes events := by
+      ∃ events : List (Delivery config),
+        events.map Delivery.source = replayRecords (fun s r _ => recordDeliverySources s r) state records ∧
+        out.plaintext = plain ++ deliveryBytes events := by
   induction records with
   | nil =>
       intro state plain wire out h history
-      cases h; exact ⟨[], ByteArray.append_empty.symm⟩
+      cases h; exact ⟨[], rfl, ByteArray.append_empty.symm⟩
   | cons record rest ih =>
     intro state plain wire out h history
     unfold processRecords at h
     split at h
-    · cases h; exact ⟨[], ByteArray.append_empty.symm⟩
-    · split at h
+    · rename_i closed
+      cases h; exact ⟨[], by simp [replayRecords, closed], ByteArray.append_empty.symm⟩
+    · rename_i available
+      split at h
       · cases h
       · rename_i next cleartext outbound hp
-        obtain ⟨first, hf⟩ := processRecord_deliveries hp history
-        obtain ⟨more, hm⟩ := ih h (processRecord_authentication hp history)
-        refine ⟨first ++ more, ?_⟩
-        rw [hm, hf, deliveryBytes_append, ByteArray.append_assoc]
+        obtain ⟨first, hfirst, hf⟩ := processRecord_deliveries hp history
+        obtain ⟨more, hmore, hm⟩ := ih h (processRecord_authentication hp history)
+        refine ⟨first ++ more, ?_, ?_⟩
+        · simp only [replayRecords, ite_eq_right available, hp, List.map_append, hfirst, hmore]
+        · rw [hm, hf, deliveryBytes_append, ByteArray.append_assoc]
+
+private theorem feedWithFailure_deliveries_exact {config : Config}
+    {state : State} {chunk : ByteArray} {out : Output}
+    (h : feedWithFailure state chunk = .ok out)
+    (history : AuthenticationHistory config state) :
+    ∃ events : List (Delivery config),
+      events.map Delivery.source = replayFeed (fun s r _ => recordDeliverySources s r) state chunk ∧
+      out.plaintext = deliveryBytes events := by
+  unfold feedWithFailure at h
+  split at h
+  · rename_i closed
+    cases h
+    exact ⟨[], by simp [replayFeed, closed], rfl⟩
+  · rename_i available
+    split at h
+    rename_i decoder records trailing decoded
+    split at h
+    · cases h
+    · rename_i result processed
+      have same : result = out := by
+        split at h
+        · exact Except.ok.inj h
+        · split at h
+          · exact Except.ok.inj h
+          · cases h
+      subst result
+      obtain ⟨events, sources, bytes⟩ := processRecords_deliveries processed
+        (.administrative history rfl rfl)
+      exact ⟨events, by simpa only [replayFeed, ite_eq_right available, decoded] using sources,
+        by simpa using bytes⟩
 
 theorem feedWithFailure_deliveries {config : Config}
     {state : State} {chunk : ByteArray} {out : Output}
     (h : feedWithFailure state chunk = .ok out)
     (history : AuthenticationHistory config state) :
     ∃ events : List (Delivery config), out.plaintext = deliveryBytes events := by
-  obtain ⟨_, _, hp⟩ := feedWithFailure_ok h
-  obtain ⟨events, result⟩ := processRecords_deliveries hp (.administrative history rfl rfl)
-  exact ⟨events, by simpa using result⟩
+  obtain ⟨events, _, bytes⟩ := feedWithFailure_deliveries_exact h history
+  exact ⟨events, bytes⟩
+
+private theorem feed_deliveries_exact {config : Config}
+    {state : State} {chunk : ByteArray} {out : Output}
+    (h : feed state chunk = .ok out)
+    (history : AuthenticationHistory config state) :
+    ∃ events : List (Delivery config),
+      events.map Delivery.source = replayFeed (fun s r _ => recordDeliverySources s r) state chunk ∧
+      out.plaintext = deliveryBytes events := by
+  unfold feed at h
+  split at h
+  · rename_i output hf
+    cases h
+    exact feedWithFailure_deliveries_exact hf history
+  · cases h
 
 theorem feed_deliveries {config : Config}
     {state : State} {chunk : ByteArray} {out : Output}
     (h : feed state chunk = .ok out)
     (history : AuthenticationHistory config state) :
     ∃ events : List (Delivery config), out.plaintext = deliveryBytes events := by
-  unfold feed at h
-  split at h
-  · rename_i output hf
-    cases h
-    exact feedWithFailure_deliveries hf history
-  · cases h
+  obtain ⟨events, _, bytes⟩ := feed_deliveries_exact h history
+  exact ⟨events, bytes⟩
+
+private theorem step_deliveries_exact {config : Config}
+    {state : State} {op : Op} {out : Output}
+    (h : step state op = .ok out) (history : AuthenticationHistory config state) :
+    ∃ events : List (Delivery config),
+      events.map Delivery.source = replayStep (fun s r _ => recordDeliverySources s r) state op ∧
+      out.plaintext = deliveryBytes events := by
+  cases op with
+  | feed _ => exact feed_deliveries_exact h history
+  | send _ => exact ⟨[], rfl, sealApplication_plaintext h⟩
+  | close => exact ⟨[], rfl, closeNotify_plaintext h⟩
+  | fatalAlert _ => exact ⟨[], rfl, sealFatalAlert_plaintext h⟩
 
 theorem step_deliveries {config : Config}
     {state : State} {op : Op} {out : Output}
     (h : step state op = .ok out) (history : AuthenticationHistory config state) :
     ∃ events : List (Delivery config), out.plaintext = deliveryBytes events := by
-  cases op with
-  | feed _ => exact feed_deliveries h history
-  | send _ => exact ⟨[], sealApplication_plaintext h⟩
-  | close => exact ⟨[], closeNotify_plaintext h⟩
-  | fatalAlert _ => exact ⟨[], sealFatalAlert_plaintext h⟩
+  obtain ⟨events, _, bytes⟩ := step_deliveries_exact h history
+  exact ⟨events, bytes⟩
 
-theorem run_deliveries {config : Config} {ops : List Op} :
+private theorem run_deliveries_exact {config : Config} {ops : List Op} :
     ∀ {state : State} {out : Output}, run state ops = .ok out →
       AuthenticationHistory config state →
-      ∃ events : List (Delivery config), out.plaintext = deliveryBytes events := by
+      ∃ events : List (Delivery config),
+        events.map Delivery.source = runDeliverySources state ops ∧
+        out.plaintext = deliveryBytes events := by
   induction ops with
-  | nil => intro state out h history; cases h; exact ⟨[], rfl⟩
+  | nil => intro state out h history; cases h; exact ⟨[], rfl, rfl⟩
   | cons op rest ih =>
       intro state out h history
       unfold run at h
@@ -1153,10 +1261,29 @@ theorem run_deliveries {config : Config} {ops : List Op} :
         split at h
         · cases h
         · rename_i final hr
-          obtain ⟨events, he⟩ := step_deliveries hs history
-          obtain ⟨more, hm⟩ := ih hr (step_authentication hs history)
+          obtain ⟨events, hfirst, he⟩ := step_deliveries_exact hs history
+          obtain ⟨more, hmore, hm⟩ := ih hr (step_authentication hs history)
           cases h
-          exact ⟨events ++ more, by simp only [deliveryBytes_append, he, hm]⟩
+          exact ⟨events ++ more,
+            by simp only [runDeliverySources, replayRun, hs, List.map_append, hfirst, hmore],
+            by simp only [deliveryBytes_append, he, hm]⟩
+
+theorem run_deliveries {config : Config} {ops : List Op} :
+    ∀ {state : State} {out : Output}, run state ops = .ok out →
+      AuthenticationHistory config state →
+      ∃ events : List (Delivery config), out.plaintext = deliveryBytes events := by
+  intro state out h history
+  obtain ⟨events, _, bytes⟩ := run_deliveries_exact h history
+  exact ⟨events, bytes⟩
+
+/-- Exact execution history and its concatenated plaintext. -/
+theorem start_run_deliveries_exact {config : Config} {initial out : Output}
+    {ops : List Op} (started : start config = .ok initial)
+    (executed : run initial.state ops = .ok out) :
+    ∃ events : List (Delivery config),
+      RunDeliveries started ops events ∧ out.plaintext = deliveryBytes events := by
+  obtain ⟨events, sources, bytes⟩ := run_deliveries_exact executed (.start started)
+  exact ⟨events, ⟨⟨out, executed⟩, sources⟩, bytes⟩
 
 /-- Every delivered byte is the ordered concatenation of successful
 application-record opens in authenticated, still-readable source states. -/
