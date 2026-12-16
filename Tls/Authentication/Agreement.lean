@@ -220,8 +220,8 @@ private theorem signed_flight {config : Client.Config} {view : Client.State}
       simp only [ByteArray.append_assoc] at transcript
       have same := (canonical_prefix_unique framed framedHello transcript).1
       have ty : message.msgType = Handshake.clientHelloType := by
-        replace parsed := Handshake.detailed_of_parseClientHello parsed
-        unfold Handshake.parseClientHelloDetailed at parsed
+        replace parsed := Handshake.wire_of_parseClientHello parsed
+        unfold Handshake.parseClientHelloWire at parsed
         split at parsed
         · exact eq_of_beq (by assumption)
         · cases parsed

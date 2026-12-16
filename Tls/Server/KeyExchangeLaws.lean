@@ -337,6 +337,7 @@ theorem completeResumedClientHello_receiving_key_source {state next : State}
         (applicationTrafficSecret shared transcript "c ap traffic" state.suite (some selection.session.secret))
         state.suite = .ok keys := by
   unfold completeResumedClientHello at completed
+  obtain ⟨_, _, completed⟩ := bind_ok completed
   simp only [pure_bind] at completed
   obtain ⟨_, completed⟩ := guard_ok completed
   obtain ⟨_, completed⟩ := guard_ok completed

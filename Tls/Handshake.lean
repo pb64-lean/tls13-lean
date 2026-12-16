@@ -879,12 +879,14 @@ inductive ServerHandshakeError where
   | malformed (reason : String)
   | protocolVersion (reason : String)
   | illegalParameter (reason : String)
+  | missingRequiredExtension (extType : UInt16)
   | unsupportedExtension (extType : UInt16)
   | unexpectedHandshake (actual : UInt8)
   deriving Repr, BEq
 
 def ServerHandshakeError.render : ServerHandshakeError → String
   | .malformed reason | .protocolVersion reason | .illegalParameter reason => reason
+  | .missingRequiredExtension extType => s!"missing required TLS extension {extType}"
   | .unsupportedExtension extType => s!"unsupported TLS extension {extType}"
   | .unexpectedHandshake actual => s!"unexpected handshake message {actual}"
 
@@ -1440,11 +1442,60 @@ structure CertificateVerify where
   encoded : ByteArray
   deriving Inhabited, BEq
 
+/-- One step of uint16-vector parsing. Explicit well-founded recursion over
+the unconsumed bytes (not a `while` loop) so the list laws below can evaluate
+it. -/
+private def parseUInt16ListLoop (r : Reader) (out : Array UInt16) :
+    Except String (Array UInt16) :=
+  if r.atEnd then
+    .ok out
+  else
+    match h16 : r.readUInt16 with
+    | .error e => .error e
+    | .ok (value, r') =>
+      have hlt : r'.bytes.size - r'.offset < r.bytes.size - r.offset := by
+        obtain ⟨hb, ho, hle⟩ := readUInt16_ok h16
+        rw [hb]
+        omega
+      parseUInt16ListLoop r' (out.push value)
+  termination_by r.bytes.size - r.offset
+  decreasing_by exact hlt
+
+/-- Parse a `uint16` vector body (cipher suites, supported groups, supported
+versions, signature algorithms). Values are not interpreted, so unknown
+(including GREASE) values are kept verbatim and in order. -/
+def parseUInt16List (bytes : ByteArray) : Except String (Array UInt16) :=
+  if bytes.size % 2 != 0 then
+    .error "uint16 list has an odd byte length"
+  else
+    parseUInt16ListLoop { bytes } #[]
+
+/-- RFC 9846 §4.3.3 has one nonempty SignatureSchemeList grammar for
+both extensions in both directions. Keep unknown identifiers in wire order. -/
+private def parseSignatureSchemeList (data : ByteArray) :
+    Except String (Array UInt16) :=
+  match ({ bytes := data } : Reader).readVector16 with
+  | .error e => .error e
+  | .ok (list, sr) =>
+    match sr.requireEnd "SignatureSchemeList" with
+    | .error e => .error e
+    | .ok () =>
+      if list.isEmpty then
+        .error "SignatureSchemeList must not be empty"
+      else
+        parseUInt16List list
+
+private def parseSignatureAlgorithmsCert (extensions : Array Extension) :
+    Except String (Option (Array UInt16)) := do
+  let some ext := findExtension? extensions signatureAlgorithmsCertExtension | return none
+  return some (← parseSignatureSchemeList ext.data)
+
 /-- Initial-handshake CertificateRequest (post-handshake authentication is not
 negotiated). Unknown extensions are ignored, but duplicate extension IDs and
 missing/empty signature_algorithms are rejected by the shared strict codec. -/
 structure CertificateRequest where
   signatureAlgorithms : Array UInt16
+  signatureAlgorithmsCert : Option (Array UInt16) := none
   requiredEKUs : Option (Array TLS13.X509.OID) := none
   requiredKeyUsage : Option TLS13.X509.KeyUsage := none
   deriving Inhabited, BEq
@@ -1507,29 +1558,21 @@ private def decodeCertificateRequestExtensions (msg : Message) : Except String (
   r.requireEnd "CertificateRequest"
   parseExtensions bytes
 
-private def decodeCertificateRequest (extensions : Array Extension) : Except String CertificateRequest := do
-  let some algorithms := findExtension? extensions signatureAlgorithmsExtension
-    | throw "CertificateRequest requires signature_algorithms"
-  let (bytes, r) ← ({ bytes := algorithms.data } : Reader).readVector16
-  r.requireEnd "CertificateRequest signature_algorithms"
-  unless !bytes.isEmpty && bytes.size % 2 == 0 do
-    throw "invalid CertificateRequest signature_algorithms vector"
-  let mut result := #[]
-  for i in [:bytes.size / 2] do
-    result := result.push ((UInt16.ofNat (bytes.get! (2*i)).toNat <<< 8) |||
-      UInt16.ofNat (bytes.get! (2*i+1)).toNat)
-  let request : CertificateRequest := { signatureAlgorithms := result }
-  match findExtension? extensions oidFiltersExtension with
-  | none => pure request
-  | some filters => parseOidFilters filters.data request
-
 def parseCertificateRequestDetailed (msg : Message) : Except ServerHandshakeError CertificateRequest := do
   let extensions ← (decodeCertificateRequestExtensions msg).mapError ServerHandshakeError.malformed
   -- server_name in a CertificateRequest is for exported authenticators
   -- (RFC 9261), outside the initial-handshake grammar.
   checkExtensionPlacement "CertificateRequest" #[5, signatureAlgorithmsExtension, 18, 27, 34,
     47, oidFiltersExtension, signatureAlgorithmsCertExtension, 52] extensions
-  (decodeCertificateRequest extensions).mapError ServerHandshakeError.malformed
+  -- RFC 9846 §§4.4.2 and 6.2 distinguish absence from a malformed list.
+  let some algorithms := findExtension? extensions signatureAlgorithmsExtension
+    | throw (.missingRequiredExtension signatureAlgorithmsExtension)
+  let signatureAlgorithms ← (parseSignatureSchemeList algorithms.data).mapError .malformed
+  let signatureAlgorithmsCert ← (parseSignatureAlgorithmsCert extensions).mapError .malformed
+  let request : CertificateRequest := { signatureAlgorithms, signatureAlgorithmsCert }
+  match findExtension? extensions oidFiltersExtension with
+  | none => pure request
+  | some filters => (parseOidFilters filters.data request).mapError .malformed
 
 def parseCertificateRequest (msg : Message) : Except String CertificateRequest :=
   (parseCertificateRequestDetailed msg).mapError ServerHandshakeError.render
@@ -1588,9 +1631,9 @@ theorem parseClientCertificate_of_bounded {msg : Message} {entries : Array Certi
     exact ⟨rfl, limited⟩
   · cases h
 
-/-- Parse CertificateVerify structurally. Scheme policy belongs to the TLS
-client: it rejects forbidden or unoffered schemes, checks the leaf SPKI, and
-verifies the signature over the raw transcript before advancing to Finished.
+/-- RFC 9846 §4.5.2 allows a zero-length signature vector. Each endpoint
+checks the scheme and verifies the signature after parsing, so an empty
+signature for a supported scheme fails verification with decrypt_error.
 (Written as a pure `if`/`match` chain so `encodeCertificateVerify_parse` can
 evaluate it.) -/
 def parseCertificateVerify (msg : Message) : Except String CertificateVerify :=
@@ -1603,11 +1646,7 @@ def parseCertificateVerify (msg : Message) : Except String CertificateVerify :=
       | .ok (signature, r) =>
         match r.requireEnd "CertificateVerify" with
         | .error e => .error e
-        | .ok () =>
-          if signature.isEmpty then
-            .error "CertificateVerify signature must not be empty"
-          else
-            .ok { algorithm, signature, encoded := msg.encoded }
+        | .ok () => .ok { algorithm, signature, encoded := msg.encoded }
   else
     .error s!"expected CertificateVerify ({certificateVerifyType}), got {msg.msgType}"
 
@@ -1808,34 +1847,6 @@ subsequence alone would allow repeated shares for repeated supported groups. -/
 def ClientHello.validKeyShareGroups (hello : ClientHello) : Bool :=
   (Std.HashSet.ofArray hello.keyShareGroupIds).size == hello.keyShareGroupIds.size &&
     isOrderedSubset hello.keyShareGroupIds hello.supportedGroupIds
-
-/-- One step of uint16-vector parsing. Explicit well-founded recursion over
-the unconsumed bytes (not a `while` loop) so the list laws below can evaluate
-it. -/
-private def parseUInt16ListLoop (r : Reader) (out : Array UInt16) :
-    Except String (Array UInt16) :=
-  if r.atEnd then
-    .ok out
-  else
-    match h16 : r.readUInt16 with
-    | .error e => .error e
-    | .ok (value, r') =>
-      have hlt : r'.bytes.size - r'.offset < r.bytes.size - r.offset := by
-        obtain ⟨hb, ho, hle⟩ := readUInt16_ok h16
-        rw [hb]
-        omega
-      parseUInt16ListLoop r' (out.push value)
-  termination_by r.bytes.size - r.offset
-  decreasing_by exact hlt
-
-/-- Parse a `uint16` vector body (cipher suites, supported groups, supported
-versions, signature algorithms). Values are not interpreted, so unknown
-(including GREASE) values are kept verbatim and in order. -/
-def parseUInt16List (bytes : ByteArray) : Except String (Array UInt16) :=
-  if bytes.size % 2 != 0 then
-    .error "uint16 list has an odd byte length"
-  else
-    parseUInt16ListLoop { bytes } #[]
 
 /-- Keep the group identifiers this implementation knows, in wire order.
 Explicit recursion (not a `for` loop) so the ClientHello laws below can
@@ -2111,20 +2122,6 @@ private def parseClientKeyShare (data : ByteArray) :
     | .error e => .error e
     | .ok () => parseKeyShareEntries entries
 
-/-- The signature_algorithms extension body. -/
-private def parseClientSignatureAlgorithms (data : ByteArray) :
-    Except String (Array UInt16) :=
-  match ({ bytes := data } : Reader).readVector16 with
-  | .error e => .error e
-  | .ok (list, sr) =>
-    match sr.requireEnd "ClientHello signature_algorithms" with
-    | .error e => .error e
-    | .ok () =>
-      if list.isEmpty then
-        .error "ClientHello signature_algorithms list must not be empty"
-      else
-        parseUInt16List list
-
 /-- The server_name extension body. -/
 private def parseClientServerName (data : ByteArray) :
     Except String (Option String) :=
@@ -2167,7 +2164,7 @@ one where the interpreted ones come last, `parseClientHello_clientHelloBody_cook
 the cookie echo and `parseClientHello_clientHelloBody_psk` the resumption shape).
 `parseClientHello_canonical` proves the converse direction: a ClientHello this
 accepts re-encodes to exactly the body it was parsed from. -/
-def parseClientHelloDetailed (msg : Message) : Except ClientHelloError ClientHello :=
+private def parseClientHelloWire (msg : Message) : Except ClientHelloError ClientHello :=
   if msg.msgType == clientHelloType then
     match ({ bytes := msg.body } : Reader).readUInt16 with
     | .error e => .error (.malformed e)
@@ -2215,7 +2212,7 @@ def parseClientHelloDetailed (msg : Message) : Except ClientHelloError ClientHel
                               | .ok (keyShareGroupIds, keyShares) =>
                                 match parseOptionalExtension extensions
                                     signatureAlgorithmsExtension #[]
-                                    parseClientSignatureAlgorithms with
+                                    parseSignatureSchemeList with
                                 | .error e => .error (.malformed e)
                                 | .ok signatureAlgorithms =>
                                   match parseOptionalExtension extensions
@@ -2256,21 +2253,49 @@ def parseClientHelloDetailed (msg : Message) : Except ClientHelloError ClientHel
   else
     .error (.malformed s!"expected ClientHello ({clientHelloType}), got handshake type {msg.msgType}")
 
-def parseClientHello (msg : Message) : Except String ClientHello :=
-  Except.mapError ClientHelloError.render (parseClientHelloDetailed msg)
+/-- A typed view of the retained extension. A malformed list must never
+be confused with absence, which would silently enable fallback to extension 13. -/
+def ClientHello.signatureAlgorithmsCert (hello : ClientHello) :
+    Except String (Option (Array UInt16)) :=
+  parseSignatureAlgorithmsCert hello.extensions
 
-theorem parseClientHello_of_detailed {msg : Message} {hello : ClientHello}
-    (h : parseClientHelloDetailed msg = .ok hello) :
+/-- Lossless ClientHello wire projection for codec roundtrips. As with
+ticket offers it preserves extension data even if the extension-specific
+decoder will reject it. Use `parseClientHelloDetailed` for negotiation. -/
+def parseClientHello (msg : Message) : Except String ClientHello :=
+  Except.mapError ClientHelloError.render (parseClientHelloWire msg)
+
+private theorem parseClientHello_of_wire {msg : Message} {hello : ClientHello}
+    (h : parseClientHelloWire msg = .ok hello) :
     parseClientHello msg = .ok hello := by
   rw [parseClientHello, h]
   rfl
 
-private theorem detailed_of_parseClientHello {msg : Message} {hello : ClientHello}
+private theorem wire_of_parseClientHello {msg : Message} {hello : ClientHello}
     (h : parseClientHello msg = .ok hello) :
-    parseClientHelloDetailed msg = .ok hello := by
+    parseClientHelloWire msg = .ok hello := by
   unfold parseClientHello at h
-  cases result : parseClientHelloDetailed msg <;> simp [Except.mapError, result] at h
+  cases result : parseClientHelloWire msg <;> simp [Except.mapError, result] at h
   exact congrArg Except.ok h
+
+/-- Validate the certificate signature offer before any server policy,
+including HelloRetryRequest and PSK selection. -/
+def parseClientHelloDetailed (msg : Message) : Except ClientHelloError ClientHello := do
+  let hello ← parseClientHelloWire msg
+  let _ ← hello.signatureAlgorithmsCert.mapError ClientHelloError.malformed
+  return hello
+
+theorem parseClientHello_of_detailed {msg : Message} {hello : ClientHello}
+    (h : parseClientHelloDetailed msg = .ok hello) :
+    parseClientHello msg = .ok hello := by
+  apply parseClientHello_of_wire
+  unfold parseClientHelloDetailed at h
+  cases parsed : parseClientHelloWire msg with
+  | error _ => rw [parsed] at h; cases h
+  | ok result =>
+    cases cert : result.signatureAlgorithmsCert <;>
+      simp [parsed, cert, Except.mapError, bind, Except.bind, pure, Except.pure] at h
+    rw [h]
 
 /-- Build a ServerHello selecting TLS 1.3, a caller-selected cipher suite, and
 one key-share group. `legacySessionIdEcho` must echo the ClientHello's
@@ -2393,11 +2418,9 @@ def encodeCertificate (chain : Array ByteArray) : Except String Message :=
         | .error e => .error e
         | .ok certificateList => frame certificateType (requestContext ++ certificateList)
 
-/-- Build a CertificateVerify from a signature scheme and signature bytes. -/
+/-- Encode the full wire syntax. Signing checks belong to the signer. -/
 def encodeCertificateVerify (algorithm : UInt16) (signature : ByteArray) :
     Except String Message := do
-  if signature.isEmpty then
-    throw "CertificateVerify signature must not be empty"
   frame certificateVerifyType
     (appendUInt16 ByteArray.empty algorithm ++ (← encodeVector16 signature))
 
@@ -2778,12 +2801,8 @@ private theorem encodeCertificateVerify_frame {algorithm : UInt16}
     (h : encodeCertificateVerify algorithm signature = .ok msg) :
     ∃ body, frame certificateVerifyType body = .ok msg := by
   unfold encodeCertificateVerify at h
-  obtain ⟨hc, h⟩ | ⟨hc, h⟩ := ite_ok_cases h
-  · obtain ⟨_, hu, _⟩ := bind_ok_ex h
-    cases hu
-  · obtain ⟨_, _, h⟩ := bind_ok_ex h
-    obtain ⟨_, _, h⟩ := bind_ok_ex h
-    exact ⟨_, h⟩
+  obtain ⟨_, _, h⟩ := bind_ok_ex h
+  exact ⟨_, h⟩
 
 private theorem encodeEncryptedExtensions_frame {alpnSelected : Option String}
     {msg : Message} (h : encodeEncryptedExtensions alpnSelected = .ok msg) :
@@ -3137,10 +3156,6 @@ theorem encodeCertificateVerify_parse {algorithm : UInt16}
       .ok { algorithm := algorithm, signature := signature,
             encoded := msg.encoded } := by
   unfold encodeCertificateVerify at h
-  obtain ⟨hemp, h⟩ | ⟨hemp, h⟩ := ite_ok_cases h
-  · obtain ⟨_, hu, _⟩ := bind_ok_ex h
-    cases hu
-  obtain ⟨_, _, h⟩ := bind_ok_ex h
   obtain ⟨V, hV, h⟩ := bind_ok_ex h
   obtain ⟨hszlt, hVeq⟩ := encodeVector16_ok hV
   obtain ⟨hlt, hmsg⟩ := frame_spec h
@@ -3222,7 +3237,6 @@ theorem encodeCertificateVerify_parse {algorithm : UInt16}
       { bytes := B, offset := 2 + 2 + signature.size } "CertificateVerify" =
       .ok () := requireEnd_eval (by omega)
   simp only [hr16, hv16, hend]
-  rw [if_neg hemp]
 
 /-! ### Reading an encoded field out of an assembled message body
 
@@ -5209,8 +5223,8 @@ theorem parseClientHello_clientHelloBody_opaque {msg : Message}
     | cons a t => simp
   have hf : ∀ t : UInt16, (∀ e ∈ l, (e.extensionType == t) = false) →
       findExtension? l.toArray t = none := fun _ h => findExtension?_eq_none h
-  apply parseClientHello_of_detailed
-  unfold parseClientHelloDetailed
+  apply parseClientHello_of_wire
+  unfold parseClientHelloWire
   rw [hty, if_pos (show (clientHelloType == clientHelloType) = true from rfl)]
   simp only [r1]
   simp only [r2, r3]
@@ -5619,21 +5633,21 @@ private theorem parseClientKeyShare_body {shares : List (UInt16 × ByteArray)}
 
 /-- The client signature_algorithms extension body parses back to the offered
 identifiers, whatever they are. -/
-private theorem parseClientSignatureAlgorithms_body {algorithms : List UInt16}
+private theorem parseSignatureSchemeList_body {algorithms : List UInt16}
     (hsz : (uint16ListBytes algorithms).size < 2 ^ 16) (hne : algorithms ≠ []) :
-    parseClientSignatureAlgorithms
+    parseSignatureSchemeList
         (clientSignatureAlgorithmsExtension algorithms).data =
       .ok algorithms.toArray := by
-  show parseClientSignatureAlgorithms (appendUInt16 ByteArray.empty
+  show parseSignatureSchemeList (appendUInt16 ByteArray.empty
       (UInt16.ofNat (uint16ListBytes algorithms).size) ++
     uint16ListBytes algorithms) = _
-  unfold parseClientSignatureAlgorithms
+  unfold parseSignatureSchemeList
   simp only [readVector16_body' hsz,
     requireEnd_eval (b := appendUInt16 ByteArray.empty
         (UInt16.ofNat (uint16ListBytes algorithms).size) ++
       uint16ListBytes algorithms)
       (off := 0 + 2 + (uint16ListBytes algorithms).size)
-      (context := "ClientHello signature_algorithms")
+      (context := "SignatureSchemeList")
       (by rw [ByteArray.size_append]; rfl)]
   rw [if_neg (uint16ListBytes_ne_empty hne), parseUInt16List_uint16ListBytes]
 
@@ -5833,8 +5847,8 @@ private theorem parseClientHello_clientHelloBody_core {msg : Message} {legacyVer
   have hSA : findExtension? extensions.toArray signatureAlgorithmsExtension =
       some (clientSignatureAlgorithmsExtension algorithms) :=
     findExtension?_of_mem hedist hSAmem
-  apply parseClientHello_of_detailed
-  unfold parseClientHelloDetailed
+  apply parseClientHello_of_wire
+  unfold parseClientHelloWire
   rw [hty, if_pos (show (clientHelloType == clientHelloType) = true from rfl)]
   simp only [r1]
   simp only [r2, r3]
@@ -5854,7 +5868,7 @@ private theorem parseClientHello_clientHelloBody_core {msg : Message} {legacyVer
     parseOptionalExtension_some hKS,
     parseClientKeyShare_body hk16 hksz hkne hkdist,
     parseOptionalExtension_some hSA,
-    parseClientSignatureAlgorithms_body ha16 hane,
+    parseSignatureSchemeList_body ha16 hane,
     parseOptionalExtension_none hSN, parseOptionalExtension_none hAL,
     hCookie,
     hKS, Option.isSome_some, Array.filterMap_empty]
@@ -6393,8 +6407,8 @@ theorem parseClientHello_legacyVersion_source {msg : Message} {ch : ClientHello}
     (h : parseClientHello msg = .ok ch) :
     msg.body.extract 0 2 = appendUInt16 ByteArray.empty ch.legacyVersion ∧
       ch.encoded = msg.encoded := by
-  replace h := detailed_of_parseClientHello h
-  unfold parseClientHelloDetailed at h
+  replace h := wire_of_parseClientHello h
+  unfold parseClientHelloWire at h
   repeat' first | split at h | cases h
   rename_i hty _ legacyVersion r1 h1 _ random r2 h2 _ sessionId r3 h3 hsid
     _ csBytes r4 h4 _ cipherSuites h5 hcsne _ compression r5 h6 hcomp
@@ -6413,8 +6427,8 @@ private theorem parseClientHello_spec {msg : Message} {ch : ClientHello}
     (ch.extensions.isEmpty = false →
       msg.body = clientHelloBody ch.random ch.legacySessionId
         ch.cipherSuites.toList ch.extensions.toList ch.legacyVersion) := by
-  replace h := detailed_of_parseClientHello h
-  unfold parseClientHelloDetailed at h
+  replace h := wire_of_parseClientHello h
+  unfold parseClientHelloWire at h
   repeat' first | split at h | cases h
   rename_i hty _ legacyVersion r1 h1 _ random r2 h2 _ sessionId r3 h3 hsid
     _ csBytes r4 h4 _ cipherSuites h5 hcsne _ compression r5 h6 hcomp

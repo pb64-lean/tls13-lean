@@ -93,8 +93,12 @@ private def wireTests : IO Unit := do
     !(PeerCertificate.encodeListTLS13 {certificates := #[first], signedCertificateTimestamps := #[.empty]}).isOk)
     "unrepresentable metadata encoded"
   let emptyVerify ← get (Handshake.frame 15 (hex "08070000"))
-  check ((← get (PeerCertificate.decodeCertificateVerify emptyVerify)).signature.isEmpty &&
-    !(Handshake.parseCertificateVerify emptyVerify).isOk) "receiving empty signature syntax differs"
+  let parsed ← get (Handshake.parseCertificateVerify emptyVerify)
+  check (parsed.algorithm == Handshake.ed25519 && parsed.signature.isEmpty &&
+    parsed.encoded == emptyVerify.encoded &&
+    (← get (PeerCertificate.decodeCertificateVerify emptyVerify)) == parsed &&
+    (← get (Handshake.encodeCertificateVerify parsed.algorithm parsed.signature)) == emptyVerify)
+    "empty CertificateVerify signature did not round-trip through both decoders"
   for body in [hex "0807", hex "08070001", hex "0807000000"] do
     check (!(PeerCertificate.decodeCertificateVerify (← get (Handshake.frame 15 body))).isOk)
       "truncated/trailing CertificateVerify accepted"

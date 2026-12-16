@@ -196,7 +196,7 @@ def render : Error → String
   | .noSupportedGroup =>
       "client offered no mutually supported group (need X25519 or configured P-256/P-384/P-521)"
   | .noSupportedSignatureScheme =>
-      "client offered no signature scheme usable with the server key"
+      "client offered no signature scheme usable with the server certificate chain and key"
   | .invalidClientKeyShare group message =>
       s!"invalid client {repr group} key share: {message}"
   | .invalidRetryClientHello message =>
@@ -843,17 +843,19 @@ private def checkConfig (state : State) : Except Error Unit := do
     unless HaclStar.ECDSA.validScalar .p521 privateKey do
       throw (.invalidConfig "P-521 private scalar must be 66 bytes and in the group range")
 
-private def checkCertificateConfig (state : State) : Except Error TLS13.X509.SubjectPublicKeyInfo := do
+private def checkCertificateConfig (state : State) (hello : Handshake.ClientHello) :
+    Except Error TLS13.X509.SubjectPublicKeyInfo := do
   if state.clientAuth.isSome && state.requestClientCertificate then
     throw (.invalidConfig "strong and request-only client authentication are mutually exclusive")
   if state.certificateChain.isEmpty then
     throw (.invalidConfig "certificate chain must not be empty")
   if state.certificateChain.any ByteArray.isEmpty then
     throw (.invalidConfig "certificate chain contains an empty DER entry")
-  let leaf ← match state.certificateChain.mapM Identity.decodeCertificate with
-    | .ok certificates => pure certificates[0]!
+  let chain ← match state.certificateChain.mapM Identity.decodeCertificate with
+    | .ok certificates => pure certificates
     | .error message =>
         throw (.invalidConfig s!"invalid server certificate: {message}")
+  let leaf := chain[0]!
   if state.enforceLeafPurpose && !TLS13.X509.Chain.leafKeyUsagePermitsDigitalSignature leaf then
     throw (.invalidConfig
       "leaf certificate KeyUsage does not permit TLS digital signatures")
@@ -870,6 +872,12 @@ private def checkCertificateConfig (state : State) : Except Error TLS13.X509.Sub
     if let some nonce := state.signingEntropy.nonce then
       unless Signing.validNonce nonce do
         throw (.invalidConfig "P-256 signing nonce is not a valid scalar")
+  -- There is one configured chain. Fail closed if it cannot meet the
+  -- certificate offer. checkSignatureOffer handles a missing extension 13.
+  let certOffers ← liftHandshake hello.signatureAlgorithmsCert
+  if !hello.signatureAlgorithms.isEmpty &&
+      !Identity.chainSignaturesOffered chain (certOffers.getD hello.signatureAlgorithms) then
+    throw .noSupportedSignatureScheme
   pure leaf.tbsCertificate.subjectPublicKeyInfo
 
 /-- Choose the first server-preferred ALPN protocol the client also offered. -/
@@ -940,9 +948,9 @@ theorem signClientFlight_failed {state : State} {hello : Handshake.ClientHello}
   · rename_i message signed
     exact ⟨message, signed⟩
 
-/-- The anonymous ticket follows ServerFinished under application write keys.
-The returned epoch has consumed the actual NST record; no ticket enters either
-Finished transcript, and the real client Finished remains outstanding. -/
+/-- Issue a ticket under application write keys, after ServerFinished for
+anonymous peers and after ClientFinished in request-only mode. The epoch
+advances only for actual ticket records, outside both Finished transcripts. -/
 def issueTicketFlight (state : State) (hello : Handshake.ClientHello)
     (master transcript expectedFinished : ByteArray) (writeKeys : Record.TrafficKeys) :
     Except Error (Record.TrafficKeys × ByteArray) := do
@@ -950,8 +958,11 @@ def issueTicketFlight (state : State) (hello : Handshake.ClientHello)
   let some config := state.ticketConfig | return (writeKeys, .empty)
   let offer ← liftHandshake (SessionTicket.parseOffer hello)
   if !offer.dhe then return (writeKeys, .empty)
+  -- A request-only ticket is deferred until after Finished. If the provider
+  -- cannot encode the peer identity, omit the optional ticket (RFC 9846
+  -- §4.7.1) without consuming an application nonce or dropping the identity.
   let some message := SessionTicket.issue config state.suite master transcript expectedFinished
-    | throw .ticketFailure
+    | if state.requestClientCertificate then return (writeKeys, .empty) else throw .ticketFailure
   sealHandshakeFlight writeKeys message.encoded 0 .empty
 
 /-- Given a ClientHello with the selected group's key share, derive keys, build
@@ -967,7 +978,7 @@ def completeCertificateFlight (state : State) (hello : Handshake.ClientHello)
   unless !state.requireAlpn || alpnSelected.isSome do throw .noApplicationProtocol
   let suite := state.suite
   let hash := suite.hash
-  let spki ← checkCertificateConfig state
+  let spki ← checkCertificateConfig state hello
   unless sharedSecret.size == group.sharedBytes do
     throw (.internalState s!"ECDHE returned a {sharedSecret.size}-byte shared secret")
   let signingScheme ← checkSignatureOffer state hello spki
@@ -1099,6 +1110,8 @@ The selected PSK contributes to the actual handshake/application key schedule. -
 def completeResumedClientHello (state : State) (hello : Handshake.ClientHello)
     (group : Handshake.NamedGroup) (transcriptPrefix serverPublic sharedSecret : ByteArray)
     (selection : SessionTicket.Selection) : Except Error (State × ByteArray) := do
+  -- This entry point can receive the lossless wire projection directly.
+  let _ ← liftHandshake hello.signatureAlgorithmsCert
   let alpnSelected := selectAlpn state.alpnProtocols hello.alpnProtocolBytes
   unless !state.requireAlpn || alpnSelected.isSome do throw .noApplicationProtocol
   unless state.clientAuth.isNone do throw (.internalState "client-authenticated ticket not supported")
@@ -1188,6 +1201,7 @@ def completeResumedClientHello (state : State) (hello : Handshake.ClientHello)
 selection. The retry prefix excludes CH2 until its binder has been verified. -/
 def selectResumption (state : State) (hello : Handshake.ClientHello)
     (transcriptBeforeHello : ByteArray) : Except Error (Option SessionTicket.Selection) := do
+  let _ ← liftHandshake hello.signatureAlgorithmsCert
   if state.clientAuth.isSome then return none
   let some config := state.ticketConfig | return none
   let offer ← liftHandshake (SessionTicket.parseOffer hello)
@@ -1200,6 +1214,7 @@ def selectResumption (state : State) (hello : Handshake.ClientHello)
 def completeSelectedClientHello (state : State) (hello : Handshake.ClientHello)
     (group : Handshake.NamedGroup) (transcriptPrefix : ByteArray) :
     Except Error (State × ByteArray) := do
+  let _ ← liftHandshake hello.signatureAlgorithmsCert
   let (serverPublic, sharedSecret) ← keyExchange state hello group
   if !state.requireAlpn && !state.alpnProtocols.isEmpty && !hello.alpnProtocolBytes.isEmpty &&
       (selectAlpn state.alpnProtocols hello.alpnProtocolBytes).isNone &&
@@ -1225,6 +1240,7 @@ private def checkRetryRequest (state : State) (message : Handshake.Message)
     (hello : Handshake.ClientHello) (requested : Option Handshake.NamedGroup) :
     Except Error Unit := do
   if state.fatalClosed then throw .connectionClosed
+  let _ ← liftHandshake hello.signatureAlgorithmsCert
   if missingRequiredAlpn state hello then throw .noApplicationProtocol
   if let some cookie := state.retryCookie then
     if cookie.isEmpty then

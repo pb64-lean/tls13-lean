@@ -1,5 +1,7 @@
+module
+
 import Std.Sync.Channel
-import Tls.Runtime
+import all Tls.Runtime
 
 open Tls
 
@@ -71,10 +73,12 @@ private inductive Fault where
   | flipTag
   | shortWrite
   | blockSend (started release : IO.Promise Unit)
+  | stall (started interrupted : IO.Promise Unit)
 
 private structure Endpoint where
   transport : Tls.IO.Transport
   count : IO.Ref Nat
+  cleanups : IO.Ref Nat
   fault : IO.Ref Fault
   receiving : IO.Ref (Option (IO.Promise Unit))
 
@@ -82,7 +86,9 @@ private structure Endpoint where
 records, and model a failure after the transport has consumed a prefix. -/
 private def endpoint (input output : Pipe) : IO Endpoint := do
   let count ← IO.mkRef 0
+  let cleanups ← IO.mkRef 0
   let fault ← IO.mkRef Fault.normal
+  let closed ← IO.Promise.new
   let held ← IO.mkRef ByteArray.empty
   let receiving ← IO.mkRef (none : Option (IO.Promise Unit))
   let transport : Tls.IO.Transport := {
@@ -100,6 +106,11 @@ private def endpoint (input output : Pipe) : IO Endpoint := do
           started.resolve ()
           discard <| IO.wait release.result?
           pure data
+        | .stall started interrupted => do
+          started.resolve ()
+          discard <| IO.wait closed.result?
+          interrupted.resolve ()
+          throw (IO.userError "transport closed while sending")
         | .hold => held.set data *> pure ByteArray.empty
         | .flipTag =>
           let last := data.size - 1
@@ -112,8 +123,12 @@ private def endpoint (input output : Pipe) : IO Endpoint := do
         for offset in [2:data.size:16384] do
           output.send (some (data.extract offset (offset + 16384)))
     shutdownWrite := output.send none
-    close := input.send none *> output.send none }
-  return {transport, count, fault, receiving}
+    close := do
+      cleanups.modify (· + 1)
+      closed.resolve ()
+      input.send none
+      output.send none }
+  return {transport, count, cleanups, fault, receiving}
 
 private def endpoints : IO (Endpoint × Endpoint) := do
   let a ← Std.Channel.Sync.new
@@ -175,6 +190,55 @@ private def Pair.finish (pair : Pair) : IO Unit := do
   check (← pair.client.read).isNone "client missing close_notify"
   check (← pair.client.read).isNone "clean EOF must be stable"
   fails "closed" (pair.server.exportKeyingMaterial "EXPORTER-closed" 16)
+
+/-- Inject a zero-byte completion before every fragment, including the
+ClientHello, handshake flights and application records in both directions. -/
+private def noProgress (t : Tls.IO.Transport) : IO Tls.IO.Transport := do
+  let empty ← IO.mkRef true
+  return {t with recv := fun n => do
+    if ← empty.modifyGet (fun b => (b, !b)) then return some .empty
+    t.recv n}
+
+private def checkNoProgressAndCleanup (h : Hosts) : IO Unit := do
+  let (c, s) ← endpoints
+  let accept ← IO.asTask (prio := .dedicated) do
+    Tls.IO.accept (← noProgress s.transport) fun _ => pure {identity := h.b}
+  let client ← Tls.IO.connect (← noProgress c.transport) (h.policy "b.example")
+  let server ← join accept
+  client.write "hello".toUTF8
+  check ((← server.read) == some "hello".toUTF8) "empty read lost application data"
+  client.close
+  check (← server.read).isNone "server did not observe close_notify"
+  check ((← c.cleanups.get) == 0 && (← s.cleanups.get) == 0) "half-close released transport"
+  -- Deliver application data and close_notify in the same feed. Cleanup
+  -- must run as soon as both halves close, even with unread plaintext.
+  s.fault.set .hold
+  server.write "tail".toUTF8
+  server.close
+  check ((← s.cleanups.get) == 1) "closing the write half last did not release transport"
+  check ((← client.read 1) == some "t".toUTF8) "coalesced record lost its prefix"
+  check ((← c.cleanups.get) == 1) "closing the read half last did not release transport"
+  check ((← client.read) == some "ail".toUTF8) "cleanup discarded buffered plaintext"
+  for _ in [:2] do
+    client.close
+    server.close
+    check ((← client.read).isNone && (← server.read).isNone) "unstable EOF after cleanup"
+  check ((← c.cleanups.get) == 1 && (← s.cleanups.get) == 1) "repeated cleanup"
+
+  let p ← pair h
+  let started ← IO.Promise.new
+  let release ← IO.Promise.new
+  p.c.fault.set (.blockSend started release)
+  let closing ← IO.asTask (prio := .dedicated) p.client.close
+  try
+    awaitTask started.result? "close_notify send never started"
+    p.server.close
+    check (← p.client.read).isNone "missing simultaneous close_notify"
+    check ((← p.c.cleanups.get) == 0) "cleanup interrupted an in-flight close_notify"
+  finally release.resolve ()
+  join closing
+  check (← p.server.read).isNone "close_notify was not delivered after unblocking"
+  check ((← p.c.cleanups.get) == 1 && (← p.s.cleanups.get) == 1) "simultaneous close cleanup"
 
 private def checkAuthentication (h : Hosts) : IO Unit := do
   let (c, s) ← endpoints
@@ -363,6 +427,29 @@ private def checkTickets (h : Hosts) : IO Unit := do
   check (!(← r.client.resumed) && !(← r.server.resumed)) "expired PSK should fall back"
   r.finish
 
+/-- Block the locally generated alert, or the committed reply immediately
+before it. Only closing the transport releases this write. -/
+private def checkStalledAlert (h : Hosts) : IO Unit := do
+  for pending in [false, true] do
+    let p ← pair h
+    let started ← IO.Promise.new
+    let interrupted ← IO.Promise.new
+    let sent ← p.s.count.get
+    p.s.fault.set (.stall started interrupted)
+    if pending then
+      p.c.fault.set .hold
+      p.client.requestKeyUpdate true
+    p.c.fault.set .flipTag
+    p.client.write "corrupt".toUTF8
+    let read ← IO.asTask p.server.read
+    awaitTask started.result? "local fatal flush was never attempted"
+    awaitTask read "backpressure prevented local fatal abort"
+    fails "authentication" (join read)
+    awaitTask interrupted.result? "fatal abort left the send blocked"
+    fails "invalidated" p.server.read
+    check ((← p.s.cleanups.get) == 1 && (← p.s.count.get) == sent + 1)
+      "fatal timeout leaked the transport or retried a write"
+
 private def checkFailures (h : Hosts) : IO Unit := do
   let p ← pair h
   p.s.transport.close
@@ -409,14 +496,254 @@ private def checkFailures (h : Hosts) : IO Unit := do
   fails "alert" p.server.read
   check ((← p.s.count.get) == sent) "peer alert did not discard pending response"
 
-def main : IO Unit := do
+private def loopback : IO (Tls.IO.Transport × Tls.IO.Transport) := do
+  let listener ← Std.Async.TCP.Socket.Server.mk
+  listener.bind (.v4 {addr := Std.Net.IPv4Addr.ofParts 127 0 0 1, port := 0})
+  listener.listen 1
+  let client ← Std.Async.TCP.Socket.Client.mk
+  (client.connect (← listener.getSockName)).block
+  let peer ← listener.accept.block
+  -- Upgrade immediately after a short pre-TLS read. The promise can wake
+  -- this thread before libuv finishes updating the stream's flags.
+  (peer.send ⟨#[1]⟩).block
+  let some (.ok (some preface)) ← IO.wait (← client.native.recv? 16384).result?
+    | throw (IO.userError "TCP preface read failed")
+  check (preface == ByteArray.mk #[1]) "unexpected TCP preface"
+  return (← Tls.IO.Transport.ofTCP client, ← Tls.IO.Transport.ofTCP peer)
+
+/-- With one worker, blocking it on the read lock would prevent the first
+reader's TCP completion from running, even after the peer sends data. -/
+private def checkConcurrentTCP (h : Hosts) : IO Unit := do
+  let (tcp, peer) ← loopback
+  let receiving ← IO.mkRef (none : Option (IO.Promise Unit))
+  let accept ← IO.asTask (prio := .dedicated) do
+    Tls.IO.accept peer fun _ => pure {identity := h.b}
+  let client ← Tls.IO.connect {tcp with recv := fun n => do
+    if let some ready ← receiving.swap none then ready.resolve ()
+    tcp.recv n} (h.policy "b.example") {groups := #[.x25519]}
+  let server ← join accept
+  let first ← IO.Promise.new
+  receiving.set (some first)
+  let reader ← IO.asTask (prio := .dedicated) (client.read 1)
+  awaitTask first.result? "dedicated TCP reader never acquired the read lock"
+  let second ← IO.Promise.new
+  let queued ← IO.asTask do
+    second.resolve ()
+    client.read 1
+  awaitTask second.result? "pooled TCP reader never started"
+  -- Both writes need a pool worker while the two reads are outstanding.
+  let writer ← IO.asTask (server.write ⟨#[1]⟩)
+  let other ← IO.asTask (server.write ⟨#[2]⟩)
+  for task in [writer, other] do
+    awaitTask task "concurrent TCP write stalled"
+    join task
+  awaitTask reader "dedicated TCP read stalled"
+  awaitTask queued "pooled TCP read stalled"
+  let some a ← join reader | throw (IO.userError "early TCP EOF")
+  let some b ← join queued | throw (IO.userError "early TCP EOF")
+  check (a ++ b == ByteArray.mk #[1, 2] || a ++ b == ByteArray.mk #[2, 1])
+    "concurrent TCP reads lost or repeated data"
+  client.close
+  check (← server.read).isNone "TCP server missing close_notify"
+  server.close
+  check (← client.read).isNone "TCP client missing close_notify"
+
+/-- Drive a real peer only through Finished. It can then send an authenticated
+fatal alert without reading a single byte of application data. -/
+private def tcpPeer (peer : Tls.IO.Transport) (identity : Identity) : IO Server.State := do
+  let mut state := Server.start {
+    serverRandom := ← IO.getRandomBytes 32, x25519Private := ← IO.getRandomBytes 32
+    certificateChain := identity.certificateChain, signingKey := identity.signingKey }
+  while !state.connected do
+    let some chunk ← peer.recv 16384 | throw (IO.userError "early TCP handshake EOF")
+    let out ← IO.ofExcept (Server.feed state chunk)
+    unless out.wireBytes.isEmpty do peer.send out.wireBytes
+    state := out.state
+  return state
+
+/-- Start the producer only after several empty completions. Neither task
+gets a dedicated thread, so a blocking backoff starves the producer. -/
+private def checkPooledNoProgress : IO Unit := do
+  for result in [some "ready".toUTF8, none] do
+    let repeated ← IO.Promise.new
+    let attempts ← IO.mkRef 0
+    let input : Pipe ← Std.Channel.Sync.new
+    let transport : Tls.IO.Transport := {
+      recv := fun _ => do
+        if let some chunk ← input.tryRecv then return chunk
+        if (← attempts.modifyGet fun n => (n+1, n+1)) == 4 then repeated.resolve ()
+        return some .empty
+      send := fun _ => pure ()
+      close := input.send none }
+    let reader ← IO.asTask transport.receive
+    try
+      awaitTask repeated.result? "pooled reader did not retry repeated empty completions"
+      let producer ← IO.asTask (input.send result)
+      awaitTask producer "empty reads starved the pooled producer"
+      join producer
+      awaitTask reader "pooled reader failed to resume"
+      check ((← join reader) == result) "repeated empty reads changed data or EOF"
+    finally transport.close
+
+private def waitForQueue (gate : Tls.IO.Gate) (count : Nat) : IO Unit := do
+  for _ in [:500] do
+    if ← gate.atomically do return (← get).waiters.toArray.size == count then return
+    IO.sleep 1
+  throw (IO.userError s!"expected {count} queued gate waiters")
+
+/-- Inspect the actual queues before releasing either gate, without
+exposing connection internals in the public API. -/
+private def checkGateCancellation (h : Hosts) : IO Unit := do
+  let (c, s) ← endpoints
+  let accept ← IO.asTask (tcpPeer s.transport h.b)
+  let client ← Tls.IO.connect c.transport (h.policy "b.example") {groups := #[.x25519]}
+  -- A waiting writer can send the KeyUpdate reply and its own record
+  -- together. Count records on the wire independently of send boundaries.
+  let wire ← IO.mkRef ByteArray.empty
+  let observed := {s.transport with send := fun bytes => do
+    wire.modify (· ++ bytes)
+    s.transport.send bytes}
+  let owner ← Tls.IO.Owner.new observed {session := .server (← join accept)} none
+  let server := owner.handle
+  let receiving ← IO.Promise.new
+  let sending ← IO.Promise.new
+  let resume ← IO.Promise.new
+  s.receiving.set (some receiving)
+  s.fault.set (.blockSend sending resume)
+  let sent ← s.count.get
+  let firstRead ← IO.asTask (server.read 1)
+  let firstWrite ← IO.asTask (server.write "first".toUTF8)
+  try
+    awaitTask receiving.result? "first read did not block"
+    awaitTask sending.result? "first write did not block"
+    let reader ← IO.asTask (server.read 1)
+    let writer ← IO.asTask (server.write "cancelled".toUTF8)
+    waitForQueue owner.readGate 1
+    waitForQueue owner.writeGate 1
+    IO.cancel reader
+    IO.cancel writer
+    awaitTask reader "queued read did not cancel while first read was blocked"
+    awaitTask writer "queued write did not cancel while first send was blocked"
+    fails "cancelled" (join reader)
+    fails "cancelled" (join writer)
+    waitForQueue owner.readGate 0
+    waitForQueue owner.writeGate 0
+    check (!(← IO.hasFinished firstRead) && !(← IO.hasFinished firstWrite))
+      "cancellation disturbed an active operation"
+    let nextRead ← IO.asTask (server.read 1)
+    let nextWrite ← IO.asTask (server.write "second".toUTF8)
+    waitForQueue owner.readGate 1
+    waitForQueue owner.writeGate 1
+    client.requestKeyUpdate true
+    client.write "xy".toUTF8
+    awaitTask nextRead "lost read permit after cancellation"
+    check ((← join firstRead) == some "x".toUTF8 && (← join nextRead) == some "y".toUTF8)
+      "cancelled reader consumed plaintext"
+    check ((← s.count.get) == sent + 1) "cancelled writer started I/O"
+    resume.resolve ()
+    awaitTask nextWrite "lost write permit after cancellation"
+    join firstWrite
+    join nextWrite
+    let (decoder, records) ← IO.ofExcept (({} : Record.Decoder).feed (← wire.get))
+    check (decoder.buffered.isEmpty && records.size == 3) "expected two live writes and one KeyUpdate reply"
+    check ((← client.read) == some "first".toUTF8 && (← client.read) == some "second".toUTF8)
+      "cancelled writer sent ciphertext"
+    waitForQueue owner.readGate 0
+    waitForQueue owner.writeGate 0
+    Pair.finish {client, server, c, s}
+  finally resume.resolve ()
+
+/-- Cancel after notification but before the awakened waiter can claim
+the gate. The next live waiter must receive the permit. -/
+private def checkCancelledHandoff : IO Unit := do
+  let gate : Tls.IO.Gate ← Std.Mutex.new {held := true}
+  let cancelled ← IO.asTask gate.acquire
+  waitForQueue gate 1
+  let live ← IO.asTask gate.acquire
+  waitForQueue gate 2
+  gate.atomically do
+    modify fun state => {state with held := false}
+    Tls.IO.Gate.notifyHead (← get)
+    IO.cancel cancelled
+  awaitTask cancelled "cancelled gate handoff stalled"
+  fails "cancelled" (join cancelled)
+  awaitTask live "permit was lost during cancelled handoff"
+  join live
+  waitForQueue gate 0
+  check (!(← gate.tryAcquire)) "handoff duplicated the permit"
+  gate.release
+  check (← gate.tryAcquire) "handoff lost the permit"
+  gate.release
+
+/-- Track the outcome of each individual TCP send. Wait for one to stay
+pending under backpressure instead of assuming a particular OS buffer size. -/
+private def stalledSend (latest : IO.Ref (Task (Option Bool))) : IO (Task (Option Bool)) := do
+  for _ in [:15] do
+    let send ← latest.get
+    IO.sleep 200
+    if !(← IO.hasFinished send) then return send
+  throw (IO.userError "TCP send buffer never filled")
+
+private def checkAbortWakesTCPWriter (h : Hosts) : IO Unit := do
+  let (tcp, peer) ← loopback
+  let latest ← IO.mkRef (Task.pure (some true))
+  let released ← IO.Promise.new
+  let observed : Tls.IO.Transport := {tcp with
+    send := fun bytes => do
+      let sent ← IO.Promise.new
+      latest.set sent.result?
+      try
+        tcp.send bytes
+        sent.resolve true
+      catch error =>
+        sent.resolve false
+        throw error
+    close := tcp.close *> released.resolve ()}
+  let accept ← IO.asTask (prio := .dedicated) (tcpPeer peer h.b)
+  let client ← Tls.IO.connect observed (h.policy "b.example") {groups := #[.x25519]}
+  let alert ← IO.ofExcept (Server.sealFatalAlert (← join accept) 80)
+  let block := ByteArray.mk (Array.replicate Record.maxPlaintextLength 0x61)
+  let writer ← IO.asTask (prio := .dedicated) do
+    for _ in [:4096] do client.write block
+  try
+    let pending ← stalledSend latest
+    let started ← IO.Promise.new
+    let queued ← IO.asTask do
+      started.resolve ()
+      client.write block
+    awaitTask started.result? "queued TCP writer never started"
+    check (!(← IO.hasFinished pending)) "TCP send completed before the fatal alert"
+    let abort ← IO.asTask do
+      peer.send alert.wireBytes
+      fails "description 80" client.read
+    awaitTask abort "fatal TCP alert stalled behind the blocked writer"
+    join abort
+    check (← released.isResolved) "fatal TCP alert did not release the transport"
+    awaitTask writer "fatal TCP alert did not interrupt the blocked send"
+    fails "invalidated" (join writer)
+    check (← IO.hasFinished pending) "TCP writer returned without completing the send"
+    check (pending.get == some false) "the pending TCP send did not fail"
+    awaitTask queued "fatal TCP alert did not release the write lock"
+    fails "invalidated" (join queued)
+  finally
+    -- Keep the peer open and unread until both writers have returned.
+    peer.close
+
+public def main : IO Unit := do
+  checkPooledNoProgress
+  checkCancelledHandoff
   let h ← hosts
   checkAuthentication h
+  checkNoProgressAndCleanup h
   checkRoutingFailures
   checkUpdates h
   checkConcurrent h
   checkBlockedSend h
+  checkGateCancellation h
+  checkStalledAlert h
   checkAbortWakesReader h
+  checkConcurrentTCP h
+  checkAbortWakesTCPWriter h
   checkTickets h
   checkFailures h
   IO.println "TLS runtime checks passed"

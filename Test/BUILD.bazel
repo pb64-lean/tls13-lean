@@ -414,6 +414,7 @@ lean_test(
 
 lean_test(
     name = "tls_runtime_test",
+    env = {"LEAN_NUM_THREADS": "1", "LEAN_ABORT_ON_PANIC": "1"},
     srcs = ["TlsRuntimeTest.lean"],
     deps = ["//Tls:engine"],
     data = glob(["Fixtures/Runtime/*.pem"]) + [

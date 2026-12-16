@@ -132,6 +132,7 @@ theorem selectResumption_source {state : State} {hello : Handshake.ClientHello}
         (transcriptBeforeHello ++ offer.truncated) 5 0
         (offer.identities.toList.zip offer.binders.toList) selection) := by
   unfold selectResumption at selected
+  obtain ⟨_, _, selected⟩ := bind_ok selected
   dsimp only at selected
   simp only [pure_bind] at selected
   split at selected
@@ -166,6 +167,7 @@ theorem completeSelectedClientHello_source {state next : State} {hello : Handsha
         completeResumedClientHello state hello group transcriptPrefix serverPublic shared selection =
           .ok (next, wire)) := by
   unfold completeSelectedClientHello at completed
+  obtain ⟨_, _, completed⟩ := bind_ok completed
   obtain ⟨⟨serverPublic, shared⟩, exchanged, completed⟩ := bind_ok completed
   dsimp only at completed
   simp only [pure_bind] at completed
@@ -207,7 +209,9 @@ theorem issueTicketFlight_source {state : State} {hello : Handshake.ClientHello}
         · rename_i message generated
           exact .inr ⟨config, offer, message, by simpa using anonymous, configured,
             handshake_ok parsed, by simpa using supported, generated, issued⟩
-        · cases issued
+        · split at issued
+          · cases issued; exact .inl ⟨rfl, rfl⟩
+          · cases issued
     · cases issued; exact .inl ⟨rfl, rfl⟩
 
 /-- Each step contributes exactly its own record to the accumulator, for both
@@ -512,6 +516,7 @@ private theorem completeResumedClientHello_fields {state next : State} {hello : 
       next.resumed = true ∧ next.selectedIdentity = some selection.index ∧
       next.signatureSchemeSelected = none ∧ next.signingEntropy = {} := by
   unfold completeResumedClientHello at completed
+  obtain ⟨_, _, completed⟩ := bind_ok completed
   simp only [pure_bind] at completed
   iterate 3 obtain ⟨_, completed⟩ := guard_ok completed
   iterate 7 obtain ⟨_, _, completed⟩ := bind_ok completed
@@ -654,6 +659,7 @@ theorem completeResumedClientHello_keySchedule {state next : State} {hello : Han
       .ok (next, wire)) :
     Nonempty (ResumedKeySchedule state next hello group transcriptPrefix selection serverPublic shared) := by
   unfold completeResumedClientHello at completed
+  obtain ⟨_, _, completed⟩ := bind_ok completed
   simp only [pure_bind] at completed
   obtain ⟨_, completed⟩ := guard_ok completed
   obtain ⟨_, completed⟩ := guard_ok completed

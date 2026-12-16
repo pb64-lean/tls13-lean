@@ -239,6 +239,34 @@ private def matrix (certificate : ByteArray) : IO Unit := do
       let ready ← result (Server.feed flight.state completed.wireBytes)
       check (completed.state.connected && ready.state.connected) "fresh ticket disrupted certificate handshake"
 
+private def expectDecodeError (name : String) (call : Except Server.Error α) : IO Unit := do
+  let .error err@(.handshakeCodec _) := call
+    | throw (IO.userError s!"{name} failed to reject malformed signature_algorithms_cert")
+  check (err.fatalAlertDescription? == some 50) s!"{name} lost decode_error"
+
+/-- Exercise public negotiation functions with the lossless wire projection.
+The PSK binder covers the malformed extension, so resumption would otherwise succeed. -/
+private def malformedCertificateOffers (certificate : ByteArray) : IO Unit := do
+  let suite := CipherSuite.aes128GcmSha256
+  let state := {Server.start (server certificate suite) with suite}
+  let base ← helloOf (← result (Client.start (client suite)))
+  let publicKey := HaclStar.X25519.base state.x25519Private
+  let shared ← need (HaclStar.X25519.ecdh state.x25519Private (← need (Server.clientShare? base .x25519)))
+  for data in [ByteArray.empty, ⟨#[0,0]⟩, ⟨#[0,1,4]⟩, ⟨#[0,2,4,3,0]⟩] do
+    let msg ← boundHello base .x25519 true suite (session suite).secret .empty
+      (extras := [⟨Handshake.signatureAlgorithmsCertExtension, data⟩])
+    let hello ← result (Handshake.parseClientHello msg)
+    let offer ← result (SessionTicket.parseOffer hello)
+    let .ok (some selection) := SessionTicket.select (ticketConfig suite) suite offer .empty
+      | throw (IO.userError "invalid PSK test fixture")
+    expectDecodeError "sendHelloRetryRequest" (Server.sendHelloRetryRequest
+      {state with retryCookie := some "retry".toUTF8} msg hello .x25519)
+    expectDecodeError "selectResumption" (Server.selectResumption state hello .empty)
+    expectDecodeError "completeSelectedClientHello"
+      (Server.completeSelectedClientHello state hello .x25519 msg.encoded)
+    expectDecodeError "completeResumedClientHello" (Server.completeResumedClientHello
+      state hello .x25519 msg.encoded publicKey shared selection)
+
 private def selectionCases (certificate : ByteArray) : IO Unit := do
   let suite := CipherSuite.aes128GcmSha256
   let ageAdd ← need (SessionTicket.ageAddValue (ByteArray.mk #[1,2,3,4]))
@@ -825,6 +853,7 @@ public def main (args : List String) : IO Unit := do
   let chain ← result (TLS13.X509.PEM.decodeCertificates (← IO.FS.readFile certificatePath))
   let certificate ← need chain[0]?
   matrix certificate
+  malformedCertificateOffers certificate
   selectionCases certificate
   signingFailureCCS certificate
   declineEarlyData certificate

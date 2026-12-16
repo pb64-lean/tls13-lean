@@ -15,7 +15,7 @@ extern_lib tls13_native pkg := do
   let shimFiles := #[
     "aes_gcm_shim.c", "hacl_shim.c", "mlkem_shim.c",
     "nist_ec_curve.h", "nist_ec_params.h", "nist_ec_scalar.h", "nist_ec_shim.c",
-    "pbkdf2_shim.c", "random_shim.c", "rsa_shim.c", "signature_shim.c"
+    "pbkdf2_shim.c", "random_shim.c", "rsa_shim.c", "signature_shim.c", "tcp_shim.c"
   ]
   Job.async do
     for path in [buildScript, patch] do

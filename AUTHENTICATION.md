@@ -106,12 +106,14 @@ registered revisions. The pure API permits state copying. Cross-invocation
 replay prevention and ownership remain application responsibilities.
 
 `Tls.IO` gives one owner exclusive access to each transport and TLS state.
-It serializes state transitions, orders ciphertext delivery under a separate
-write lock and invalidates all aliases on fatal errors. It draws fresh inputs
-from `HaclStar.Random` and uses RFC 6979 for ECDSA. Before each nonempty
+It serializes state transitions and checks cancellation before queued readers
+and writers take ownership of their direction. A fatal error invalidates every
+alias. The runtime bounds local fatal-alert delivery to 100 ms and interrupts
+pending TCP operations through `HaclStar.TCP.abortAction`. It draws fresh inputs from
+`HaclStar.Random` and uses RFC 6979 for ECDSA. Before each nonempty
 application fragment it checks `TrafficKeys.shouldRekey` and proactively sends
 KeyUpdate at the threshold. AES-GCM has a hard limit of 2^24 records per
-directional key. The locks, transport and OS entropy source lie outside the
+directional key. Synchronization, transport and OS entropy lie outside the
 pure run proofs.
 
 The paired session contracts cover Ed25519, NIST ECDSA and RSA-PSS signing
@@ -131,18 +133,19 @@ outlive the logical lifetime of a secret.
 
 ## Assurance
 
-The [three exact audits](README.md#exact-assurance-audits) cover **87 production
-Lean modules** and **453 pinned principal theorem statements**. In namespace
-order `HaclStar`, `TLS13`, `Tls`, the module counts are 17, 25 and 45, and
-the theorem counts are 33, 64 and 356. All **35** `@[extern]` declarations
+The [three exact audits](README.md#exact-assurance-audits) cover **88 production
+Lean modules** and **456 pinned principal theorem statements**. In namespace
+order `HaclStar`, `TLS13`, `Tls`, the module counts are 18, 25 and 45, and
+the theorem counts are 34, 65 and 357. All **36** `@[extern]` declarations
 belong to `HaclStar`. Only `propext`, `Classical.choice` and `Quot.sound`
 are allowed. The production sources have no `sorry`, `admit` or `partial`.
 
 Of **43 Bazel test targets**, `bazel test //... --lockfile_mode=error` runs
-38 hermetic tests and the 3 audits. These tests include Wycheproof-inspired
-negative vectors and deterministic SplitMix64 mutation tests. The 2 manual
-gates, `//Test:client_openssl_interop_test` and `//Test:external_interop_test`,
-use loopback connections with OpenSSL, curl and, when available, Go 1.24+.
+38 tests and the 3 audits. They cover single-worker loopback TCP,
+Wycheproof-inspired negative vectors and deterministic SplitMix64 mutation
+tests. The two manual gates, `//Test:client_openssl_interop_test` and
+`//Test:external_interop_test`, use loopback connections with OpenSSL, curl
+and, when available, Go 1.24+.
 The [portable ASan/UBSan harness](README.md#native-sanitizers) separately
-exercises all 35 native entry points. These runtime checks complement the
+exercises all 36 native entry points. These runtime checks complement the
 kernel proofs and do not change their assumptions.

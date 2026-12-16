@@ -158,7 +158,8 @@ private def extension (kind : UInt16) (body : ByteArray) : Except String ByteArr
   return u16 kind ++ (← Handshake.encodeVector16 body)
 
 private def rawHello (suite : CipherSuite) (algorithms : Option (List UInt16))
-    (share : Option ByteArray) (offerGroups : Bool := true) : Except String Handshake.Message := do
+    (share : Option ByteArray) (offerGroups : Bool := true)
+    (extra : ByteArray := .empty) : Except String Handshake.Message := do
   let versions ← extension Handshake.supportedVersionsExtension
     (← Handshake.encodeVector8 (u16 Handshake.tls13Version))
   let groups ← extension Handshake.supportedGroupsExtension
@@ -176,7 +177,8 @@ private def rawHello (suite : CipherSuite) (algorithms : Option (List UInt16))
     (← Handshake.encodeVector8 ByteArray.empty) ++
     (← Handshake.encodeVector16 (u16 suite.code)) ++
     (← Handshake.encodeVector8 (ByteArray.empty.push 0)) ++
-    (← Handshake.encodeVector16 (versions ++ (if offerGroups then groups ++ keyShare else .empty) ++ signatures))
+    (← Handshake.encodeVector16 (versions ++ (if offerGroups then groups ++ keyShare else .empty) ++
+      signatures ++ extra))
   Handshake.frame Handshake.clientHelloType body
 
 private def expectMissing (state : Server.State) (wire : ByteArray) (required : UInt16) : IO Unit := do
@@ -221,12 +223,164 @@ private def retryCases (certificate : ByteArray) (suite : CipherSuite) : IO Unit
   | .error .keyExchangeFailed => pure ()
   | _ => throw (IO.userError "missing signature extension masked invalid key share")
 
+private def request (offers : List UInt16) (extra : ByteArray) : Except String Handshake.Message := do
+  let signatures ← extension 13 (← Handshake.encodeVector16 (Handshake.uint16ListBytes offers))
+  Handshake.frame Handshake.certificateRequestType
+    (ByteArray.mk #[0] ++ (← Handshake.encodeVector16 (signatures ++ extra)))
+
+/-- Both senders use the same leaf key for CertificateVerify and a different
+key for its X.509 signature. The last transmitted cert can be an intermediate,
+so omitting the root must not exempt that intermediate's signature. -/
+private def certificateOffers (path : String) (selfSigned : ByteArray) : IO Unit := do
+  let directory := (System.FilePath.mk path).parent.getD "."
+  let bundle ← result (TLS13.X509.PEM.decodeCertificates
+    (← IO.FS.readFile (directory / "signature-schemes.pem")))
+  let [leaf, legacy, pss, intermediate, root, sha256, sha384, p384, rollover] := bundle.toList
+    | throw (IO.userError "wrong signature scheme fixtures")
+  let anchor ← result (Identity.decodeCertificate root)
+  let trustStore : TLS13.X509.Chain.TrustStore := ⟨#[anchor]⟩
+  let now := (← result (Identity.decodeCertificate pss)).tbsCertificate.validity.notBefore.unixSeconds + 60
+  let suite := CipherSuite.aes128GcmSha256
+  let share := some (HaclStar.X25519.base (bytes 32 0x22))
+  let chain := #[leaf, intermediate]
+  let config := {serverConfig leaf suite with certificateChain := chain}
+  let startClient := fun certs => do
+    let identity ← result (Identity.createWithKey certs (.p256 (scalar 1)) .clientAuth now true)
+    result (Client.start {
+      clientRandom := bytes 32 0x11, x25519Private := bytes 32 0x22, cipherSuites := #[suite]
+      identity := some identity, peerAuth := some {trustStore, now, hostname := "localhost"}})
+  let certExtension := fun schemes => do
+    let bytes ← Handshake.encodeVector16 (Handshake.uint16ListBytes schemes)
+    extension 50 bytes
+  let cv := [Handshake.ecdsaSecp256r1Sha256]
+  let certs := [0x7a7a, Handshake.rsaPkcs1Sha256, Handshake.ed25519]
+  let extra ← result (certExtension certs)
+  let hello ← result (rawHello suite (some cv) share true extra)
+  let parsed ← result (Server.decodeClientHello hello)
+  let parsedReq ← result (Handshake.parseCertificateRequest (← result (request cv extra)))
+  check ((← result parsed.signatureAlgorithmsCert) == some certs.toArray &&
+    parsedReq.signatureAlgorithmsCert == some certs.toArray &&
+    parsed.signatureAlgorithms == cv.toArray && parsedReq.signatureAlgorithms == cv.toArray)
+    "certificate and CertificateVerify offers were conflated or lost unknown values"
+
+  -- A complete authenticated handshake in each case. The server requests
+  -- a client certificate but does not advertise SHA-1 in its extension 50.
+  let server := Server.start {config with clientAuth := some {trustStore, now, required := false}}
+  let flight ← result (Server.feed server (← result (Record.encodePlaintext .handshake hello.encoded)))
+  for (clientLeaf, selected) in [(leaf, true), (pss, true), (legacy, false)] do
+    let client ← startClient #[clientLeaf, intermediate]
+    let response ← result (Client.feed {client.state with transcript := hello.encoded} flight.wireBytes)
+    let done ← result (Server.feed flight.state response.wireBytes)
+    check (done.state.connected && response.state.connected &&
+      response.state.verifiedPeerChain?.isSome && done.state.verifiedPeerChain?.isSome == selected)
+      "wrong client chain selected in authenticated handshake"
+
+  -- Vary peer offers independently in protected CertificateRequest messages
+  -- and ClientHellos. Start both parsers in genuine handshake epochs.
+  let initial ← startClient chain
+  let (_, records) ← result (({} : Record.Decoder).feed flight.wireBytes)
+  let header ← result (Record.encodePlaintext .handshake records[0]!.fragment)
+  let accepted ← result (Client.feed {initial.state with transcript := hello.encoded} header)
+  let ee ← result Handshake.encodeEncryptedExtensions
+  let keys ← need accepted.state.readKeys?
+  let sendRequest := fun (state : Client.State) msg => do
+    let (_, wire) ← result (Record.seal keys .handshake (ee.encoded ++ Handshake.Message.encoded msg))
+    pure (Client.feed state wire)
+  for malformed in [ByteArray.empty, ⟨#[0]⟩, ⟨#[0,0]⟩, ⟨#[0,1,4]⟩,
+      ⟨#[0,4,4,1]⟩, ⟨#[0,2,4,1,0]⟩] do
+    let bad ← result (extension 50 malformed)
+    let msg ← result (rawHello suite (some cv) none true bad)
+    let .error (.malformed _) := Handshake.parseClientHelloDetailed msg
+      | throw (IO.userError "ClientHello accepted malformed signature_algorithms_cert")
+    let wire ← result (Record.encodePlaintext .handshake msg.encoded)
+    let .error s := Server.feed server wire
+      | throw (IO.userError "malformed signature_algorithms_cert reached HRR")
+    let .error c := ← sendRequest accepted.state (← result (request cv bad))
+      | throw (IO.userError "CertificateRequest accepted malformed signature_algorithms_cert")
+    check (s.fatalAlertDescription? == some 50 && c.fatalAlertDescription? == some 50)
+      "malformed signature_algorithms_cert did not produce decode_error"
+
+  -- The RSA intermediate was reissued twice by the same P-384 root.
+  -- Its SHA-256 signature is valid X.509 but cannot satisfy 0x0403, even
+  -- when the root is omitted. SHA-384 needs a known P-384 issuer for 0x0503.
+  let ecRoot ← result (Identity.decodeCertificate p384)
+  let first ← result (Identity.decodeCertificate leaf)
+  for der in [sha256, sha384] do
+    let ca ← result (Identity.decodeCertificate der)
+    let _ ← result (TLS13.X509.Chain.validate now first #[ca] ⟨#[ecRoot]⟩)
+  let ec256 := [Handshake.rsaPkcs1Sha256, Handshake.ecdsaSecp256r1Sha256]
+  let ec384 := [Handshake.rsaPkcs1Sha256, Handshake.ecdsaSecp384r1Sha384]
+  for (candidate, algorithms, certAlgorithms, wanted) in [
+      (#[leaf, sha256], cv, some ec256, false),
+      (#[leaf, sha256], ec256, none, false),
+      (#[leaf, sha256, p384], cv, some ec256, false),
+      -- The P-256 rollover CA has the P-384 root's name but did not sign 8105.
+      (#[leaf, sha256, rollover], cv, some ec256, false),
+      (#[leaf, sha256, rollover], ec256, none, false),
+      (#[leaf, sha384], cv, some ec384, false),
+      (#[leaf, sha384, p384], cv, some ec384, true),
+      (chain, cv, none, false),
+      (chain, cv ++ certs, none, true),
+      (chain, cv ++ certs, some [0x0807], false),
+      (chain, cv, some [0x0401], false),
+      (chain, cv, some certs, true),
+      (chain, [0x0807], some (cv ++ certs), false),
+      (#[legacy], cv, none, false),
+      (#[legacy], cv ++ [0x0201], none, true),
+      (#[legacy], cv ++ [0x0201], some certs, false),
+      (#[legacy], cv, some [0x0201], true),
+      (#[pss, intermediate], cv, some [0x0807,0x0809], false),
+      (#[pss, intermediate], cv, some [0x0807,0x0804], true)] do
+    let ext ← match certAlgorithms with
+      | none => pure ByteArray.empty
+      | some schemes => result (certExtension schemes)
+    let msg ← result (rawHello suite (some algorithms) share true ext)
+    let wire ← result (Record.encodePlaintext .handshake msg.encoded)
+    match Server.feed {server with certificateChain := candidate} wire with
+    | .error .noSupportedSignatureScheme => check (!wanted) "server rejected matching chain"
+    | .ok _ => check wanted "server sent a disallowed chain"
+    | .error err => throw (IO.userError s!"unexpected server error {err}")
+    let client ← startClient candidate
+    let requested ← result (← sendRequest {accepted.state with identity := client.state.identity}
+      (← result (request algorithms ext)))
+    check (requested.state.clientCredential?.isSome == wanted)
+      "client ignored the certificate signature offer"
+
+  -- The self-signed P-256 certificate's signature is outside this list.
+  let self ← result (Identity.decodeCertificate selfSigned)
+  check (Identity.chainSignaturesOffered #[self] #[0x0807] &&
+    !Identity.chainSignaturesOffered #[{self with signature := .empty}] #[0x0807])
+    "self-issued and self-signed certificates were conflated"
+  check (Identity.chainSignaturesOffered #[self, anchor] #[0x0403] &&
+    !Identity.chainSignaturesOffered #[self, {anchor with signature := .empty}] #[0x0403])
+    "terminal self-issued CA was presumed to be a trust anchor"
+
+  -- As in the X.509 scheme tests, vary only the parsed issuer's SPKI.
+  -- Identical DER in a different certificate has a different cursor offset.
+  let child ← result (Identity.decodeCertificate pss)
+  let issuer ← result (Identity.decodeCertificate intermediate)
+  let tbs := issuer.tbsCertificate
+  let pssIssuer := fun parameters =>
+    let algorithm := {child.signatureAlgorithm with parameters}
+    let spki := {tbs.subjectPublicKeyInfo with algorithm}
+    {issuer with tbsCertificate := {tbs with subjectPublicKeyInfo := spki}}
+  let params ← need child.signatureAlgorithm.parameters
+  let moved := {params with offset := params.offset + 1}
+  for key in [pssIssuer none, pssIssuer (some moved)] do
+    check (Identity.chainSignaturesOffered #[child, key] #[0x0809, 0x0807] &&
+      !Identity.chainSignaturesOffered #[child, key] #[0x0804, 0x0807])
+      "RSA-PSS issuer restrictions or key OID were ignored"
+  check (!Identity.chainSignaturesOffered #[child] #[0x0804] &&
+    Identity.chainSignaturesOffered #[child] #[0x0804, 0x0809])
+    "assumed an RSA-PSS issuer's key OID despite an omitted issuer"
+
 public def main (args : List String) : IO Unit := do
   let some path := args.head? | throw (IO.userError "P-256 certificate path required")
   let chain ← result (TLS13.X509.PEM.decodeCertificates (← IO.FS.readFile path))
   let certificate ← need chain[0]?
   zeroSRetry
   derCases
+  certificateOffers path certificate
   for suite in CipherSuite.all do
     fullHandshake certificate suite
     retryCases certificate suite

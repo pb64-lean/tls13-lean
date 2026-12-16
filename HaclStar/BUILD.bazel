@@ -32,6 +32,7 @@ cc_library(
         "shim/random_shim.c",
         "shim/rsa_shim.c",
         "shim/signature_shim.c",
+        "shim/tcp_shim.c",
     ],
     copts = [
         "-std=gnu11",
@@ -73,6 +74,7 @@ lean_library(
         "Random.lean",
         "Sha256.lean",
         "Signature.lean",
+        "TCP.lean",
     ],
     deps = [":hacl_shim"],
 )
@@ -195,6 +197,7 @@ lean_assurance_test(
         "HaclStar.hmacSha384",
         "HaclStar.hmacSha512",
         "HaclStar.Random.rawBytes",
+        "HaclStar.TCP.abortAction",
         "HaclStar.P256.ecdh",
         "HaclStar.P256.publicKey",
         "HaclStar.Pbkdf2.Native.hmacSha256",
@@ -233,6 +236,7 @@ lean_assurance_test(
         "HaclStar.hmacSha384": "all:standard:tls13_hacl_hmac_sha384",
         "HaclStar.hmacSha512": "all:standard:tls13_hacl_hmac_sha512",
         "HaclStar.Random.rawBytes": "all:standard:tls13_os_random_bytes",
+        "HaclStar.TCP.abortAction": "all:standard:tls13_tcp_abort_action",
         "HaclStar.P256.ecdh": "all:standard:tls13_hacl_p256_ecdh",
         "HaclStar.P256.publicKey": "all:standard:tls13_hacl_p256_public_key",
         "HaclStar.Pbkdf2.Native.hmacSha256": "all:standard:tls13_hacl_pbkdf2_hmac_sha256",

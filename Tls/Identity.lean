@@ -39,6 +39,71 @@ def decodeCertificate (der : ByteArray) : Except String TLS13.X509.Certificate :
     if certificate.tbsCertificate.version == .v3 then .ok certificate
     else .error "TLS requires X.509v3 certificates"
 
+open TLS13.X509 in
+/-- Match the issuer's X.509 signature, independently of the leaf's TLS
+signing key. A supplied issuer binds ECDSA to its curve and distinguishes
+rsa_pss_rsae from rsa_pss_pss (RFC 9846 §4.3.3). -/
+private def signatureOffered (alg : AlgorithmIdentifier)
+    (issuer : Option SubjectPublicKeyInfo) (offers : Array UInt16) : Bool := Id.run do
+  let compatible := fun (scheme : Signing.Scheme) =>
+    offers.contains scheme.code && issuer.all (Signature.certificateVerifySchemeCompatible scheme)
+  if alg.oid == OID.ed25519 then return compatible .ed25519
+  if alg.oid == ⟨#[1,3,101,113]⟩ then
+    return alg.parameters.isNone && offers.contains 0x0808 &&
+      issuer.all (·.algorithm.oid == alg.oid)
+  -- The ECDSA signature OID identifies only the digest. The issuer's
+  -- public key must identify the curve for these three TLS schemes.
+  let ecdsa := fun (scheme : Signing.Scheme) => issuer.isSome && compatible scheme
+  if alg.oid == OID.ecdsaWithSha256 then return ecdsa .ecdsaSecp256r1Sha256
+  if alg.oid == OID.ecdsaWithSha384 then return ecdsa .ecdsaSecp384r1Sha384
+  if alg.oid == OID.ecdsaWithSha512 then return ecdsa .ecdsaSecp521r1Sha512
+  if alg.oid == OID.rsassaPss then
+    let .ok params := Signature.parsePSSSignatureParameters alg | return false
+    let (rsae, pss) : Signing.Scheme × Signing.Scheme := match params.hash with
+      | .sha256 => (.rsaPssRsaeSha256, .rsaPssPssSha256)
+      | .sha384 => (.rsaPssRsaeSha384, .rsaPssPssSha384)
+      | .sha512 => (.rsaPssRsaeSha512, .rsaPssPssSha512)
+    -- An omitted issuer leaves the key OID unknown. Do not guess a
+    -- particular variant from the child's key or the signature OID.
+    if issuer.isNone then return compatible rsae && compatible pss
+    -- Compare DER bytes only. Parsed TLVs also retain their input offsets,
+    -- which differ between the issuer's SPKI and the child's signature.
+    return compatible rsae || (compatible pss && issuer.all fun key =>
+      key.algorithm.parameters.all fun p => alg.parameters.any (·.encoded == p.encoded))
+  if alg.oid == ⟨#[1,2,840,10045,4,1]⟩ then
+    return alg.parameters.isNone && offers.contains 0x0203 &&
+      issuer.all (·.algorithm.oid == OID.ecPublicKey)
+  unless issuer.all (·.algorithm.oid == OID.rsaEncryption) do return false
+  if alg.oid == ⟨#[1,2,840,113549,1,1,5]⟩ || alg.oid == ⟨#[1,3,14,3,2,29]⟩ then
+    return offers.contains 0x0201 &&
+      alg.parameters.all (fun p => p.tag == DER.Tag.null && p.contents.isEmpty)
+  return match Signature.pkcs1SignatureHash? alg with
+    | some .sha256 => offers.contains 0x0401
+    | some .sha384 => offers.contains 0x0501
+    | some .sha512 => offers.contains 0x0601
+    | none => false
+
+open TLS13.X509 in
+/-- RFC 9846 §4.5.1.2. Check every transmitted signature, including that
+on the last intermediate when the root was omitted. We do not know the peer's
+trust anchors. Exempt provably self-signed certificates only, since equal
+names alone do not distinguish a self-signature from a CA key rollover. -/
+def chainSignaturesOffered (chain : Array Certificate) (offers : Array UInt16) : Bool := Id.run do
+  for i in [:chain.size] do
+    let cert := chain[i]!
+    let tbs := cert.tbsCertificate
+    -- A rollover CA can reuse the issuer name with a different key and curve.
+    let issuer := chain[i+1]?.filter fun next =>
+      next.tbsCertificate.subject.matchesKey tbs.issuer.comparisonKey &&
+        Signature.verifyX509 cert.signatureAlgorithm next.tbsCertificate.subjectPublicKeyInfo
+          tbs.encoded cert.signature
+    if signatureOffered cert.signatureAlgorithm (issuer.map (·.tbsCertificate.subjectPublicKeyInfo))
+        offers then continue
+    unless cert.isSelfIssued do return false
+    unless Signature.verifyX509 cert.signatureAlgorithm tbs.subjectPublicKeyInfo
+      tbs.encoded cert.signature do return false
+  return true
+
 /-- Access the seed of an Ed25519 identity without treating other key
 representations as Ed25519 seeds. -/
 def ed25519Seed? (identity : Identity) : Option ByteArray :=

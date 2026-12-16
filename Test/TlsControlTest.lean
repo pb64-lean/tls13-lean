@@ -209,12 +209,79 @@ private def largeLeaf (leaf signer : ByteArray) (bodySize : Nat := 1048576) : IO
     let signed := tlv .sequence (head ++ amended)
     let signature := HaclStar.Signature.ed25519Sign signer signed
     tlv .sequence (signed ++ fields[1]!.encoded ++ tlv .bitString (ByteArray.mk #[0] ++ signature))
-  -- At either size every amended TLV has three long-form length octets.
-  let overhead := (issue 262144).size - 262144
+  -- Match the DER length widths at the requested size.
+  let overhead := (issue bodySize).size - bodySize
   let leaf := issue (bodySize - 9 - overhead)
   check ((← get (Handshake.encodeCertificate #[leaf])).body.size == bodySize)
     "fixture missed target Certificate body size"
   pure leaf
+
+/-- A single Ed25519 leaf with a SHA-256 PSK costs 62 extra bytes in the
+ticket plaintext (20 header, 33 PSK, 1 flag, 8 lengths/counts). Check the
+exact provider bound and one byte over it in complete request-only handshakes. -/
+private def requestedTicketLimit (config : Server.Config) (policy : Server.ClientAuthPolicy)
+    (clientLeaf signer clientSeed : ByteArray) : IO Unit := do
+  let ring : SessionTicket.KeyRing := {keys := #[⟨bytes 4 5, bytes 32 6⟩]}
+  for extra in [0, 1] do
+    -- The Certificate body adds nine bytes of framing around the DER.
+    let leaf ← largeLeaf clientLeaf signer (HaclStar.AesGcm.maxPlaintextBytes - 62 + 9 + extra)
+    let identity ← get (Identity.create #[leaf] clientSeed .clientAuth policy.now true)
+    let tickets := SessionTicket.authenticatedConfig ring (bytes 12 extra.toUInt8) (bytes 4 7)
+      (policy.now * 1_000_000_000)
+    let server := Server.start {config with
+      clientAuth := none, requestClientCertificate := true, ticketConfig := some tickets}
+    let hello ← get (Client.start {
+      clientRandom := bytes 32 1, x25519Private := bytes 32 2, identity := some identity
+      cipherSuites := #[.aes128GcmSha256]
+      peerAuth := some {trustStore := policy.trustStore, now := policy.now, hostname := "localhost"} })
+    let flight ← get (Server.feed server hello.wireBytes)
+    let response ← get (Client.feed hello.state flight.wireBytes)
+    let done ← get (Server.feed flight.state response.wireBytes)
+    check (done.state.connected && done.state.peerIdentity == some {certificates := #[leaf]} &&
+      done.state.pendingRequestedTicket.isNone && done.state.pendingPeerIdentity.isNone)
+      "ticket size changed the accepted request-only identity or retained pending state"
+    if extra == 1 then
+      check (done.wireBytes.isEmpty && done.state.writeKeys? == flight.state.writeKeys?)
+        "oversized identity emitted a ticket or consumed an application nonce"
+    let data ← get (Server.sealApplication done.state "after Finished".toUTF8)
+    let received ← get (Client.feed response.state (done.wireBytes ++ data.wireBytes))
+    check (received.plaintext == "after Finished".toUTF8 && received.state.receivedTickets.size == 1 - extra)
+      "ticket size boundary broke application traffic or ticket emission"
+    if extra == 0 then
+      let ticket := received.state.receivedTickets[0]!.ticket
+      check (ticket.size == HaclStar.AesGcm.maxPlaintextBytes + 32 &&
+        (tickets.open ticket).any (·.peerCertificates == #[leaf]))
+        "maximum-size session ticket did not preserve the peer certificate"
+
+/-- The wire format permits an empty signature. A malformed length still
+fails parsing, whereas an empty Ed25519 signature reaches verification. -/
+private def certificateVerifyAlerts (client : Client.State) (server : Server.State)
+    (serverChain : Array ByteArray) (clientLeaf : ByteArray) : IO Unit := do
+  let extensions ← get Handshake.encodeEncryptedExtensions
+  let serverCert ← get (Handshake.encodeCertificate serverChain)
+  let clientCert ← get (Handshake.encodeClientCertificate #[clientLeaf])
+  for (body, code) in [(ByteArray.mk #[8,7,0,0], 51), (ByteArray.mk #[8,7,0,1], 50)] do
+    let verify ← get (Handshake.frame Handshake.certificateVerifyType body)
+    let (_, toClient) ← get (Record.seal client.readKeys?.get! .handshake
+      (extensions.encoded ++ serverCert.encoded ++ verify.encoded))
+    let (_, toServer) ← get (Record.seal server.readKeys?.get! .handshake
+      (clientCert.encoded ++ verify.encoded))
+    let .error c := Client.feedWithFailure client toClient
+      | throw (IO.userError "client accepted invalid CertificateVerify")
+    let .error s := Server.feedWithFailure server toServer
+      | throw (IO.userError "server accepted invalid CertificateVerify")
+    check (c.error.fatalAlertDescription? == some code && s.error.fatalAlertDescription? == some code)
+      s!"wrong CertificateVerify alert, expected {code}, got {c.error} and {s.error}"
+    if code == 51 then
+      check ((c.error matches .certificateVerifyFailed) && (s.error matches .clientCertificateVerifyFailed))
+        "empty signature bypassed verification"
+    let clientAlert ← get (Client.sealFatalAlert c.state c.error.fatalAlertDescription?.get!)
+    let serverAlert ← get (Server.sealFailureAlert s.state s.error)
+    for (wire, keys) in [(clientAlert.wireBytes, server.readKeys?), (serverAlert.wireBytes, server.writeKeys?)] do
+      let (_, records) ← get (({} : Record.Decoder).feed wire)
+      let (_, plain) ← get (Record.open keys.get! records[0]!)
+      check (records.size == 1 && plain.contentType == .alert && plain.fragment == ByteArray.mk #[2,code])
+        "wrong protected CertificateVerify alert"
 
 /-- Reuse the same test read epoch for both parsers. Inspect the representation
 at each byte so copying the growing prefix would fail deterministically. -/
@@ -331,8 +398,10 @@ def main (args : List String) : IO Unit := do
   let now := root.tbsCertificate.validity.notBefore.unixSeconds + 3600
   let trust : Chain.TrustStore := { anchors := #[root] }
   let clientLeaf ← certificate clientPath
-  let leaf ← largeLeaf clientLeaf (← key rootKey)
-  let identity ← get (Identity.create #[leaf] (← key clientKey) .clientAuth now true)
+  let signer ← key rootKey
+  let clientSeed ← key clientKey
+  let leaf ← largeLeaf clientLeaf signer
+  let identity ← get (Identity.create #[leaf] clientSeed .clientAuth now true)
   let policy : Server.ClientAuthPolicy := { trustStore := trust, now }
   let config : Server.Config := {
     serverRandom := bytes 32 3, x25519Private := bytes 32 4
@@ -344,11 +413,13 @@ def main (args : List String) : IO Unit := do
     peerAuth := some {trustStore := trust, now, hostname := "localhost"} })
   let flight ← get (Server.feed initial hello.wireBytes)
   handshakeLimits hello initial flight
-  tinyFragments hello.state flight.state (← largeLeaf clientLeaf (← key rootKey) 70000)
+  requestedTicketLimit config policy clientLeaf signer clientSeed
+  tinyFragments hello.state flight.state (← largeLeaf clientLeaf signer 70000)
   certificateCount flight.state policy
   interruptedAlerts hello.state initial
   let (_, records) ← get (({} : Record.Decoder).feed flight.wireBytes)
   let reader ← get (Client.feed hello.state records[0]!.encode)
+  certificateVerifyAlerts reader.state flight.state config.certificateChain clientLeaf
   interruptedAlerts reader.state flight.state
   retryAndSigningFailure hello initial (← get (Handshake.decode records[0]!.fragment)) reader.state
   fatalAlerts hello.state initial

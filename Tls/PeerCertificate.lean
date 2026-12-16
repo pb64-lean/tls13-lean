@@ -193,12 +193,8 @@ theorem decodeTLS13_bound {message : Handshake.Message} {identity : Identity}
 
 /-- Receiving CertificateVerify permits an empty vector syntactically. Its
 scheme is checked before the actual verifier rejects an empty signature. -/
-def decodeCertificateVerify (message : Handshake.Message) : Except String Handshake.CertificateVerify := do
-  unless message.msgType == Handshake.certificateVerifyType do throw "expected CertificateVerify"
-  let (algorithm, reader) ← ({bytes := message.body} : Handshake.Reader).readUInt16
-  let (signature, reader) ← reader.readVector16
-  reader.requireEnd "CertificateVerify"
-  pure {algorithm, signature, encoded := message.encoded}
+def decodeCertificateVerify (message : Handshake.Message) : Except String Handshake.CertificateVerify :=
+  Handshake.parseCertificateVerify message
 
 def supportedLeaf : TLS13.X509.PublicKey → Bool
   | .unsupported => false

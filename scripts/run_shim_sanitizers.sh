@@ -43,6 +43,9 @@ if [[ $(uname -s) == Linux ]]; then
         fi
     fi
     export ASAN_OPTIONS="$ASAN_OPTIONS:detect_leaks=$detect_leaks"
+elif [[ $(uname -s) == Darwin ]]; then
+    # Let the shim find the harness's uv_fileno stub via dlsym.
+    harness_flags+=(-Wl,-export_dynamic)
 fi
 
 echo "Testing portable shims with $cc ${flags[*]}"

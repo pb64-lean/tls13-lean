@@ -14,7 +14,12 @@
 #endif
 
 #define LEAN_EXPORT
-enum { LeanMaxCtorTag = 243, LeanScalarArray = 248, LeanString = 249 };
+#define LEAN_VERSION_MAJOR 4
+#define LEAN_VERSION_MINOR 35
+#define LEAN_VERSION_PATCH 0
+#define LEAN_VERSION_IS_RELEASE 1
+enum { LeanMaxCtorTag = 243, LeanClosure = 245, LeanScalarArray = 248, LeanString = 249,
+       LeanExternal = 254 };
 
 typedef struct {
   int m_rc;
@@ -50,6 +55,35 @@ static inline lean_object *lean_box(size_t n) {
 static inline bool lean_is_scalar(lean_object *o) {
   return ((uintptr_t)o & 1) != 0;
 }
+
+static inline size_t lean_unbox(lean_object *o) {
+  assert(lean_is_scalar(o));
+  return (size_t)o >> 1;
+}
+
+typedef struct {
+  lean_object m_header;
+  void *m_fun;
+  uint16_t m_arity, m_num_fixed;
+  lean_object *m_objs[];
+} lean_closure_object;
+
+typedef struct lean_external_class lean_external_class;
+static inline bool lean_is_external(lean_object *o) {
+  return o->m_tag == LeanExternal;
+}
+lean_external_class *lean_get_external_class(lean_object *o);
+void *lean_get_external_data(lean_object *o);
+static inline bool lean_io_result_is_ok(b_lean_obj_arg o) {
+  return o->m_tag == 0;
+}
+static inline lean_object *lean_io_result_get_value(b_lean_obj_arg o) {
+  assert(lean_io_result_is_ok(o));
+  return ((lean_ctor_object *)o)->m_objs[0];
+}
+lean_obj_res lean_alloc_closure(void *fun, unsigned arity, unsigned fixed);
+void lean_closure_set(lean_object *o, unsigned i, lean_obj_arg value);
+lean_obj_res lean_decode_io_error(int error, b_lean_obj_arg file);
 
 static inline size_t lean_sarray_size(b_lean_obj_arg o) {
   assert(!lean_is_scalar(o) && o->m_tag == LeanScalarArray && o->m_other == 1);

@@ -4,6 +4,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #if defined(__linux__)
 #include <errno.h>
 #include <sys/random.h>
@@ -47,6 +49,7 @@ Obj tls13_mlkem768_keygen(Obj);
 Obj tls13_mlkem768_encapsulate(Obj, Obj);
 Obj tls13_mlkem768_decapsulate(Obj, Obj);
 Obj tls13_os_random_bytes(size_t);
+Obj tls13_tcp_abort_action(Obj);
 
 /* No arena or object pooling. The byte following a payload (even a zero-byte
  * payload) lands in an ASan red zone. Track leaks even on systems without LSan. */
@@ -145,8 +148,11 @@ void lean_dec_ref(Obj o) {
       for (size_t i = 0; i < expected_wipe; ++i) assert(lean_sarray_cptr(o)[i] == 0);
       expected_wipe = SIZE_MAX;
     }
+  } else if (o->m_tag == LeanClosure) {
+    lean_closure_object *c = (lean_closure_object *)o;
+    for (unsigned i = 0; i < c->m_num_fixed; ++i) lean_dec(c->m_objs[i]);
   } else {
-    assert(o->m_tag == LeanString);
+    assert(o->m_tag == LeanString || o->m_tag == LeanExternal);
   }
   --live_objects;
   free(o);
@@ -594,6 +600,110 @@ static void test_rsa(void) {
   finish_case();
 }
 
+/* Model the runtime's class and loop barrier, then use real POSIX sockets. */
+struct uv_handle_s { int fd; };
+struct lean_external_class { int tag; };
+static lean_external_class tcp_class, other_class;
+static const struct uv_handle_s *synchronized_handle;
+
+typedef struct {
+  lean_object header;
+  lean_external_class *cls;
+  const struct uv_handle_s *handle;
+} test_socket;
+
+static Obj make_external(lean_external_class *cls, const struct uv_handle_s *handle) {
+  test_socket *s = (test_socket *)allocate(sizeof(test_socket), LeanExternal, 0);
+  s->cls = cls;
+  s->handle = handle;
+  return &s->header;
+}
+
+lean_external_class *lean_get_external_class(Obj o) {
+  assert(lean_is_external(o));
+  return ((test_socket *)o)->cls;
+}
+
+void *lean_get_external_data(Obj o) {
+  assert(lean_get_external_class(o) == &tcp_class);
+  return &((test_socket *)o)->handle;
+}
+
+Obj lean_uv_tcp_new(void) {
+  return lean_io_result_mk_ok(make_external(&tcp_class, NULL));
+}
+
+Obj lean_uv_tcp_getpeername(Obj o) {
+  assert(lean_get_external_class(o) == &tcp_class);
+  assert(!synchronized_handle);
+  synchronized_handle = ((test_socket *)o)->handle;
+  if (!synchronized_handle)
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("not connected")));
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+int uv_fileno(const struct uv_handle_s *handle, int *fd) {
+  assert(handle && handle == synchronized_handle);
+  synchronized_handle = NULL;
+  *fd = handle->fd;
+  return *fd < 0 ? -1 : 0;
+}
+
+Obj lean_alloc_closure(void *fun, unsigned arity, unsigned fixed) {
+  assert(fun && arity == 3 && fixed == 2);
+  Obj o = allocate(sizeof(lean_closure_object) + fixed * sizeof(Obj), LeanClosure, 0);
+  lean_closure_object *c = (lean_closure_object *)o;
+  c->m_fun = fun;
+  c->m_arity = arity;
+  c->m_num_fixed = fixed;
+  for (unsigned i = 0; i < fixed; ++i) c->m_objs[i] = NULL;
+  return o;
+}
+
+void lean_closure_set(Obj o, unsigned i, Obj value) {
+  lean_closure_object *c = (lean_closure_object *)o;
+  assert(o->m_tag == LeanClosure && i < c->m_num_fixed && !c->m_objs[i] && value);
+  c->m_objs[i] = value;
+}
+
+Obj lean_decode_io_error(int error, Obj file) {
+  assert(error != 0 && file == NULL);
+  return lean_mk_io_user_error(lean_mk_string("socket shutdown failed"));
+}
+
+static void test_tcp_abort(void) {
+  assert(own(tls13_tcp_abort_action(lean_box(0)))->m_tag == 1);
+  assert(own(tls13_tcp_abort_action(lean_mk_string("")))->m_tag == 1);
+  assert(own(tls13_tcp_abort_action(make_external(&other_class, NULL)))->m_tag == 1);
+  assert(own(tls13_tcp_abort_action(make_external(&tcp_class, NULL)))->m_tag == 1);
+  finish_case();
+  int sockets[2];
+  assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+  for (int mode = 0; mode < 3; ++mode) {
+    struct uv_handle_s handle = {mode == 0 ? -1 : sockets[0]};
+    Obj socket = make_external(&tcp_class, &handle);
+    Obj result = own(tls13_tcp_abort_action(socket));
+    assert(result->m_tag == (mode == 0 ? 1 : 0));
+    /* Mode 1 drops the action without invoking it. Mode 2 transfers
+     * ownership of the captured arguments to the callback. */
+    if (mode == 2) {
+      lean_closure_object *c = (lean_closure_object *)field(result, 0, 0);
+      assert(c->m_header.m_tag == LeanClosure && c->m_objs[0] == socket);
+      assert(lean_unbox(c->m_objs[1]) == (size_t)sockets[0]);
+      c->m_num_fixed = 0;
+      Obj (*run)(Obj, Obj, Obj) = c->m_fun;
+      Obj done = own(run(c->m_objs[0], c->m_objs[1], lean_box(0)));
+      assert(field(done, 0, 0) == lean_box(0));
+      char byte;
+      assert(recv(sockets[1], &byte, 1, MSG_DONTWAIT) == 0);
+    }
+    assert(!synchronized_handle);
+    finish_case();
+  }
+  /* Only the runtime owns close, even after invoking the action. */
+  assert(close(sockets[0]) == 0 && close(sockets[1]) == 0);
+}
+
 int main(void) {
 #ifdef TLS13_CHECK_ASAN_HEAP
   initial_heap_bytes = __sanitizer_get_current_allocated_bytes();
@@ -605,6 +715,7 @@ int main(void) {
   test_mlkem();
   test_random();
   test_rsa();
-  puts("All 35 Lean FFI bindings passed sanitizer and ownership checks.");
+  test_tcp_abort();
+  puts("All 36 Lean FFI bindings passed sanitizer and ownership checks.");
   return 0;
 }

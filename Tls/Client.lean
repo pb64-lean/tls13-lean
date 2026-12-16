@@ -152,6 +152,7 @@ inductive Error where
   | protocolVersion (message : String)
   | illegalParameter (message : String)
   | noApplicationProtocol
+  | missingRequiredExtension (extType : UInt16)
   | unsupportedExtension (extType : UInt16)
   | certificateVerifySchemeMismatch (algorithm : UInt16)
   | certificateVerifyFailed
@@ -204,6 +205,7 @@ def render : Error → String
   | .illegalParameter message => s!"TLS illegal_parameter: {message}"
   | .noApplicationProtocol =>
       "TLS no_application_protocol: server did not negotiate a required ALPN protocol"
+  | .missingRequiredExtension extType => s!"TLS missing_extension: {extType}"
   | .unsupportedExtension extType => s!"TLS unsupported_extension: {extType}"
   | .certificateVerifySchemeMismatch algorithm =>
       s!"TLS illegal_parameter: CertificateVerify scheme {algorithm} \
@@ -229,6 +231,7 @@ def fatalAlertDescription? : Error → Option UInt8
   | .protocolVersion _ => some 70
   | .illegalParameter _ => some 47
   | .noApplicationProtocol => some 120
+  | .missingRequiredExtension _ => some 109
   | .unsupportedExtension _ => some 110
   | .certificateVerifySchemeMismatch _ => some 47
   | .certificateVerifyFailed => some 51
@@ -403,6 +406,7 @@ private def liftServerHandshake {α : Type} (phase : Phase)
     | .malformed reason => .handshakeCodec reason
     | .protocolVersion reason => .protocolVersion reason
     | .illegalParameter reason => .illegalParameter reason
+    | .missingRequiredExtension extType => .missingRequiredExtension extType
     | .unsupportedExtension extType => .unsupportedExtension extType
     | .unexpectedHandshake actual => .unexpectedHandshake phase actual
 
@@ -902,9 +906,11 @@ The leaf came from the validated local identity, never from the peer. -/
 def requestedAlgorithms (state : State) (request : Handshake.CertificateRequest) :
     Array UInt16 := Id.run do
   let some identity := state.identity | return #[]
-  let some leaf := identity.certificateChain[0]? | return #[]
-  let .ok parsed := Identity.decodeCertificate leaf | return #[]
-  if request.matchesExtensions parsed.tbsCertificate.extensions then
+  let .ok chain := identity.certificateChain.mapM Identity.decodeCertificate | return #[]
+  let some leaf := chain[0]? | return #[]
+  let offers := request.signatureAlgorithmsCert.getD request.signatureAlgorithms
+  if request.matchesExtensions leaf.tbsCertificate.extensions &&
+      Identity.chainSignaturesOffered chain offers then
     return request.signatureAlgorithms
   return #[]
 

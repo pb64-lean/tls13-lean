@@ -39,8 +39,9 @@ noncomputable def serverAlpn (state : Server.State) (hello : Handshake.ClientHel
 def ServerRequest (state : Server.State) (bytes : ByteArray) : Prop :=
   Server.certificateRequestFlight state = .ok bytes
 
-def ServerCredential (state : Server.State) (spki : SubjectPublicKeyInfo) : Prop :=
-  Server.checkCertificateConfig state = .ok spki
+def ServerCredential (state : Server.State) (hello : Handshake.ClientHello)
+    (spki : SubjectPublicKeyInfo) : Prop :=
+  Server.checkCertificateConfig state hello = .ok spki
 
 /-- Exact certificate-signing inputs of one successful server flight. -/
 structure ServerEmission (call : ServerCall) where
@@ -57,7 +58,7 @@ structure ServerEmission (call : ServerCall) where
   transcript : ByteArray
   signature : ByteArray
   keySelected : call.before.signingKey = some key
-  credential : ServerCredential call.before spki
+  credential : ServerCredential call.before call.hello spki
   schemeSelected : Server.checkSignatureOffer call.before call.hello spki = .ok scheme
   exchange : ServerExchange call.before call.hello call.group publicShare sharedSecret
   helloEncoded : Handshake.encodeServerHello call.before.serverRandom

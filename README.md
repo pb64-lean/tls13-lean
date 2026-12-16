@@ -5,7 +5,7 @@
 
 A **TLS 1.3 (RFC 9846)** implementation in **Lean 4**. Use the single-owner `Tls.IO` runtime for authenticated connections over TCP or a custom transport. The underlying sans-I/O client and server state machines are also available directly. Three exact Bazel assurance targets check the executable protocol and its kernel-checked theorems (`bazel test //...`).
 
-TLS state transitions, wire codecs, key-schedule derivations, padding/PSS/DER validation, and X.509 path verification are pure Lean. The `HaclStar` FFI package isolates the native primitives and OS entropy source.
+TLS state transitions, wire codecs, key-schedule derivations, padding/PSS/DER validation, and X.509 path verification are pure Lean. The `HaclStar` FFI package isolates the native primitives, OS entropy source and TCP shutdown hook.
 
 The TLS implementation and its cryptographic primitives link no OpenSSL. The Lean runtime (`libleanshared.so`) may transitively link system libraries, including OpenSSL, depending on the Lean distribution.
 
@@ -18,7 +18,7 @@ The TLS implementation and its cryptographic primitives link no OpenSSL. The Lea
 | **Cipher suites** | `TLS_AES_128_GCM_SHA256` (`0x1301`), `TLS_AES_256_GCM_SHA384` (`0x1302`), `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`) |
 | **Key exchange** | `X25519`, `secp256r1` (P-256), `secp384r1` (P-384), `secp521r1` (P-521), post-quantum hybrid `X25519MLKEM768`, client and server `HelloRetryRequest` with SHA-256 or SHA-384 `message_hash` |
 | **Handshake signatures** | `Ed25519`, `ECDSA` (P-256/SHA-256, P-384/SHA-384, P-521/SHA-512), `RSA-PSS` (`rsa_pss_rsae_sha{256,384,512}` and `rsa_pss_pss_sha{256,384,512}`) for signing and verification in both roles |
-| **Extensions & lifecycle** | `server_name` (SNI routing), `supported_versions`, `supported_groups`, `key_share`, `cookie`, `signature_algorithms`, `ALPN`, GREASE tolerance, proactive and peer-initiated `KeyUpdate`, directional `close_notify`, [TLS exporters](https://www.rfc-editor.org/rfc/rfc9846#section-7.5) on both endpoints |
+| **Extensions & lifecycle** | `server_name` (SNI routing), `supported_versions`, `supported_groups`, `key_share`, `cookie`, `signature_algorithms`, `signature_algorithms_cert`, `ALPN`, GREASE tolerance, proactive and peer-initiated `KeyUpdate`, directional `close_notify`, [TLS exporters](https://www.rfc-editor.org/rfc/rfc9846#section-7.5) on both endpoints |
 | **Resumption** | Client and server PSK-DHE, including retries, `NewSessionTicket`, rotating AES-256-GCM ticket keys, and custom server ticket providers |
 | **Client auth & mTLS** | [Multi-key workload identities](docs/workload-identity.md), Finished-gated `VerifiedChain` on both endpoints, and opt-in request-only possession checks |
 | **X.509 & PKIX** | Strict DER and PEM, unencrypted PKCS#8, SEC1 and PKCS#1 private keys, exact signed bytes, EKU-aware path search, DNS/IP/URI/email/`directoryName` name constraints, RFC 9618 policy processing, SAN-only hostname verification and RFC 5929 channel binding |
@@ -133,7 +133,7 @@ On pushes to `main`, manual runs and the weekly schedule, [CI](.github/workflows
        ▼  third_party/*/*.BUILD  (pinned http_archive, sha256-verified, zero OpenSSL)
 //HaclStar:hacl_shim               HaclStar/shim/*.{c,h} (-std=gnu11 -Wall -Wextra -Werror)
        │
-       ▼  @[extern] boundary       (35 pinned externs, all in HaclStar)
+       ▼  @[extern] boundary       (36 pinned externs, all in HaclStar)
 //HaclStar:haclstar                Lean bindings + guard theorems
        │
        ▼  Lean
@@ -161,7 +161,7 @@ The native code targets **Linux and macOS on both `x86_64` and `arm64`**. The sh
 
 | Directory | Contents |
 | --- | --- |
-| `HaclStar/` | 17 Lean modules (`Aead`, `AesGcm`, `ConstantTime`, `Curve25519`, `ECDH`, `ECDSA`, `Hex`, `Hkdf`, `Hmac`, `MLKEM768`, `Model`, `P256`, `Pbkdf2`, `RSA`, `Random`, `Sha256`, `Signature`) and `shim/` (C adapters and headers) |
+| `HaclStar/` | 18 Lean modules (`Aead`, `AesGcm`, `ConstantTime`, `Curve25519`, `ECDH`, `ECDSA`, `Hex`, `Hkdf`, `Hmac`, `MLKEM768`, `Model`, `P256`, `Pbkdf2`, `RSA`, `Random`, `Sha256`, `Signature`, `TCP`) and `shim/` (C adapters and headers) |
 | `TLS13/` | RFC 8446 §7.1 / §7.5 key schedule (`KeySchedule`, `Spec`, `Refinement`) and X.509 stack (`DER`, `PEM`, `PrivateKey`, `Time`, `OID`, `Certificate`, `Chain`, `Hostname`, `NameConstraints`, `RSA`, `Signature`, `ChannelBinding`, `PeerIP`, `PeerURI`, `PeerNames`, `PeerPolicies`, `PeerQuote`, `PeerUnicode`) |
 | `Tls/` | Record layer (`Record`), cipher suites (`CipherSuite`), signing (`Signing`), hybrid PQ (`Hybrid`), session tickets (`SessionTicket`), handshake codecs (`Handshake`), `Client` and `Server` engines, `Runtime` (`Tls.IO`), `Identity`, `PeerCertificate`, `PeerTrust`, and `Authentication/` proofs |
 | `Test/` | Hermetic Lean tests, fixtures (`Test/Fixtures/`), C sanitizer harness, Lake smoke test, and client and server loopback harnesses |
@@ -173,10 +173,11 @@ The native code targets **Linux and macOS on both `x86_64` and `arm64`**. The sh
 ## Authenticated connections
 
 Import `Tls.Runtime` and give each connection exclusive use of its transport.
-All copies of a handle share the same state and locks. `Tls.IO.connect` requires a
-trust store, hostname and validation time in Unix seconds. Supply a fresh time
-for each connection. `Tls.IO` reads the ticket clock itself and uses
-`HaclStar.Random` for handshake randomness, key exchange and RSA signing.
+Copies of a handle share its state and both read and write queues. `Tls.IO.connect`
+requires a trust store, hostname and validation time in Unix seconds.
+Supply a fresh time for each connection. `Tls.IO` reads the ticket clock
+itself and uses `HaclStar.Random` for handshake randomness, key exchange and
+RSA signing.
 ECDSA uses deterministic RFC 6979 nonces. Both `Tls.IO` endpoints enable
 X25519MLKEM768, X25519 and P-256. P-384 and P-521 are opt-in groups.
 
@@ -199,12 +200,29 @@ def sendRequest (socket : Std.Async.TCP.Socket.Client)
 `read` returns up to 16,384 bytes by default. Repeat it to read a complete
 application message. Only the peer's `close_notify` yields `none`. An earlier
 transport EOF raises `unexpectedEOF`. `close` sends `close_notify` and shuts down
-the write side. Reads and writes can block independently. All writers share
-one ordered queue for application records and protocol replies. A failed
-write or fatal protocol error invalidates every alias and closes the transport.
-Custom transports must send the entire buffer or throw. Implement
-`shutdownWrite` for graceful half-close and `close` to abort both directions,
-wake any blocked receive and prevent later receives from blocking.
+the write side. Reads and writes can block independently. A task canceled
+with `IO.cancel` while queued withdraws without consuming data or starting I/O.
+Cancellation is cooperative and does not roll back an operation already in
+progress. Writers send application records and protocol replies in seal order.
+A failed write or fatal protocol error invalidates every alias and closes the
+transport. A locally generated fatal alert and any preceding committed records
+share a 100 ms send deadline. If another writer is busy, TLS aborts immediately.
+Once both alerts have been exchanged and local shutdown completes, TLS
+releases the transport exactly once. Readers can still drain buffered plaintext.
+
+Pass a connected, idle socket to `Transport.ofTCP` after all previous operations
+have completed. The [TCP hook](HaclStar/shim/tcp_shim.c) synchronizes with
+Lean 4.35.0's event loop via `getPeerName` before reading the descriptor.
+It checks the socket's external class and relies on the leading handle pointer
+in that runtime's socket representation. On abort, POSIX shutdown interrupts
+pending writes using the saved descriptor. The hook retains the socket until
+shutdown returns. Lean owns the libuv requests and closes the descriptor.
+
+Custom transports must send the entire buffer or throw. Return `none` for
+EOF and `some .empty` for a read that made no progress. TLS waits on a short
+libuv timer before retrying an empty read, allowing other pool tasks to run. Implement
+`shutdownWrite` for graceful half-close and `close` to release both directions,
+wake blocked sends and receives and prevent later I/O from blocking.
 
 For servers, `Tls.IO.accept transport resolveConfig` calls the resolver with
 the first parsed ClientHello. Use `hello.serverName` and `hello.alpnProtocolBytes`
@@ -266,7 +284,11 @@ Use separate rings for unrelated virtual hosts and authentication policies.
 The built-in codec checks both the latest issue time and the original
 creation time. Renewals retain the original seven-day expiry. The default
 maximum future clock skew is 60 seconds. Servers using `clientAuth` perform
-a fresh certificate handshake.
+a fresh certificate handshake. In request-only mode the server waits for
+the client's verified Finished before issuing a ticket. If the provider
+declines issuance, including when the session exceeds the built-in codec's
+16,640-byte plaintext limit, the connection keeps its peer identity and
+continues without a ticket.
 
 On the client, call `conn.exportResumptionTickets` after processing server
 records. The runtime retains up to eight recent tickets. Store these PSKs in
@@ -349,6 +371,24 @@ salt and blinding in `clientSigningEntropy` or server `signingEntropy`.
 See [workload identity](docs/workload-identity.md) for key checks, entropy
 requirements, rotation and the difference between presentation and trust.
 
+Both endpoints check local certificate signatures against the peer's
+`signature_algorithms_cert` list or, when absent, `signature_algorithms`.
+Only `signature_algorithms` controls CertificateVerify. Include intermediates
+in issuer order. The sender can exempt a verified self-signature, but cannot
+infer a trust anchor from the last position. For an ECDSA/SHA-2 signature,
+include the issuer certificate so the sender can check the curve, even if
+the issuer is a root. Without the issuer's key, an RSA-PSS certificate
+signature requires both RSAE and PSS variants of its hash in the peer's
+list. An incompatible chain causes a server handshake failure or an empty
+client Certificate.
+
+`Handshake.parseClientHello` preserves extension bytes for wire roundtrips.
+Use `Server.decodeClientHello` for negotiation. It also checks the certificate
+signature list and PSK offer before routing or retry. Direct server retry and
+resumption calls also check `signature_algorithms_cert`. In a CertificateRequest,
+omitting `signature_algorithms` gives `missing_extension` (109). An empty list
+gives `decode_error` (50).
+
 ### HelloRetryRequest
 
 `Tls.Client.start` advertises all configured groups and sends all their shares by default. Set `initialKeyShareGroups := some #[.x25519]` to send only X25519 while keeping the other configured groups available for retry. The array must be a unique subsequence of the configured groups in wire order (X25519MLKEM768, X25519, P-256, P-384, P-521). Use `some #[]` to send an empty key-share vector. These settings control which public shares go on the wire. The client still derives and validates the configured keys at startup.
@@ -382,10 +422,10 @@ the following counts from `scope.modules`, `principal_theorems` and `extern`.
 
 | Exact audit | Production modules | Pinned principal theorems | `@[extern]` declarations | Scope |
 | --- | ---: | ---: | ---: | --- |
-| [`//HaclStar:haclstar_assurance`](HaclStar/BUILD.bazel) | 17 | 34 | 35 | Native symbols and targets, 34 opaque constants, model correspondence and input/output guards |
+| [`//HaclStar:haclstar_assurance`](HaclStar/BUILD.bazel) | 18 | 34 | 36 | Native symbols and targets, 35 opaque constants, model correspondence and input/output guards |
 | [`//TLS13:tls13_assurance`](TLS13/BUILD.bazel) | 25 | 65 | 0 | Key schedule and exporter refinement, DER, X.509, hostname, RSA and peer policy |
 | [`//Tls:tls_assurance`](Tls/BUILD.bazel) | 45 | 357 | 0 | Record and handshake laws, state machines, authentication, tickets, exporters and the runtime import closure |
-| **Total** | **87** | **456** | **35** | All three production namespaces |
+| **Total** | **88** | **456** | **36** | All three production namespaces |
 
 The build files pin the principal theorem names and types, with the protocol
 statements in [assurance_types.bzl](assurance_types.bzl). All audited constants
@@ -401,8 +441,10 @@ The trusted computing base includes the OS randomness source, `HaclStar/shim/*.{
 
 ## Test Suite
 
-There are **43 Bazel test targets**. The wildcard runs **38 hermetic tests**
-and **3 exact assurance audits**. The **2 manual loopback tests** are
+There are **43 Bazel test targets**. The wildcard runs **38 tests**
+and **3 exact assurance audits**. The runtime test runs with
+`LEAN_NUM_THREADS=1` and uses real loopback TCP for concurrent reads, writes
+and cancellation under backpressure. The **2 manual loopback tests** are
 [`client_openssl_interop_test` and `external_interop_test`](#live-tls-interoperability).
 The standalone sanitizer harness and Lake smoke executable are separate from this count.
 
@@ -431,12 +473,13 @@ behavior on replay, fatal alerts and bare EOF. Both suites run with `LEAN_ABORT_
 Run `bash scripts/run_shim_sanitizers.sh` on Linux or macOS. Set `CC=gcc`
 or `CC=clang` to choose a compiler. The script prefers Clang and adds its
 function-type sanitizer to ASan and UBSan. It reuses Lake's SHA-256 checks,
-`TLS13_LAKE_ARCHIVE_CACHE` and explicit list of eight shims. A temporary
+`TLS13_LAKE_ARCHIVE_CACHE` and explicit list of nine shims. A temporary
 portable build exercises BearSSL's CTR dispatch even on Vale-capable hosts.
 
-The [C harness](Test/shim_sanitizer_test.c) calls all 35 FFI entries with a
+The [C harness](Test/shim_sanitizer_test.c) calls all 36 FFI entries with a
 [test-only Lean 4.35 runtime subset](Test/shim_runtime/lean/lean.h). It checks
 ownership and selected failure-buffer wipes with exact-size allocations.
+The TCP test uses a socket pair and a stand-in for libuv's descriptor accessor.
 Linux CI requires LeakSanitizer. On Linux outside CI, if an empty probe
 reports that LeakSanitizer cannot inspect threads under `ptrace` restrictions,
 the harness checks ASan's live allocation byte count against its starting

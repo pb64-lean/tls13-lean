@@ -297,13 +297,13 @@ private def checkTcpAbort : IO Unit := do
   (client.connect (← listener.getSockName)).block
   let peer ← listener.accept.block
   let transport ← Tls.IO.Transport.ofTCP client
-  let started ← IO.Promise.new
-  let reader ← IO.asTask (prio := .dedicated) do
-    started.resolve ()
-    transport.recv 1
-  discard <| IO.wait started.result?
+  -- Register synchronously with libuv. Keep only the result task so
+  -- cancelRecv can drop the last reference to the read promise.
+  let reader := (← client.native.recv? 1).result?
+  if ← IO.hasFinished reader then
+    throw (IO.userError "TCP receive was not pending before abort")
   transport.close
-  unless reader.get matches .error _ | .ok none do
+  unless reader.get matches none | some (.error _) | some (.ok none) do
     throw (IO.userError "TCP abort delivered data")
   if (← (transport.recv 1).toBaseIO).isOk then
     throw (IO.userError "TCP transport still readable after abort")

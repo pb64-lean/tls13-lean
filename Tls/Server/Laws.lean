@@ -641,6 +641,7 @@ private theorem completeResumedClientHello_write {state next : State}
     (h : completeResumedClientHello state hello group transcriptPrefix serverPublic sharedSecret selection =
       .ok (next, wire)) (hnone : state.writeKeys? = none) : WriteEffect state next wire := by
   unfold completeResumedClientHello at h
+  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
   simp only [pure_bind] at h
   obtain ⟨_, h⟩ := unless_ok h
   obtain ⟨_, h⟩ := unless_ok h
@@ -1654,8 +1655,8 @@ private theorem checkKeyExchangeErrors {s : State} {hello : Handshake.ClientHell
   unfold keyExchange
   check_errors
 
-private theorem checkCertificateErrors {s : State} :
-    ChecksErrors before (checkCertificateConfig s) := by
+private theorem checkCertificateErrors {s : State} {hello : Handshake.ClientHello} :
+    ChecksErrors before (checkCertificateConfig s hello) := by
   unfold checkCertificateConfig
   check_errors
 
@@ -3677,6 +3678,7 @@ private theorem completeResumedClientHello_epochs {H : CipherSuite → Spec.Hkdf
       selection.earlySecret (liftHandshake (Handshake.encodeServerHelloPsk state.serverRandom
         hello.legacySessionId group serverPublic state.suite.code selection.index)) next) := by
   unfold completeResumedClientHello at h
+  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
   simp only [pure_bind] at h
   obtain ⟨_, h⟩ := unless_ok h
   obtain ⟨_, h⟩ := unless_ok h

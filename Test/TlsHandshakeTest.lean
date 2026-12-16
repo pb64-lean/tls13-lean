@@ -528,11 +528,18 @@ private def testClientExtensions (certDer : ByteArray) : IO Unit := do
     let body := v8 .empty ++ (← IO.ofExcept (Handshake.encodeVector24 list))
     let msg ← IO.ofExcept (Handshake.frame Handshake.certificateType body)
     pure (Client.feed waiting.state (← protectedHandshake waiting.state msg.encoded))
-  let sendRequest := fun extra => do
-    let extensions := ext 13 (v16 (u16 Handshake.ed25519)) ++ extra
+  let sendRequestWith := fun extensions => do
     let msg ← IO.ofExcept (Handshake.frame Handshake.certificateRequestType
       (v8 .empty ++ v16 extensions))
     pure (Client.feed waiting.state (← protectedHandshake waiting.state msg.encoded))
+  let sendRequest := fun extra => sendRequestWith (ext 13 (v16 (u16 Handshake.ed25519)) ++ extra)
+  for exts in [ByteArray.empty, ext 50 (v16 (u16 Handshake.ed25519))] do
+    let .error err@(.missingRequiredExtension 13) := ← sendRequestWith exts
+      | throw (IO.userError "CertificateRequest without signature_algorithms lost missing_extension")
+    check "wrong missing_extension alert" (err.fatalAlertDescription? == some 109)
+  for body in [ByteArray.empty, v16 .empty] do
+    expectClientAlert "empty CertificateRequest signature_algorithms" 50
+      (← sendRequestWith (ext 13 body))
   let connected := {waiting.state with phase := .connected}
   let sendTicket := fun extra => do
     let msg ← IO.ofExcept (Handshake.frame Handshake.newSessionTicketType
