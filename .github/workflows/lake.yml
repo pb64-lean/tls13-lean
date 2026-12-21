@@ -1,0 +1,87 @@
+name: lake
+
+# Optional Lake native build, C-shim sanitizers, and live OpenSSL loopback
+# interoperability on GitHub-hosted runners. Runs on pull requests and main;
+# Bazel (ci.yml, on self-hosted NixOS runners) remains authoritative for
+# hermetic builds and the three exact proof-assurance audits.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: "57 3 * * 1"
+
+concurrency:
+  group: lake-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lake-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .lake/build/third_party/archives
+          key: lake-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain', 'scripts/build_lake_native.sh') }}
+      - name: Install the pinned Lean toolchain
+        shell: bash
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh |
+            sh -s -- -y --no-modify-path --default-toolchain "$(cat lean-toolchain)"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build and smoke test
+        run: |
+          lake build
+          lake exe tls13-lake-smoke
+      - name: Run portable C shim tests under ASan and UBSan
+        env:
+          TLS13_LAKE_ARCHIVE_CACHE: .lake/build/third_party/archives
+        run: bash scripts/run_shim_sanitizers.sh
+      - name: Build and smoke test with the scalar backend
+        env:
+          TLS13_FORCE_SCALAR: "1"
+        run: |
+          lake build
+          lake exe tls13-lake-smoke
+      - name: Restore the default backend and build the interop harnesses
+        run: lake build tls13-lake-smoke tls13-external-client tls13-external-server
+      - name: Run live loopback interoperability tests
+        env:
+          TLS_CLIENT_BIN: .lake/build/bin/tls13-external-client
+          TLS_SERVER_BIN: .lake/build/bin/tls13-external-server
+        run: |
+          openssl version
+          curl --version
+          Test/interop/client_openssl_interop_test.sh
+          Test/interop/external_interop_test.sh
+
+  lake-macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .lake/build/third_party/archives
+          key: lake-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain', 'scripts/build_lake_native.sh') }}
+      - name: Install the pinned Lean toolchain
+        shell: bash
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh |
+            sh -s -- -y --no-modify-path --default-toolchain "$(cat lean-toolchain)"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build and smoke test
+        run: |
+          lake build
+          lake exe tls13-lake-smoke

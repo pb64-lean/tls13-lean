@@ -1,6 +1,7 @@
 # tls13-lean
 
 [![CI](https://github.com/pb64-lean/tls13-lean/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/pb64-lean/tls13-lean/actions/workflows/ci.yml)
+[![Lake](https://github.com/pb64-lean/tls13-lean/actions/workflows/lake.yml/badge.svg?branch=main)](https://github.com/pb64-lean/tls13-lean/actions/workflows/lake.yml)
 [![Assurance](https://github.com/pb64-lean/tls13-lean/actions/workflows/assurance.yml/badge.svg?branch=main)](https://github.com/pb64-lean/tls13-lean/actions/workflows/assurance.yml)
 
 A **TLS 1.3 (RFC 9846)** implementation in **Lean 4**. Use the single-owner `Tls.IO` runtime for authenticated connections over TCP or a custom transport. The underlying sans-I/O client and server state machines are also available directly. Three exact Bazel assurance targets check the executable protocol and its kernel-checked theorems (`bazel test //...`).
@@ -91,7 +92,7 @@ Lake uses the host toolchain. **Bazel remains authoritative for hermetic builds 
 
 Both gates are tagged `manual` and `local`, so `bazel test //...` stays offline. They use loopback TCP, Bash 4+, GNU `timeout` and OpenSSL 3. The client gate needs OpenSSL 3.5+ for `openssl list -tls-groups -tls1_3`. The server tests also require curl and awk and run the Go cases when Go 1.24+ is on `PATH`. A failed group or Go version probe fails the corresponding gate.
 
-**`//Test:client_openssl_interop_test`** drives `//Test:tls_external_client` against `openssl s_server`. It tests every pairing of the three cipher suites with fresh Ed25519, P-256 and RSA-2048 server certificates. It checks HTTP responses with 7-byte reads, X25519 and all three NIST groups, SHA-256 and SHA-384 HelloRetryRequest, and hybrid exchange and retry when OpenSSL supports X25519MLKEM768. It also compares 32 exporter bytes with OpenSSL, exchanges data after OpenSSL requests a KeyUpdate, authenticates an Ed25519 client and checks fatal alert 42 for the wrong hostname and an unrelated CA.
+**`//Test:client_openssl_interop_test`** drives `//Test:tls_external_client` against `openssl s_server`. It tests every pairing of the three cipher suites with fresh Ed25519, P-256 and RSA-2048 server certificates, plus P-384 and P-521 server certificates and client-selected suites against an all-suites server. It checks HTTP responses with 7-byte reads, X25519 and all three NIST groups, SHA-256 and SHA-384 HelloRetryRequest (including `s_server -stateless` cookie-only and cookie+group retries), and hybrid exchange and retry when OpenSSL supports X25519MLKEM768. It also compares 32 exporter bytes with OpenSSL, exchanges data after both bidirectional and unilateral server KeyUpdates, authenticates an Ed25519 client under all three cipher suites and checks fatal alert 42 for the wrong hostname and an unrelated CA.
 
 **`//Test:external_interop_test`** drives `//Test:tls_external_server` with OpenSSL `s_client` under each cipher suite, curl and optional Go `crypto/tls`. The server validates HTTP/1.1 requests before replying. OpenSSL presents Ed25519, P-256, P-384, P-521 and RSA-2048 client identities, exercising RSA-PSS with all three SHA-2 digests. The server checks for a verified path even when the client sends only the leaf. The gate also tests fragmented reads and group retries, then connects both Lean harnesses for HTTP, empty initial shares, cookie-only retry and mTLS.
 
@@ -118,7 +119,7 @@ Use `--groups` to select the advertised groups and `--initial-shares` to send a 
 
 ## Continuous integration
 
-On pushes to `main`, manual runs and the weekly schedule, [CI](.github/workflows/ci.yml) runs the shared Bazel workflow and builds the project with Lake on GitHub-hosted Linux and macOS. Both platforms use the Lean version in `lean-toolchain` and run the native smoke test. The `lake-linux` job runs the [shim sanitizers](#native-sanitizers) using the four archives cached by the first build. It repeats the smoke test with `TLS13_FORCE_SCALAR=1`, restores the default backend and runs both live gates. The separate [assurance workflow](.github/workflows/assurance.yml) runs on pull requests and pushes to `main`, combining the shared static scan with a check for standalone `admit` tactics.
+On pushes to `main`, manual runs and the weekly schedule, [CI](.github/workflows/ci.yml) runs the shared hermetic Bazel workflow (including all three exact proof-assurance audits) on the self-hosted NixOS runners. Separately, the [Lake workflow](.github/workflows/lake.yml) runs on pull requests, pushes to `main`, manual runs and the weekly schedule on GitHub-hosted Linux and macOS runners. Both platforms use the Lean version in `lean-toolchain` and run the native smoke test; `lake-linux` additionally runs the [shim sanitizers](#native-sanitizers) using the four cached archives, repeats the smoke test with `TLS13_FORCE_SCALAR=1`, restores the default backend and runs both live loopback gates. The [assurance workflow](.github/workflows/assurance.yml) also runs on pull requests and pushes to `main`, combining the shared static scan with a check for standalone `admit` tactics.
 
 ---
 
