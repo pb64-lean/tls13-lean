@@ -20,6 +20,12 @@ private inductive Verification where
   | trust (caFile : String)
   | insecure
 
+private inductive KeyUpdateExpectation where
+  | none
+  | peerOnly
+  | reciprocal
+  deriving BEq
+
 private structure Options where
   address : Std.Net.SocketAddress
   serverName : String
@@ -33,9 +39,10 @@ private structure Options where
   request : ByteArray
   http : Bool
   expect : Option ByteArray
-  expectKeyUpdate : Bool
+  keyUpdate : KeyUpdateExpectation
   exporter : Option (String × Nat)
   expectAlert : Option UInt8
+  noMiddlebox : Bool
 
 private def suiteNames : List (String × CipherSuite) :=
   [("chacha20", .chacha20Poly1305Sha256), ("aes128", .aes128GcmSha256),
@@ -79,7 +86,8 @@ private def collectArgs (args : List String) (seen : List (String × String) := 
   | [] => return seen
   | key :: rest =>
     if (seen.lookup key).isSome then throw s!"repeated option {key}"
-    if ["--expect-key-update", "--insecure-no-verify"].contains key then
+    if ["--expect-key-update", "--expect-peer-key-update", "--insecure-no-verify",
+        "--no-middlebox"].contains key then
       return ← collectArgs rest ((key, "") :: seen)
     unless ["--host", "--port", "--cafile", "--servername", "--read-size", "--suites",
             "--groups", "--initial-shares", "--alpn", "--client-cert", "--client-key",
@@ -121,7 +129,11 @@ private def parseArgs (args : List String) : Except String Options := do
       let selected ← parseList groupNames list
       unless selected.all groups.contains do throw "--initial-shares must be a subset of --groups"
       pure (some ((groupNames.map Prod.snd).toArray.filter selected.contains))
-  let expectKeyUpdate := (get "--expect-key-update").isSome
+  let keyUpdate ← match get "--expect-key-update", get "--expect-peer-key-update" with
+    | some _, some _ => throw "--expect-key-update and --expect-peer-key-update are mutually exclusive"
+    | some _, none => pure KeyUpdateExpectation.reciprocal
+    | none, some _ => pure KeyUpdateExpectation.peerOnly
+    | none, none => pure KeyUpdateExpectation.none
   let request ← match get "--send", get "--http-get" with
     | some _, some _ => throw "--send and --http-get are mutually exclusive"
     | some text, none => pure (unescape text)
@@ -129,7 +141,7 @@ private def parseArgs (args : List String) : Except String Options := do
       unless path.startsWith "/" && path.toList.all (fun c => c > ' ' && c ≤ '~') do
         throw "invalid HTTP request path"
       pure s!"GET {path} HTTP/1.1\r\nHost: {serverName}\r\nConnection: close\r\n\r\n"
-    | none, none => pure (if expectKeyUpdate then "ping\n" else "")
+    | none, none => pure (if keyUpdate != .none then "ping\n" else "")
   let exporter ← match get "--export-label", get "--export-len" with
     | none, none => pure none
     | none, some _ => throw "--export-len requires --export-label"
@@ -142,7 +154,7 @@ private def parseArgs (args : List String) : Except String Options := do
     address, serverName, verification, readSize := readSize.toUInt64, suites, groups, shares
     alpn := get "--alpn", credentials, request := request.toUTF8, http := (get "--http-get").isSome
     expect := (get "--expect").map (fun text => (unescape text).toUTF8)
-    expectKeyUpdate, exporter, expectAlert }
+    keyUpdate, exporter, expectAlert, noMiddlebox := (get "--no-middlebox").isSome }
 
 /-- The fixture and OpenSSL use RFC 8410 PKCS#8 with a nested OCTET STRING.
 Check the entire version, algorithm identifier and lengths before taking the seed. -/
@@ -172,7 +184,7 @@ private def start (opts : Options) : IO Client.Output := do
     IO.ofExcept (Identity.create chain (← readSeed key) .clientAuth now)
   let config : Client.Config := {
     clientRandom := ← IO.getRandomBytes 32
-    legacySessionId := ← IO.getRandomBytes 32
+    legacySessionId := ← if opts.noMiddlebox then pure .empty else IO.getRandomBytes 32
     x25519Private := ← IO.getRandomBytes 32
     offerX25519 := opts.groups.contains .x25519
     p256Private := ← scalar .p256 (opts.groups.contains .secp256r1)
@@ -252,8 +264,9 @@ private def exchange (socket : TCP.Socket.Client) (opts : Options) (initial : Cl
   sendBytes socket initial.wireBytes
   let mut state := initial.state
   let mut hrr := false
+  let mut peerKeyUpdated := false
   let mut sent := false
-  let mut received : Response := { matched := opts.expect.isNone && !opts.expectKeyUpdate && !opts.http }
+  let mut received : Response := { matched := opts.expect.isNone && opts.keyUpdate == .none && !opts.http }
   while !state.closed do
     let some chunk ← (socket.recv? opts.readSize).block
       | throw (IO.userError s!"unexpected EOF in {repr state.phase} before close_notify")
@@ -267,10 +280,17 @@ private def exchange (socket : TCP.Socket.Client) (opts : Options) (initial : Cl
       if !state.connected && output.state.connected then connected opts output.state hrr
       state := output.state
       unless state.connected do continue
-      if opts.expectKeyUpdate && !sent && !output.plaintext.isEmpty then
+      if state.consecutiveKeyUpdates > 0 then peerKeyUpdated := true
+      if opts.keyUpdate != .none && !sent && !output.plaintext.isEmpty then
         throw (IO.userError "unexpected application data before post-KeyUpdate request")
       received := received.add opts.expect output.plaintext
-      if !sent && (!opts.expectKeyUpdate || state.sendingKeyUpdates > 0) then
+      let keyUpdateReady := match opts.keyUpdate with
+        | .none => true
+        | .peerOnly => peerKeyUpdated
+        | .reciprocal => state.sendingKeyUpdates > 0
+      if !sent && keyUpdateReady then
+        if opts.keyUpdate == .peerOnly && state.sendingKeyUpdates != 0 then
+          throw (IO.userError "unexpected reciprocal KeyUpdate on update_not_requested")
         let request ← IO.ofExcept (Client.sealApplication state opts.request)
         sendBytes socket request.wireBytes
         state := request.state
@@ -282,9 +302,11 @@ private def exchange (socket : TCP.Socket.Client) (opts : Options) (initial : Cl
         sendBytes socket close.wireBytes
         state := close.state
   logLine s!"APP_RECV_BYTES {received.size}"
-  unless sent do throw (IO.userError "missing requested KeyUpdate")
+  unless sent do throw (IO.userError "missing expected KeyUpdate")
   unless received.matched do throw (IO.userError "expected response not received")
-  if opts.expectKeyUpdate then logLine "KEY_UPDATE_OK"
+  if opts.keyUpdate == .peerOnly && state.sendingKeyUpdates != 0 then
+    throw (IO.userError "unexpected reciprocal KeyUpdate")
+  if opts.keyUpdate != .none then logLine "KEY_UPDATE_OK"
   logLine "CLOSED_OK"
 
 /-- The peer stays open until we have checked that aborting the TCP

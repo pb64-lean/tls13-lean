@@ -54,9 +54,11 @@ for root in ca other-ca; do
 done
 openssl genpkey -algorithm ED25519 -out ed25519.key
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out p256.key
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out p384.key
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-521 -out p521.key
 openssl genrsa -out rsa2048.key 2048
 openssl genpkey -algorithm ED25519 -out client.key
-for identity in ed25519 p256 rsa2048 client; do
+for identity in ed25519 p256 p384 p521 rsa2048 client; do
   purpose=serverAuth
   [[ $identity != client ]] || purpose=clientAuth
   openssl req -new -key "$identity.key" -out "$identity.csr" -subj "/CN=$identity" \
@@ -93,6 +95,7 @@ declare -A suites=(
   [aes128]=TLS_AES_128_GCM_SHA256
   [aes256]=TLS_AES_256_GCM_SHA384
   [chacha20]=TLS_CHACHA20_POLY1305_SHA256
+  [all]=TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256
 )
 declare -A groups=(
   [x25519]=X25519 [p256]=P-256 [p384]=P-384 [p521]=P-521 [hybrid]=X25519MLKEM768
@@ -156,11 +159,45 @@ for key in ed25519 p256 rsa2048; do
     run_http "$key" "$suite" x25519
   done
 done
+run_http p384 aes256 x25519
+run_http p521 aes256 x25519
 run_http ed25519 aes128 p256
 run_http ed25519 aes256 p384
 run_http ed25519 aes128 p521
 run_http ed25519 aes128 p256 true
 run_http ed25519 aes256 p384 true
+
+# Client single-suite selection against a server offering all three suites.
+for suite in aes128 aes256 chacha20; do
+  start_server ed25519 all x25519 -WWW
+  start_client --cafile ../ca.pem --suites "$suite" --groups x25519 \
+    --read-size 7 --http-get /probe.txt --expect "$BODY"
+  finish
+  check_success "$suite" false
+  echo "[client] PASS client-selected ${suites[$suite]} against all-suites s_server"
+done
+
+# OpenSSL -stateless requires TLS 1.3 cookies (interactive mode; -WWW skips SSL_stateless).
+# SSL_stateless(3) rejects a middlebox-compat CCS before CH2, so match `s_client -no_middlebox`.
+# Test both cookie-only HRR (matching initial share) and combined cookie + group HRR.
+run_stateless() {
+  local name=$1 suite=$2 group=$3
+  shift 3
+  start_server ed25519 "$suite" "$group" -msg -stateless
+  start_client --cafile ../ca.pem --suites "$suite" --no-middlebox --read-size 7 "$@" \
+    --send "client-${name}\r\n" --expect "server-${name}"
+  wait_for_server "client-${name}"
+  printf 'server-%s\n' "$name" >&3
+  finish
+  check_success "$suite" true
+  grep -Fq 'cf 21 ad 74 e5 9a 61 11 be 1d' "$SERVER_LOG" \
+    || fail "missing HelloRetryRequest sentinel in stateless trace ($name)"
+  grep -Fxq 'DELAY' "$SERVER_LOG" \
+    || fail "missing stateless DELAY marker ($name)"
+  echo "[client] PASS OpenSSL -stateless $name"
+}
+run_stateless cookie-only aes128 x25519 --groups x25519
+run_stateless cookie-p384 aes256 p384 --groups x25519,p384 --initial-shares x25519
 # OpenSSL 3.4+ supports `list -tls-groups`; fail hard if the probe itself errors.
 if openssl list -help 2>&1 | grep -q -- "-tls-groups"; then
   tls_groups=$(openssl list -tls-groups -tls1_3) || fail 'openssl list -tls-groups -tls1_3 failed'
@@ -197,13 +234,30 @@ client_hex=$(awk '$1=="EXPORTER" {print $2}' "$CLIENT_LOG")
   || fail "32-byte exporter mismatch"
 echo '[client] PASS 32-byte exporter matches OpenSSL'
 
-start_server ed25519 aes128 x25519 -WWW -msg -Verify 1 -CAfile ../ca.pem -verify_return_error
-start_client --cafile ../ca.pem --groups x25519 --suites aes128 \
-  --client-cert ../client.pem --client-key ../client.key --http-get /probe.txt --expect "$BODY"
+start_server ed25519 aes256 x25519 -msg -keymatexport "$label" -keymatexportlen 32
+start_client --cafile ../ca.pem --groups x25519 --suites aes256 \
+  --export-label "$label" --export-len 32 --expect-peer-key-update \
+  --send 'client-after-peer-update\r\n' --expect server-after-peer-update
+wait_for_server 'Keying material: '
+printf 'k\n' >&3
+wait_for_server 'client-after-peer-update'
+printf 'server-after-peer-update\n' >&3
 finish
-check_success aes128 false
-grep -Eq '^<<< .* CertificateVerify$' "$SERVER_LOG" || fail "missing client CertificateVerify"
-echo '[client] PASS OpenSSL verified Ed25519 client identity'
+check_success aes256 false
+grep -Fxq KEY_UPDATE_OK "$CLIENT_LOG" || fail "client missed unilateral KeyUpdate"
+grep -Eq '^>>> .* KeyUpdate$' "$SERVER_LOG" || fail "OpenSSL did not send KeyUpdate"
+! grep -Eq '^<<< .* KeyUpdate$' "$SERVER_LOG" || fail "client unexpectedly sent reciprocal KeyUpdate"
+echo '[client] PASS OpenSSL unilateral KeyUpdate (update_not_requested)'
+
+for suite in aes128 aes256 chacha20; do
+  start_server ed25519 "$suite" x25519 -WWW -msg -Verify 1 -CAfile ../ca.pem -verify_return_error
+  start_client --cafile ../ca.pem --groups x25519 --suites "$suite" \
+    --client-cert ../client.pem --client-key ../client.key --http-get /probe.txt --expect "$BODY"
+  finish
+  check_success "$suite" false
+  grep -Eq '^<<< .* CertificateVerify$' "$SERVER_LOG" || fail "missing client CertificateVerify ($suite)"
+  echo "[client] PASS OpenSSL verified Ed25519 client identity (${suites[$suite]})"
+done
 
 # s_server exits normally after its single accept even for a rejected
 # handshake. Confirm that it received the exact fatal alert over the wire.
