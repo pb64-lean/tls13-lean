@@ -69,7 +69,7 @@ Depend on `@tls13_lean//Tls:tls` (or `//TLS13:tls13`, `//HaclStar:haclstar`). Do
 
 ## Optional Lake Native Build
 
-With Lean **4.35.0** on Linux or macOS (`x86_64` or `arm64`), run these commands from the repository root. The build uses Git, Bash, a C compiler and archiver (`CC` and `AR`, defaulting to `cc` and `ar`), `tar`, `patch`, `curl` and either `sha256sum` or `shasum`.
+The repository pins Lean **4.35.0**. On Linux or macOS (`x86_64` or `arm64`), run these commands from the repository root. The build uses Git, Bash, a C compiler and archiver (`CC` and `AR`, defaulting to `cc` and `ar`), `tar`, `patch`, `curl` and either `sha256sum` or `shasum`.
 
 ```sh
 lake build
@@ -79,6 +79,16 @@ TLS13_FORCE_SCALAR=1 lake exe tls13-lake-smoke
 ```
 
 `lake build` builds all three Lean libraries and `.lake/build/lib/libtls13_native.a`. Lake links the archive automatically into executables here and in downstream packages. For example, a sibling project can add `require «tls13-lean» from "../tls13-lean"` to its `lakefile.lean`.
+
+Lake selects the TCP adapter when it configures the package. The sans-I/O APIs and custom `Tls.IO.Transport` implementations work independently of this selection.
+
+| Toolchain | `Tls.IO.Transport.ofTCP` |
+| --- | --- |
+| Stable Lean 4.35.0 (Bazel and Lake) | Uses the audited descriptor shutdown shim. Bazel requires this exact release. |
+| Lean 4.37+ within 4.x (Lake) | Uses native TCP close when the socket declarations, borrowing annotations and C symbols match, including on compatible release candidates. |
+| Other Lake builds, including 4.36.0 | Raises an explicit “unavailable” IO error at capture. The caller can still use the socket. |
+
+On a supported TCP build, run `LEAN_NUM_THREADS=1 LEAN_ABORT_ON_PANIC=1 lake exe tls13-runtime-test` from the repository root to exercise the runtime and loopback tests.
 
 The smoke test exercises the primitives and runs in-memory TLS 1.3 handshakes with X25519 and X25519MLKEM768 across all three cipher suites. It checks bidirectional application data, RFC 8446 §7.5 exporter agreement and `close_notify`. Setting `TLS13_FORCE_SCALAR=1` selects portable SHA-256 and BearSSL AES-GCM. Changing or unsetting it triggers a native rebuild without `lake clean`.
 
@@ -119,7 +129,9 @@ Use `--groups` to select the advertised groups and `--initial-shares` to send a 
 
 ## Continuous integration
 
-On pushes to `main`, manual runs and the weekly schedule, [CI](.github/workflows/ci.yml) runs the shared hermetic Bazel workflow (including all three exact proof-assurance audits) on the self-hosted NixOS runners. Separately, the [Lake workflow](.github/workflows/lake.yml) runs on pull requests, pushes to `main`, manual runs and the weekly schedule on GitHub-hosted Linux and macOS runners. Both platforms use the Lean version in `lean-toolchain` and run the native smoke test; `lake-linux` additionally runs the [shim sanitizers](#native-sanitizers) using the four cached archives, repeats the smoke test with `TLS13_FORCE_SCALAR=1`, restores the default backend and runs both live loopback gates. The [assurance workflow](.github/workflows/assurance.yml) also runs on pull requests and pushes to `main`, combining the shared static scan with a check for standalone `admit` tactics.
+On pushes to `main`, manual runs and the weekly schedule, [CI](.github/workflows/ci.yml) runs the shared hermetic Bazel workflow (including all three exact proof-assurance audits) on the self-hosted NixOS runners. The [assurance workflow](.github/workflows/assurance.yml) runs on pull requests and pushes to `main`, combining the shared static scan with a check for standalone `admit` tactics.
+
+The [Lake workflow](.github/workflows/lake.yml) runs on pull requests, pushes to `main`, manual runs and the weekly schedule. Linux and macOS run the smoke, single-worker runtime and TCP abort checks on the pinned toolchain. Linux also runs the [shim sanitizers](#native-sanitizers), scalar smoke test and live loopback gates. The `lake-compat` matrix builds and smoke-tests Lean 4.36.0 and 4.37.1, including a downstream `Tls.Client` package that emits a ClientHello. It checks that failed capture preserves the socket on 4.36.0 and runs the runtime and TCP abort tests on 4.37.1.
 
 ---
 
@@ -212,12 +224,12 @@ Once both alerts have been exchanged and local shutdown completes, TLS
 releases the transport exactly once. Readers can still drain buffered plaintext.
 
 Pass a connected, idle socket to `Transport.ofTCP` after all previous operations
-have completed. The [TCP hook](HaclStar/shim/tcp_shim.c) synchronizes with
-Lean 4.35.0's event loop via `getPeerName` before reading the descriptor.
-It checks the socket's external class and relies on the leading handle pointer
-in that runtime's socket representation. On abort, POSIX shutdown interrupts
-pending writes using the saved descriptor. The hook retains the socket until
-shutdown returns. Lean owns the libuv requests and closes the descriptor.
+have completed. The [TCP hook](HaclStar/shim/tcp_shim.c) checks the socket's
+external class and calls `getPeerName`. On stable Lean 4.35.0 this synchronizes
+with the event loop before the hook reads the leading handle pointer and saves
+the descriptor for POSIX shutdown. On supported Lean 4.37+ builds it calls
+the runtime's native close on abort without inspecting the socket layout.
+Both backends retain the socket through abort and leave libuv cleanup to Lean.
 
 Custom transports must send the entire buffer or throw. Return `none` for
 EOF and `some .empty` for a read that made no progress. TLS waits on a short
@@ -479,9 +491,12 @@ function-type sanitizer to ASan and UBSan. It reuses Lake's SHA-256 checks,
 portable build exercises BearSSL's CTR dispatch even on Vale-capable hosts.
 
 The [C harness](Test/shim_sanitizer_test.c) calls all 36 FFI entries with a
-[test-only Lean 4.35 runtime subset](Test/shim_runtime/lean/lean.h). It checks
+[test-only Lean runtime subset](Test/shim_runtime/lean/lean.h). It checks
 ownership and selected failure-buffer wipes with exact-size allocations.
-The TCP test uses a socket pair and a stand-in for libuv's descriptor accessor.
+The TCP cases exercise real socket-pair shutdown on 4.35.0, borrowed native
+close with success and failure results on simulated 4.37/4.38 builds, and
+the unavailable error with no TCP mocks. Negative compile checks enforce
+the descriptor backend's exact release guard.
 Linux CI requires LeakSanitizer. On Linux outside CI, if an empty probe
 reports that LeakSanitizer cannot inspect threads under `ptrace` restrictions,
 the harness checks ASan's live allocation byte count against its starting

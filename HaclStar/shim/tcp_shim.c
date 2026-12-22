@@ -1,6 +1,8 @@
-/* Lean's uv_shutdown queues behind pending writes. Interrupt the socket at
- * the OS boundary instead, leaving every request and the handle to libuv. */
+/* Graceful uv_shutdown queues behind pending writes. Aborting must wake
+ * those writes even when the peer has stopped reading. */
 #include <lean/lean.h>
+
+#if defined(TLS13_TCP_REQUIRE_435) && TLS13_TCP_REQUIRE_435
 #ifdef __APPLE__
 #include <dlfcn.h>
 #endif
@@ -8,16 +10,28 @@
 #include <string.h>
 #include <sys/socket.h>
 
-#if LEAN_VERSION_MAJOR != 4 || LEAN_VERSION_MINOR != 35 || \
-    !defined(LEAN_VERSION_PATCH) || LEAN_VERSION_PATCH != 0 || !LEAN_VERSION_IS_RELEASE
-#error "Review Lean runtime/uv/tcp.h, tcp.cpp and event_loop.cpp before upgrading"
+#if !defined(LEAN_VERSION_MAJOR) || LEAN_VERSION_MAJOR != 4 || \
+    !defined(LEAN_VERSION_MINOR) || LEAN_VERSION_MINOR != 35 || \
+    !defined(LEAN_VERSION_PATCH) || LEAN_VERSION_PATCH != 0 || \
+    !defined(LEAN_VERSION_IS_RELEASE) || LEAN_VERSION_IS_RELEASE != 1 || \
+    !defined(LEAN_SPECIAL_VERSION_DESC)
+#error "The descriptor backend requires stable Lean 4.35.0"
+#endif
+_Static_assert(sizeof(LEAN_SPECIAL_VERSION_DESC) == 1, "The descriptor backend requires stable Lean 4.35.0");
+#define TLS13_TCP_FD435
+#elif defined(TLS13_HAVE_LEAN_UV_TCP_CLOSE) && TLS13_HAVE_LEAN_UV_TCP_CLOSE && \
+      defined(LEAN_VERSION_MAJOR) && LEAN_VERSION_MAJOR == 4 && \
+      defined(LEAN_VERSION_MINOR) && LEAN_VERSION_MINOR >= 37
+#define TLS13_TCP_CLOSE
 #endif
 
-/* Exported by Lean 4.35.0 on Linux and macOS. The C++ event-loop lock and
- * the TCP external class themselves are private to libleanshared. */
+#if defined(TLS13_TCP_FD435) || defined(TLS13_TCP_CLOSE)
+
+/* The TCP external class itself is private to the runtime. */
 extern lean_obj_res lean_uv_tcp_new(void);
 extern lean_obj_res lean_uv_tcp_getpeername(b_lean_obj_arg socket);
 
+#ifdef TLS13_TCP_FD435
 /* Lean does not install uv.h. Use libuv's public POSIX accessor. libuv
  * can be a transitive dependency of libleanshared. Darwin's two-level
  * namespace requires looking up that symbol at runtime. */
@@ -28,6 +42,7 @@ typedef int uv_fileno_fn(const struct uv_handle_s *, int *);
 #pragma weak uv_fileno
 #endif
 extern uv_fileno_fn uv_fileno;
+#endif
 #endif
 
 /* Get the runtime's class from an unbound socket. Concurrent first calls
@@ -44,6 +59,7 @@ static bool is_tcp_socket(b_lean_obj_arg socket) {
   return tcp_class && lean_get_external_class(socket) == tcp_class;
 }
 
+#ifdef TLS13_TCP_FD435
 static int stop_direction(int fd, int direction) {
   int rc;
   do {
@@ -66,6 +82,16 @@ static lean_obj_res abort_tcp(lean_obj_arg socket, lean_obj_arg descriptor, lean
     return lean_io_result_mk_error(lean_decode_io_error(read_error ? read_error : write_error, NULL));
   return lean_io_result_mk_ok(lean_box(0));
 }
+#else
+extern lean_obj_res lean_uv_tcp_close(b_lean_obj_arg socket);
+
+static lean_obj_res abort_tcp(lean_obj_arg socket, lean_obj_arg world) {
+  (void)world;
+  lean_obj_res result = lean_uv_tcp_close(socket);
+  lean_dec(socket);
+  return result;
+}
+#endif
 
 LEAN_EXPORT lean_obj_res tls13_tcp_abort_action(lean_obj_arg socket) {
   if (!is_tcp_socket(socket)) {
@@ -74,7 +100,8 @@ LEAN_EXPORT lean_obj_res tls13_tcp_abort_action(lean_obj_arg socket) {
         lean_mk_string("TLS requires a Lean TCP socket")));
   }
 
-  /* Check that the socket is connected and synchronize with the loop.
+  /* Check that the socket is connected. On Lean 4.35.0 this also
+   * synchronizes descriptor capture with the loop.
    * lean_uv_tcp_getpeername takes and releases the same global_ev mutex
    * held across uv_run. Lean stops reading before resolving recv?, but
    * libuv can still update UV_HANDLE_READ_PARTIAL after the callback.
@@ -89,6 +116,7 @@ LEAN_EXPORT lean_obj_res tls13_tcp_abort_action(lean_obj_arg socket) {
   }
   lean_dec(peer);
 
+#ifdef TLS13_TCP_FD435
   /* lean_uv_tcp_socket_object starts with m_uv_tcp. Copy just the pointer
    * without aliasing the private struct. */
   const struct uv_handle_s *handle;
@@ -112,5 +140,19 @@ LEAN_EXPORT lean_obj_res tls13_tcp_abort_action(lean_obj_arg socket) {
   lean_object *action = lean_alloc_closure((void *)abort_tcp, 3, 2);
   lean_closure_set(action, 0, socket);
   lean_closure_set(action, 1, lean_box((size_t)fd));
+#else
+  lean_object *action = lean_alloc_closure((void *)abort_tcp, 2, 1);
+  lean_closure_set(action, 0, socket);
+#endif
   return lean_io_result_mk_ok(action);
 }
+
+#else
+LEAN_EXPORT lean_obj_res tls13_tcp_abort_action(lean_obj_arg socket) {
+  lean_dec(socket);
+  return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(
+      "Tls.IO.Transport.ofTCP is unavailable on this Lean build. "
+      "Use stable Lean 4.35.0, a supported Lean 4.37+ build with native TCP close, "
+      "or a custom Tls.IO.Transport.")));
+}
+#endif

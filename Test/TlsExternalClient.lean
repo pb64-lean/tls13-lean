@@ -309,15 +309,31 @@ private def exchange (socket : TCP.Socket.Client) (opts : Options) (initial : Cl
   if opts.keyUpdate != .none then logLine "KEY_UPDATE_OK"
   logLine "CLOSED_OK"
 
-/-- The peer stays open until we have checked that aborting the TCP
-transport interrupts the local read. The live gate bounds this with timeout. -/
-private def checkTcpAbort : IO Unit := do
+private def tcpPair : IO (TCP.Socket.Client × TCP.Socket.Client) := do
   let listener ← TCP.Socket.Server.mk
   listener.bind (.v4 {addr := Std.Net.IPv4Addr.ofParts 127 0 0 1, port := 0})
   listener.listen 1
   let client ← TCP.Socket.Client.mk
   (client.connect (← listener.getSockName)).block
-  let peer ← listener.accept.block
+  return (client, ← listener.accept.block)
+
+private def checkTcpUnsupported : IO Unit := do
+  let (client, peer) ← tcpPair
+  match ← (Tls.IO.Transport.ofTCP client).toBaseIO with
+  | .ok _ => throw (IO.userError "unexpected TCP transport support")
+  | .error error =>
+    unless error.toString.contains "Transport.ofTCP" && error.toString.contains "unavailable" do
+      throw error
+  for (sender, receiver) in [(client, peer), (peer, client)] do
+    (sender.send ⟨#[42]⟩).block
+    unless (← (receiver.recv? 1).block) == some ⟨#[42]⟩ do
+      throw (IO.userError "failed TCP capture damaged the connection")
+  logLine "TCP_UNSUPPORTED_OK"
+
+/-- The peer stays open until we have checked that aborting the TCP
+transport interrupts the local read. The live gate bounds this with timeout. -/
+private def checkTcpAbort : IO Unit := do
+  let (client, peer) ← tcpPair
   let transport ← Tls.IO.Transport.ofTCP client
   -- Register synchronously with libuv. Keep only the result task so
   -- cancelRecv can drop the last reference to the read promise.
@@ -335,6 +351,7 @@ private def checkTcpAbort : IO Unit := do
 
 def main (args : List String) : IO Unit := do
   if args == ["--check-tcp-abort"] then return ← checkTcpAbort
+  if args == ["--check-tcp-unsupported"] then return ← checkTcpUnsupported
   let opts ← IO.ofExcept (parseArgs args)
   let initial ← start opts
   let socket ← TCP.Socket.Client.mk

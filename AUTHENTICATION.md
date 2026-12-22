@@ -116,6 +116,13 @@ KeyUpdate at the threshold. AES-GCM has a hard limit of 2^24 records per
 directional key. Synchronization, transport and OS entropy lie outside the
 pure run proofs.
 
+For `Tls.IO.Transport.ofTCP`, Bazel and Lake use the descriptor shutdown shim
+on stable Lean 4.35.0. Bazel requires that exact version. Lake uses native TCP
+close on Lean 4.37+ within 4.x when the borrowed socket API and C symbols
+match. Other builds, including 4.36.0, report an unavailable adapter at
+capture and leave the socket usable. The sans-I/O APIs and custom
+`Tls.IO.Transport` implementations remain available.
+
 The paired session contracts cover Ed25519, NIST ECDSA and RSA-PSS signing
 in both roles. Each signing event records its actual scheme. The single-signing
 witnesses require scheme agreement because the same RSA key can sign using
@@ -147,5 +154,8 @@ tests. The two manual gates, `//Test:client_openssl_interop_test` and
 `//Test:external_interop_test`, use loopback connections with OpenSSL, curl
 and, when available, Go 1.24+.
 The [portable ASan/UBSan harness](README.md#native-sanitizers) separately
-exercises all 36 native entry points. These runtime checks complement the
-kernel proofs and do not change their assumptions.
+exercises all 36 native entry points, including descriptor shutdown, borrowed
+native close and the unsupported TCP path. The [Lake workflow](.github/workflows/lake.yml)
+checks the pinned runtime on Linux and macOS, downstream sans-I/O clients on
+4.36.0 and 4.37.1, socket preservation on 4.36.0 and native abort on 4.37.1.
+These runtime checks complement the kernel proofs and do not change their assumptions.

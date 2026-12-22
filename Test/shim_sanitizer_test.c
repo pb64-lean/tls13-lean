@@ -4,8 +4,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* The runner supplies the expected mode independently of the shim's guards.
+ * Leave unavailable APIs undefined so that accidental calls fail to link. */
+#define TCP_FD435 1
+#define TCP_CLOSE 2
+#define TCP_NONE 3
+#if TLS13_TEST_TCP_MODE == TCP_FD435
 #include <sys/socket.h>
 #include <unistd.h>
+#elif TLS13_TEST_TCP_MODE != TCP_CLOSE && TLS13_TEST_TCP_MODE != TCP_NONE
+#error "Set TLS13_TEST_TCP_MODE to TCP_FD435, TCP_CLOSE or TCP_NONE"
+#endif
 #if defined(__linux__)
 #include <errno.h>
 #include <sys/random.h>
@@ -600,7 +610,24 @@ static void test_rsa(void) {
   finish_case();
 }
 
-/* Model the runtime's class and loop barrier, then use real POSIX sockets. */
+static const char *user_error(Obj io) {
+  Obj message = field(field(io, 1, 0), 18, 0);
+  assert(message->m_tag == LeanString);
+  return ((lean_string_object *)message)->m_data;
+}
+
+#if TLS13_TEST_TCP_MODE == TCP_NONE
+static void test_tcp_abort(void) {
+  Obj socket = allocate(sizeof(lean_object), LeanExternal, 0);
+  const char *message = user_error(own(tls13_tcp_abort_action(socket)));
+  assert(live_objects == 3); /* Only the IO result, user error and message remain. */
+  assert(strstr(message, "Tls.IO.Transport.ofTCP is unavailable on this Lean build"));
+  assert(strstr(message, "stable Lean 4.35.0") && strstr(message, "Lean 4.37+"));
+  assert(strstr(message, "native TCP close") && strstr(message, "custom Tls.IO.Transport"));
+  finish_case();
+}
+#else
+/* Model the runtime's class and connected-socket check for both backends. */
 struct uv_handle_s { int fd; };
 struct lean_external_class { int tag; };
 static lean_external_class tcp_class, other_class;
@@ -624,11 +651,6 @@ lean_external_class *lean_get_external_class(Obj o) {
   return ((test_socket *)o)->cls;
 }
 
-void *lean_get_external_data(Obj o) {
-  assert(lean_get_external_class(o) == &tcp_class);
-  return &((test_socket *)o)->handle;
-}
-
 Obj lean_uv_tcp_new(void) {
   return lean_io_result_mk_ok(make_external(&tcp_class, NULL));
 }
@@ -642,15 +664,9 @@ Obj lean_uv_tcp_getpeername(Obj o) {
   return lean_io_result_mk_ok(lean_box(0));
 }
 
-int uv_fileno(const struct uv_handle_s *handle, int *fd) {
-  assert(handle && handle == synchronized_handle);
-  synchronized_handle = NULL;
-  *fd = handle->fd;
-  return *fd < 0 ? -1 : 0;
-}
-
 Obj lean_alloc_closure(void *fun, unsigned arity, unsigned fixed) {
-  assert(fun && arity == 3 && fixed == 2);
+  unsigned captures = TLS13_TEST_TCP_MODE == TCP_FD435 ? 2 : 1;
+  assert(fun && arity == captures + 1 && fixed == captures);
   Obj o = allocate(sizeof(lean_closure_object) + fixed * sizeof(Obj), LeanClosure, 0);
   lean_closure_object *c = (lean_closure_object *)o;
   c->m_fun = fun;
@@ -666,17 +682,36 @@ void lean_closure_set(Obj o, unsigned i, Obj value) {
   c->m_objs[i] = value;
 }
 
+static void test_tcp_rejections(void) {
+  assert(own(tls13_tcp_abort_action(lean_box(0)))->m_tag == 1);
+  assert(own(tls13_tcp_abort_action(lean_mk_string("")))->m_tag == 1);
+  assert(own(tls13_tcp_abort_action(make_external(&other_class, NULL)))->m_tag == 1);
+  Obj unconnected = own(tls13_tcp_abort_action(make_external(&tcp_class, NULL)));
+  assert(!strcmp(user_error(unconnected), "not connected"));
+  finish_case();
+}
+
+#if TLS13_TEST_TCP_MODE == TCP_FD435
+void *lean_get_external_data(Obj o) {
+  assert(lean_get_external_class(o) == &tcp_class);
+  return &((test_socket *)o)->handle;
+}
+
+int uv_fileno(const struct uv_handle_s *handle, int *fd) {
+  assert(handle && handle == synchronized_handle);
+  synchronized_handle = NULL;
+  *fd = handle->fd;
+  return *fd < 0 ? -1 : 0;
+}
+
 Obj lean_decode_io_error(int error, Obj file) {
   assert(error != 0 && file == NULL);
+  fprintf(stderr, "TCP shutdown failed: %s\n", strerror(error));
   return lean_mk_io_user_error(lean_mk_string("socket shutdown failed"));
 }
 
 static void test_tcp_abort(void) {
-  assert(own(tls13_tcp_abort_action(lean_box(0)))->m_tag == 1);
-  assert(own(tls13_tcp_abort_action(lean_mk_string("")))->m_tag == 1);
-  assert(own(tls13_tcp_abort_action(make_external(&other_class, NULL)))->m_tag == 1);
-  assert(own(tls13_tcp_abort_action(make_external(&tcp_class, NULL)))->m_tag == 1);
-  finish_case();
+  test_tcp_rejections();
   int sockets[2];
   assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
   for (int mode = 0; mode < 3; ++mode) {
@@ -703,6 +738,47 @@ static void test_tcp_abort(void) {
   /* Only the runtime owns close, even after invoking the action. */
   assert(close(sockets[0]) == 0 && close(sockets[1]) == 0);
 }
+#else
+static Obj expected_socket, close_result;
+static unsigned close_calls;
+
+Obj lean_uv_tcp_close(Obj socket) {
+  assert(socket == expected_socket && socket->m_rc == 1);
+  assert(lean_get_external_class(socket) == &tcp_class);
+  assert(synchronized_handle && ((test_socket *)socket)->handle == synchronized_handle);
+  ++close_calls;
+  return close_result; /* Borrow the socket. The callback must release it. */
+}
+
+static void test_tcp_abort(void) {
+  test_tcp_rejections();
+  assert(close_calls == 0);
+  enum { DROP, SUCCEED, FAIL };
+  for (int mode = DROP; mode <= FAIL; ++mode) {
+    struct uv_handle_s handle = {0};
+    expected_socket = make_external(&tcp_class, &handle);
+    close_calls = 0;
+    Obj result = own(tls13_tcp_abort_action(expected_socket));
+    lean_closure_object *c = (lean_closure_object *)field(result, 0, 0);
+    assert(c->m_header.m_tag == LeanClosure && c->m_objs[0] == expected_socket);
+    assert(synchronized_handle == &handle && close_calls == 0);
+    if (mode != DROP) {
+      close_result = mode == SUCCEED ? lean_io_result_mk_ok(lean_box(0))
+          : lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("close failed")));
+      c->m_num_fixed = 0; /* Transfer the captured socket to the callback. */
+      Obj (*run)(Obj, Obj) = c->m_fun;
+      Obj done = own(run(c->m_objs[0], lean_box(0)));
+      assert(close_calls == 1 && done == close_result);
+      if (mode == SUCCEED) assert(field(done, 0, 0) == lean_box(0));
+      else assert(!strcmp(user_error(done), "close failed"));
+    }
+    finish_case();
+    assert(close_calls == (mode != DROP));
+    synchronized_handle = NULL;
+  }
+}
+#endif
+#endif
 
 int main(void) {
 #ifdef TLS13_CHECK_ASAN_HEAP

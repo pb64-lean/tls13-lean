@@ -44,6 +44,7 @@ cc_library(
         "@platforms//os:linux": ["-pthread"],
         "//conditions:default": [],
     }),
+    local_defines = ["TLS13_TCP_REQUIRE_435=1"],
     deps = [
         ":lean_runtime_headers",
         "@bearssl//:aes_gcm",

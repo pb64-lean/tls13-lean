@@ -52,8 +52,11 @@ jobs:
         run: |
           lake build
           lake exe tls13-lake-smoke
-      - name: Restore the default backend and build the interop harnesses
-        run: lake build tls13-lake-smoke tls13-external-client tls13-external-server
+      - name: Restore the default backend and test TCP
+        run: |
+          lake build tls13-runtime-test tls13-external-client tls13-external-server tls13-lake-smoke
+          LEAN_NUM_THREADS=1 LEAN_ABORT_ON_PANIC=1 timeout 120 .lake/build/bin/tls13-runtime-test
+          timeout 10 .lake/build/bin/tls13-external-client --check-tcp-abort
       - name: Run live loopback interoperability tests
         env:
           TLS_CLIENT_BIN: .lake/build/bin/tls13-external-client
@@ -85,3 +88,74 @@ jobs:
         run: |
           lake build
           lake exe tls13-lake-smoke
+      - name: Test TCP
+        run: |
+          lake build tls13-runtime-test tls13-external-client
+          LEAN_NUM_THREADS=1 LEAN_ABORT_ON_PANIC=1 python3 - <<'PY'
+          import subprocess
+          subprocess.run([".lake/build/bin/tls13-runtime-test"], timeout=120, check=True)
+          subprocess.run([".lake/build/bin/tls13-external-client", "--check-tcp-abort"], timeout=10, check=True)
+          PY
+
+  lake-compat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        lean: [v4.36.0, v4.37.1]
+    env:
+      ELAN_TOOLCHAIN: leanprover/lean4:${{ matrix.lean }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .lake/build/third_party/archives
+          key: lake-${{ runner.os }}-${{ runner.arch }}-${{ matrix.lean }}-${{ hashFiles('scripts/build_lake_native.sh') }}
+      - name: Install the selected Lean toolchain
+        shell: bash
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh |
+            sh -s -- -y --no-modify-path --default-toolchain "$ELAN_TOOLCHAIN"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Verify toolchain, build and smoke test
+        run: |
+          lean --version | grep -F "version ${ELAN_TOOLCHAIN##*:v},"
+          lake build
+          lake exe tls13-lake-smoke
+      - name: Build and run a downstream sans-I/O client
+        run: |
+          cd "$(mktemp -d "$RUNNER_TEMP/tls13-client.XXXXXXXX")"
+          cat > lakefile.lean <<EOF
+          import Lake
+          open Lake DSL
+          package downstream
+          require «tls13-lean» from "$GITHUB_WORKSPACE"
+          lean_exe hello where
+            root := \`Main
+          EOF
+          cat > Main.lean <<'EOF'
+          import Tls.Client
+
+          def main : IO Unit := do
+            let hello ← IO.ofExcept (Tls.Client.start {
+              clientRandom := ← IO.getRandomBytes 32
+              x25519Private := ← IO.getRandomBytes 32 })
+            unless hello.wireBytes[0]? == some 22 && hello.wireBytes[5]? == some 1 do
+              throw (IO.userError "expected a ClientHello")
+            IO.println s!"ClientHello ({hello.wireBytes.size} bytes)"
+          EOF
+          lake --keep-toolchain exe hello
+      - name: Verify unsupported TCP leaves the socket usable
+        if: matrix.lean == 'v4.36.0'
+        run: |
+          lake build tls13-external-client
+          timeout 10 .lake/build/bin/tls13-external-client --check-tcp-unsupported
+      - name: Test native TCP close
+        if: matrix.lean == 'v4.37.1'
+        run: |
+          lake build tls13-runtime-test tls13-external-client
+          LEAN_NUM_THREADS=1 LEAN_ABORT_ON_PANIC=1 timeout 120 .lake/build/bin/tls13-runtime-test
+          timeout 10 .lake/build/bin/tls13-external-client --check-tcp-abort

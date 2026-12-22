@@ -32,10 +32,11 @@ structure Transport where
   close : IO Unit
 
 /-- Take exclusive ownership of a connected TCP socket after all previous
-operations have completed. Descriptor capture synchronizes with the last
-callback before TLS starts I/O. Serialize registration with detach, then
-wait outside the mutex. Keep only the result task so cancelRecv can drop
-the promise. -/
+operations have completed. Abort uses the descriptor shim on stable Lean
+4.35.0 or native TCP close on supported Lean 4.37+ builds. On other builds
+this raises an IO error at capture. Callers can supply a custom `Transport`.
+Serialize registration with detach, then wait outside the mutex. Keep only
+the result task so cancelRecv can drop the promise. -/
 def Transport.ofTCP (sock : Std.Async.TCP.Socket.Client) : IO Transport := do
   let abort ← HaclStar.TCP.abortAction sock.native
   let socket ← Std.Mutex.new (some (sock.native, abort))

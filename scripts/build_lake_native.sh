@@ -3,15 +3,28 @@
 # objects or patched sources can leak across changes of target or backend.
 set -euo pipefail
 
+usage() {
+    echo "Usage: $0 <output> <lean-include> <third-party> (--tcp-fd435 | --tcp-close | --tcp-none) [--portable <flags...>]" >&2
+    exit 2
+}
+
+case ${4:-} in
+    --tcp-fd435) tcp_define=-DTLS13_TCP_REQUIRE_435=1 ;;
+    --tcp-close) tcp_define=-DTLS13_HAVE_LEAN_UV_TCP_CLOSE=1 ;;
+    --tcp-none)  tcp_define=-DTLS13_HAVE_LEAN_UV_TCP_CLOSE=0 ;;
+    *) usage ;;
+esac
 output=$1
 lean_include=$2
 third_party=$3
+shift 4
 # The sanitizer runner uses the same pins, translation units and include paths.
 # Its portable build excludes assembly, which C sanitizers cannot instrument.
 cflags=(-O2 -fPIC)
 portable=0
-if [[ ${4:-} == --portable ]]; then
-    shift 4
+if (( $# )); then
+    [[ $1 == --portable ]] || usage
+    shift
     cflags=(-fPIC "$@")
     portable=1
 fi
@@ -144,11 +157,13 @@ mlkem=(
 compile "$work/mlkem_native/mlkem/mlkem_native.c" "${mlkem[@]}" -std=c90 -Wall -Wextra
 
 # Match the C sources in HaclStar/BUILD.bazel. Lake also traces their three headers.
+shim_flags=(-std=gnu11 -Wall -Wextra -Werror -I "$lean_include")
 for source in aes_gcm_shim.c hacl_shim.c mlkem_shim.c nist_ec_shim.c \
-    pbkdf2_shim.c random_shim.c rsa_shim.c signature_shim.c tcp_shim.c; do
-    compile "$root/HaclStar/shim/$source" -std=gnu11 -Wall -Wextra -Werror -I "$lean_include" \
+    pbkdf2_shim.c random_shim.c rsa_shim.c signature_shim.c; do
+    compile "$root/HaclStar/shim/$source" "${shim_flags[@]}" \
         "${bearssl[@]}" -I "$work/fiat_crypto/fiat-c/src" "${hacl[@]}" "${mlkem[@]}"
 done
+compile "$root/HaclStar/shim/tcp_shim.c" "${shim_flags[@]}" "$tcp_define"
 
 "$ar" rcs "$work/libtls13_native.a" "$work"/*.o
 mv "$work/libtls13_native.a" "$output"

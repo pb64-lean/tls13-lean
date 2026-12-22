@@ -1,4 +1,4 @@
-/* Test-only subset of Lean 4.35's C ABI. The sanitizer harness implements
+/* Test-only subset of Lean's C ABI. The sanitizer harness implements
  * these functions with exact-size malloc allocations and unique ownership.
  * Never add this directory to the production include path. */
 #ifndef TLS13_TEST_LEAN_H
@@ -14,10 +14,22 @@
 #endif
 
 #define LEAN_EXPORT
+#ifndef LEAN_VERSION_MAJOR
 #define LEAN_VERSION_MAJOR 4
+#endif
+#ifndef LEAN_VERSION_MINOR
 #define LEAN_VERSION_MINOR 35
+#endif
+#ifndef LEAN_VERSION_PATCH
 #define LEAN_VERSION_PATCH 0
+#endif
+#ifndef LEAN_VERSION_IS_RELEASE
 #define LEAN_VERSION_IS_RELEASE 1
+#endif
+#ifndef LEAN_SPECIAL_VERSION_DESC
+#define LEAN_SPECIAL_VERSION_DESC ""
+#endif
+
 enum { LeanMaxCtorTag = 243, LeanClosure = 245, LeanScalarArray = 248, LeanString = 249,
        LeanExternal = 254 };
 

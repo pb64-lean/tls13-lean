@@ -1,6 +1,7 @@
 module
 
 import Std.Sync.Channel
+import HaclStar.TCP
 import all Tls.Runtime
 
 open Tls
@@ -496,13 +497,45 @@ private def checkFailures (h : Hosts) : IO Unit := do
   fails "alert" p.server.read
   check ((← p.s.count.get) == sent) "peer alert did not discard pending response"
 
-private def loopback : IO (Tls.IO.Transport × Tls.IO.Transport) := do
+private def tcpPair : IO (Std.Async.TCP.Socket.Client × Std.Async.TCP.Socket.Client) := do
   let listener ← Std.Async.TCP.Socket.Server.mk
   listener.bind (.v4 {addr := Std.Net.IPv4Addr.ofParts 127 0 0 1, port := 0})
   listener.listen 1
   let client ← Std.Async.TCP.Socket.Client.mk
   (client.connect (← listener.getSockName)).block
-  let peer ← listener.accept.block
+  return (client, ← listener.accept.block)
+
+private def checkTCPLifecycle : IO Unit := do
+  let unconnected ← Std.Async.TCP.Socket.Client.mk
+  if (← (Tls.IO.Transport.ofTCP unconnected).toBaseIO).isOk then
+    throw (IO.userError "accepted an unconnected TCP socket")
+
+  let (client, peer) ← tcpPair
+  discard <| HaclStar.TCP.abortAction client.native
+  for (sender, receiver) in [(client, peer), (peer, client)] do
+    (sender.send ⟨#[42]⟩).block
+    check ((← (receiver.recv? 1).block) == some ⟨#[42]⟩) "dropping TCP abort broke the connection"
+
+  let tcp ← Tls.IO.Transport.ofTCP client
+  let start ← IO.Promise.new
+  let closers ← (List.range 4).mapM fun _ => IO.asTask (prio := .dedicated) do
+    discard <| IO.wait start.result?
+    tcp.close
+  start.resolve ()
+  for closer in closers do
+    awaitTask closer "concurrent TCP close stalled"
+    join closer
+  let after ← IO.asTask (prio := .dedicated) do
+    tcp.close
+    fails "TLS transport closed" (tcp.recv 1)
+    fails "TLS transport closed" (tcp.send ⟨#[1]⟩)
+    fails "TLS transport closed" tcp.shutdownWrite
+    check (← (peer.recv? 1).block).isNone "missing EOF after concurrent TCP close"
+  awaitTask after "I/O blocked after TCP close"
+  join after
+
+private def loopback : IO (Tls.IO.Transport × Tls.IO.Transport) := do
+  let (client, peer) ← tcpPair
   -- Upgrade immediately after a short pre-TLS read. The promise can wake
   -- this thread before libuv finishes updating the stream's flags.
   (peer.send ⟨#[1]⟩).block
@@ -684,10 +717,9 @@ private def stalledSend (latest : IO.Ref (Task (Option Bool))) : IO (Task (Optio
     if !(← IO.hasFinished send) then return send
   throw (IO.userError "TCP send buffer never filled")
 
-private def checkAbortWakesTCPWriter (h : Hosts) : IO Unit := do
-  let (tcp, peer) ← loopback
+private def trackSends (tcp : Tls.IO.Transport) :
+    IO (Tls.IO.Transport × IO.Ref (Task (Option Bool))) := do
   let latest ← IO.mkRef (Task.pure (some true))
-  let released ← IO.Promise.new
   let observed : Tls.IO.Transport := {tcp with
     send := fun bytes => do
       let sent ← IO.Promise.new
@@ -697,8 +729,44 @@ private def checkAbortWakesTCPWriter (h : Hosts) : IO Unit := do
         sent.resolve true
       catch error =>
         sent.resolve false
-        throw error
-    close := tcp.close *> released.resolve ()}
+        throw error}
+  return (observed, latest)
+
+/-- Keep the peer open and unread. Graceful shutdown must be queued behind
+the pending write when abort interrupts both operations. -/
+private def checkAbortDuringTCPShutdown : IO Unit := do
+  let (tcp, peer) ← loopback
+  let (tcp, latest) ← trackSends tcp
+  let block := ByteArray.mk (Array.replicate 65536 0x61)
+  let writer ← IO.asTask (prio := .dedicated) do
+    for _ in [:1024] do tcp.send block
+  try
+    let pending ← stalledSend latest
+    let started ← IO.Promise.new
+    let shutdown ← IO.asTask (prio := .dedicated) do
+      started.resolve ()
+      tcp.shutdownWrite
+    awaitTask started.result? "TCP shutdown never started"
+    IO.sleep 50
+    check (!(← IO.hasFinished pending) && !(← IO.hasFinished shutdown))
+      "TCP shutdown did not queue behind the stalled write"
+    let abort ← IO.asTask tcp.close
+    awaitTask abort "TCP abort stalled behind shutdown"
+    join abort
+    awaitTask writer "TCP abort did not wake the stalled writer"
+    check (← IO.hasFinished pending) "TCP writer returned without completing the send"
+    check (!writer.get.isOk && pending.get == some false) "pending TCP write did not fail"
+    -- The queued half-close can finish or be cancelled by the runtime.
+    awaitTask shutdown "TCP abort left shutdownWrite pending"
+  finally
+    tcp.close
+    peer.close
+
+private def checkAbortWakesTCPWriter (h : Hosts) : IO Unit := do
+  let (tcp, peer) ← loopback
+  let (tcp, latest) ← trackSends tcp
+  let released ← IO.Promise.new
+  let observed := {tcp with close := tcp.close *> released.resolve ()}
   let accept ← IO.asTask (prio := .dedicated) (tcpPeer peer h.b)
   let client ← Tls.IO.connect observed (h.policy "b.example") {groups := #[.x25519]}
   let alert ← IO.ofExcept (Server.sealFatalAlert (← join accept) 80)
@@ -742,8 +810,10 @@ public def main : IO Unit := do
   checkGateCancellation h
   checkStalledAlert h
   checkAbortWakesReader h
+  checkTCPLifecycle
   checkConcurrentTCP h
   checkAbortWakesTCPWriter h
+  checkAbortDuringTCPShutdown
   checkTickets h
   checkFailures h
   IO.println "TLS runtime checks passed"

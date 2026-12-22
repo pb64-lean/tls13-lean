@@ -1,4 +1,5 @@
 import Lake
+import Std.Internal.UV.TCP
 open Lake DSL
 
 package «tls13-lean» where
@@ -7,6 +8,31 @@ package «tls13-lean» where
 
 require «lean-common-utils» from git
   "https://github.com/pb64-lean/lean-common-utils.git" @ "1127e3438dcabe2920224714008a75466d5ea123"
+
+-- Look up names at configuration time even on toolchains without Socket.close.
+-- Expr equality ignores metadata, so check the @& calling convention explicitly.
+private def hasTcpClose : Bool := by_elab
+  let env ← Lean.getEnv
+  let socket := `Std.Internal.UV.TCP.Socket
+  let check := fun name symbol (result : Lean.Name) (borrowed : Bool) =>
+    Lean.getExternNameFor env `c name == some symbol &&
+    (env.find? name).any fun info =>
+      let expected := Lean.mkApp (Lean.mkConst `IO) (Lean.mkConst result)
+      if borrowed then
+        match info.type with
+        | .forallE _ dom body _ =>
+          Lean.isMarkedBorrowed dom && dom.consumeMData.isConstOf socket && body == expected
+        | _ => false
+      else info.type == expected
+  return Lean.toExpr <|
+    check `Std.Internal.UV.TCP.Socket.new "lean_uv_tcp_new" socket false &&
+    check `Std.Internal.UV.TCP.Socket.getPeerName "lean_uv_tcp_getpeername" `Std.Net.SocketAddress true &&
+    check `Std.Internal.UV.TCP.Socket.close "lean_uv_tcp_close" `Unit true
+
+private def tcpMode : String :=
+  if Lean.versionString == "4.35.0" then "--tcp-fd435"
+  else if Lean.version.major == 4 && Lean.version.minor >= 37 && hasTcpClose then "--tcp-close"
+  else "--tcp-none"
 
 -- Lake links an extern_lib into executables in this package and its dependents.
 @[default_target]
@@ -27,6 +53,7 @@ extern_lib tls13_native pkg := do
     for file in shimFiles do
       addTrace (← computeTrace (TextFilePath.mk (pkg.dir / "HaclStar/shim" / file)))
     addLeanTrace
+    addPureTrace tcpMode "Lean TCP backend"
     -- Nix and Elan can ship different runtime headers for the same Lean commit.
     let leanInclude ← getLeanIncludeDir
     addPureTrace leanInclude.toString "Lean include directory"
@@ -43,7 +70,7 @@ extern_lib tls13_native pkg := do
       proc {
         cmd := "bash"
         args := #[buildScript.toString, lib.toString, leanInclude.toString,
-                  (pkg.buildDir / "third_party").toString]
+                  (pkg.buildDir / "third_party").toString, tcpMode]
       }
     return lib
 
@@ -66,6 +93,9 @@ input_file smokeCert where
 lean_exe «tls13-lake-smoke» where
   root := `Test.LakeSmoke
   needs := #[smokeCert]
+
+lean_exe «tls13-runtime-test» where
+  root := `Test.TlsRuntimeTest
 
 lean_exe «tls13-external-client» where
   root := `Test.TlsExternalClient
