@@ -1,5 +1,6 @@
 import Tls.Client
 import Tls.Server
+import HaclStar.Hex
 
 /-!
 Pure end-to-end regression for the TLS 1.3 client and server machines. This
@@ -145,27 +146,8 @@ private def x509Result (result : Except String α) : IO α :=
 private def fill (count : Nat) (octet : UInt8) : ByteArray :=
   ByteArray.mk (Array.replicate count octet)
 
-private def hexNibble? (char : Char) : Option UInt8 :=
-  if '0' ≤ char ∧ char ≤ '9' then
-    some (UInt8.ofNat (char.toNat - '0'.toNat))
-  else if 'a' ≤ char ∧ char ≤ 'f' then
-    some (UInt8.ofNat (char.toNat - 'a'.toNat + 10))
-  else if 'A' ≤ char ∧ char ≤ 'F' then
-    some (UInt8.ofNat (char.toNat - 'A'.toNat + 10))
-  else
-    none
-
-private def decodeHex : List Char → ByteArray → Option ByteArray
-  | [], output => some output
-  | [_], _ => none
-  | high :: low :: rest, output =>
-      match hexNibble? high, hexNibble? low with
-      | some high, some low =>
-          decodeHex rest (output.push (high * 16 + low))
-      | _, _ => none
-
 private def hex (encoded : String) : ByteArray :=
-  match decodeHex encoded.toList ByteArray.empty with
+  match HaclStar.Hex.decode? encoded with
   | some bytes => bytes
   | none => panic! "invalid embedded test hex"
 

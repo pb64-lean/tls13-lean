@@ -1,5 +1,7 @@
 module
 
+import CommonUtils.Codecs.Base64
+
 set_option backward.do.legacy true
 
 public section
@@ -102,54 +104,20 @@ private def appendBodyLine (body : ByteArray) (line : String) : ByteArray := Id.
       out := out.push octet
   out
 
-private def base64Value? (octet : UInt8) : Option Nat :=
-  if octet ≥ 65 && octet ≤ 90 then some (octet.toNat - 65)
-  else if octet ≥ 97 && octet ≤ 122 then some (octet.toNat - 71)
-  else if octet ≥ 48 && octet ≤ 57 then some (octet.toNat + 4)
-  else if octet == 43 then some 62
-  else if octet == 47 then some 63
-  else none
-
 /-- Strict RFC 4648 Base64 after PEM whitespace removal. -/
 private def decodeBase64 (raw : ByteArray) : Except String ByteArray := do
   if raw.size % 4 != 0 then
     throw s!"PEM Base64 length {raw.size} is not a multiple of four"
-  if raw.isEmpty then
-    return ByteArray.empty
-  let padding :=
-    if raw.get! (raw.size - 1) == 61 then
-      if raw.get! (raw.size - 2) == 61 then 2 else 1
-    else
-      0
-  let mut out := ByteArray.empty
-  for group in [0:raw.size / 4] do
-    let offset := group * 4
-    let lastGroup := offset + 4 == raw.size
-    let digits := if lastGroup then 4 - padding else 4
-    let mut bits := 0
-    for index in [0:digits] do
-      match base64Value? (raw.get! (offset + index)) with
-      | some value => bits := (bits <<< 6) ||| value
-      | none => throw s!"invalid PEM Base64 character at offset {offset + index}"
-    for index in [digits:4] do
-      if raw.get! (offset + index) != 61 then
-        throw s!"invalid PEM Base64 padding at offset {offset + index}"
-    match digits with
-    | 4 =>
-      out := out.push (UInt8.ofNat (bits >>> 16 &&& 0xff))
-      out := out.push (UInt8.ofNat (bits >>> 8 &&& 0xff))
-      out := out.push (UInt8.ofNat (bits &&& 0xff))
-    | 3 =>
-      if bits &&& 0x3 != 0 then
-        throw "non-canonical PEM Base64: nonzero padding bits"
-      out := out.push (UInt8.ofNat (bits >>> 10 &&& 0xff))
-      out := out.push (UInt8.ofNat (bits >>> 2 &&& 0xff))
-    | 2 =>
-      if bits &&& 0xf != 0 then
-        throw "non-canonical PEM Base64: nonzero padding bits"
-      out := out.push (UInt8.ofNat (bits >>> 4 &&& 0xff))
-    | _ => throw "invalid PEM Base64 padding"
-  pure out
+  match CommonUtils.Codecs.Base64.decodeBounded .std (raw.size / 4 * 3) (String.fromUTF8! raw) with
+  | .ok der => return der
+  | .error .nonZeroTrailingBits =>
+    throw "non-canonical PEM Base64: nonzero padding bits"
+  | .error _ =>
+    -- Misplaced '=' counts as the first invalid digit. Offsets count bytes.
+    let offset := raw.data.findIdx fun byte =>
+      let c := Char.ofUInt8 byte
+      !(c.isAlphanum || c == '+' || c == '/')
+    throw s!"invalid PEM Base64 character at offset {offset}"
 
 /-- Both loaders track all armor labels. Only a clean top-level BEGIN starts
 a body. A framing error discards that body, and a mismatched END cannot close

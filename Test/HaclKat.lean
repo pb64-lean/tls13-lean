@@ -66,6 +66,15 @@ private def sha384Schedule : IO Unit := do
     check s!"tls13-sha384-{name}-{length}"
       (TLS13.KeySchedule.expandLabelFor hash app name ByteArray.empty length) expected
 
+private def hexCases : IO Unit := do
+  let bytes := ByteArray.mk #[0x00, 0xab, 0xcd, 0xef]
+  check "hex lowercase" bytes "00abcdef"
+  unless Hex.decode? "00AbcDeF" == some bytes && Hex.decode? "" == some .empty do
+    throw (IO.userError "mixed-case or empty hex rejected")
+  for text in ["a", "0g", "aa  bb", "\t0", "é0"] do
+    unless (Hex.decode? text).isNone do
+      throw (IO.userError s!"malformed hex accepted: {repr text}")
+
 private def equalityCases : IO Unit := do
   -- A full-size TLS fragment exercises the packed-array scan. The last
   -- mismatch is zero padding, so only the length accumulator can detect it.
@@ -111,6 +120,7 @@ private def checkedLabels : IO Unit := do
       throw (IO.userError s!"checked HKDF expansion failed for {repr hash}")
 
 def main : IO Unit := do
+  hexCases
   equalityCases
   checkedLabels
   sha384Schedule

@@ -209,7 +209,10 @@ lean_test(
         "Fixtures/Chain/valid-root.pem",
         "Fixtures/Tls/server_cert.pem",
     ],
-    deps = ["//Tls:tls"],
+    deps = [
+        "//HaclStar:haclstar",
+        "//Tls:tls",
+    ],
 )
 
 # One-shot loopback harnesses. Only the explicit, local tests below open sockets.
@@ -271,7 +274,10 @@ lean_test(
     name = "x509_der_test",
     srcs = ["X509DerTest.lean"],
     data = glob(["Fixtures/X509/*.pem"]),
-    deps = ["//TLS13:tls13"],
+    deps = [
+        "//HaclStar:haclstar",
+        "//TLS13:tls13",
+    ],
 )
 
 lean_test(
@@ -290,7 +296,10 @@ lean_test(
     name = "x509_certificate_test",
     srcs = ["X509CertificateTest.lean"],
     data = glob(["Fixtures/X509/*.pem"]) + ["Fixtures/PKIX/clients.pem"],
-    deps = ["//TLS13:tls13"],
+    deps = [
+        "//HaclStar:haclstar",
+        "//TLS13:tls13",
+    ],
 )
 
 lean_test(
@@ -317,7 +326,10 @@ lean_test(
         "Fixtures/Signature/*.pem",
         "Fixtures/X509/*.pem",
     ]),
-    deps = ["//TLS13:tls13"],
+    deps = [
+        "//HaclStar:haclstar",
+        "//TLS13:tls13",
+    ],
 )
 
 lean_test(

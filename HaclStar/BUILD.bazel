@@ -76,7 +76,10 @@ lean_library(
         "Signature.lean",
         "TCP.lean",
     ],
-    deps = [":hacl_shim"],
+    deps = [
+        ":hacl_shim",
+        "@lean_common_utils//lean/CommonUtils/Codecs:hex",
+    ],
 )
 
 lean_library(
@@ -98,6 +101,7 @@ lean_assurance_test(
     allowed_axioms = TLS13_LEAN_ALLOWED_AXIOMS,
     module_prefixes = ["HaclStar"],
     policy_mode = "exact",
+    unaudited_module_prefixes = ["CommonUtils"],
     principal_theorems = [
         "HaclStar.Signature.ed25519_key",
         "HaclStar.ECDSA.validPoint_shape",

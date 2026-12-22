@@ -47,7 +47,11 @@ lean_library(
         "X509/Signature.lean",
         "X509/Time.lean",
     ],
-    deps = ["//HaclStar:haclstar"],
+    deps = [
+        "//HaclStar:haclstar",
+        "@lean_common_utils//lean/CommonUtils/Codecs:base64",
+        "@lean_common_utils//lean/CommonUtils/Codecs:hex",
+    ],
 )
 
 lean_library(
@@ -82,7 +86,10 @@ lean_assurance_test(
     allowed_axioms = TLS13_LEAN_ALLOWED_AXIOMS,
     module_prefixes = ["TLS13"],
     policy_mode = "exact",
-    unaudited_module_prefixes = ["HaclStar"],
+    unaudited_module_prefixes = [
+        "CommonUtils",
+        "HaclStar",
+    ],
     principal_theorems = [
         "TLS13.X509.PeerIP.address_error_bytes",
         "TLS13.X509.PeerIP.address_width",

@@ -1,6 +1,7 @@
 module
 
 public import TLS13.X509.PeerQuote
+import CommonUtils.Codecs.Hex
 
 set_option backward.do.legacy true
 public section
@@ -76,12 +77,6 @@ private def parseIPv4Fields (input : ByteArray) (start stop : Nat) : Except Byte
 def parseIPv4 (input : ByteArray) : Except ByteArray Address := do
   finish (← parseIPv4Fields input 0 input.size) .empty
 
-private def hexDigit (byte : UInt8) : Option Nat :=
-  if 48 ≤ byte && byte ≤ 57 then some (byte.toNat-48)
-  else if 97 ≤ byte && byte ≤ 102 then some (byte.toNat-97+10)
-  else if 65 ≤ byte && byte ≤ 70 then some (byte.toNat-65+10)
-  else none
-
 def parseIPv6 (input : ByteArray) : Except ByteArray Address := do
   let (base,zone) ← match first input 37 with
     | none => pure (input,ByteArray.empty)
@@ -103,7 +98,7 @@ def parseIPv6 (input : ByteArray) : Except ByteArray Address := do
     let mut offset := 0
     let mut value := 0
     for i in [:bytes.size] do
-      let some digit := hexDigit bytes[i]! | break
+      let some digit := CommonUtils.Codecs.Hex.nibbleVal? (Char.ofUInt8 bytes[i]!) | break
       value := value*16+digit
       if i > 3 then throw (failure input "each group must have 4 or less digits" bytes)
       if value > 65535 then throw (failure input "IPv6 field has value >=2^16" bytes)

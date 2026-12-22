@@ -2,6 +2,7 @@ module
 
 public import TLS13.X509.PeerIP
 public import TLS13.X509.Certificate
+import CommonUtils.Codecs.Hex
 
 set_option backward.do.legacy true
 
@@ -115,16 +116,7 @@ private def splitIPv4Parts (input : ByteArray) : Option (Array ByteArray) :=
   if parts.isEmpty || parts.size > 4 then none else some parts
 
 private def digitValue? (base : Nat) (octet : UInt8) : Option Nat :=
-  let value? :=
-    if octet ≥ 0x30 && octet ≤ 0x39 then
-      some (octet.toNat - 0x30)
-    else if octet ≥ 0x61 && octet ≤ 0x66 then
-      some (octet.toNat - 0x61 + 10)
-    else if octet ≥ 0x41 && octet ≤ 0x46 then
-      some (octet.toNat - 0x41 + 10)
-    else
-      none
-  value?.bind fun value => if value < base then some value else none
+  (CommonUtils.Codecs.Hex.nibbleVal? (Char.ofUInt8 octet)).filter (· < base)
 
 /-- Parse one `inet_aton`-style component. PostgreSQL deliberately accepts
 legacy decimal, octal, and hexadecimal IPv4 spellings, so hostname

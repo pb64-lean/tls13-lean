@@ -3,16 +3,16 @@ module
 /- Adapted from Go 1.24.8 src/strconv/quote.go.
 Copyright 2009 The Go Authors. BSD-3-Clause; see GO-LICENSE. -/
 public import TLS13.X509.PeerUnicode
+import CommonUtils.Codecs.Hex
 
 set_option backward.do.legacy true
 public section
 
 namespace TLS13.X509.PeerQuote
 private def hexadecimal (value width : Nat) : String := Id.run do
-  let alphabet := "0123456789abcdef".toUTF8
   let mut text := ""
   for index in [:width] do
-    text := text.push (Char.ofNat alphabet[(value / 16 ^ (width - index - 1)) % 16]!.toNat)
+    text := text.push (CommonUtils.Codecs.Hex.digitLower ((value / 16 ^ (width - index - 1)) % 16))
   return text
 
 private def quotedRune (rune : Char) : String :=

@@ -96,6 +96,7 @@ lean_assurance_test(
     module_prefixes = ["Tls"],
     policy_mode = "exact",
     unaudited_module_prefixes = [
+        "CommonUtils",
         "HaclStar",
         "TLS13",
     ],

@@ -2,6 +2,7 @@ module
 
 public import TLS13.X509.PeerIP
 public import TLS13.X509.PeerQuote
+import CommonUtils.Codecs.Hex
 
 set_option backward.do.legacy true
 public section
@@ -37,10 +38,7 @@ private def digit (byte : UInt8) : Bool := 48 ≤ byte && byte ≤ 57
 private def alphaNum (byte : UInt8) : Bool := alpha byte || digit byte
 private def has (chars : String) (byte : UInt8) : Bool := chars.toUTF8.data.contains byte
 private def hex? (byte : UInt8) : Option Nat :=
-  if digit byte then some (byte.toNat-48)
-  else if 65 ≤ byte && byte ≤ 70 then some (byte.toNat-55)
-  else if 97 ≤ byte && byte ≤ 102 then some (byte.toNat-87)
-  else none
+  CommonUtils.Codecs.Hex.nibbleVal? (Char.ofUInt8 byte)
 
 inductive Encoding where
   | path | host | zone | user | fragment
@@ -85,11 +83,12 @@ def unescape (bytes : ByteArray) (mode : Encoding) : Except ByteArray ByteArray 
   return output
 
 def escape (bytes : ByteArray) (mode : Encoding) : ByteArray := Id.run do
-  let alphabet := "0123456789ABCDEF".toUTF8
   let mut output := ByteArray.empty
   for byte in bytes do
     if shouldEscape byte mode then
-      output := output.push 37 |>.push (alphabet.get! (byte.toNat/16)) |>.push (alphabet.get! (byte.toNat%16))
+      output := output.push 37
+        |>.push (CommonUtils.Codecs.Hex.digitUpper (byte.toNat / 16)).toUInt8
+        |>.push (CommonUtils.Codecs.Hex.digitUpper (byte.toNat % 16)).toUInt8
     else output := output.push byte
   return output
 

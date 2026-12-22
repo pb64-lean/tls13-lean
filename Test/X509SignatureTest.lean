@@ -1,5 +1,6 @@
 module
 
+public import HaclStar.Hex
 public import TLS13.X509
 
 public section
@@ -14,27 +15,8 @@ private def resolveFixture (path : String) : IO String := do
   if ← System.FilePath.pathExists path then pure path
   else pure ("../tls13-lean+/" ++ path)
 
-private def hexDigitValue? (char : Char) : Option UInt8 :=
-  if '0' ≤ char ∧ char ≤ '9' then
-    some (UInt8.ofNat (char.toNat - '0'.toNat))
-  else if 'a' ≤ char ∧ char ≤ 'f' then
-    some (UInt8.ofNat (char.toNat - 'a'.toNat + 10))
-  else if 'A' ≤ char ∧ char ≤ 'F' then
-    some (UInt8.ofNat (char.toNat - 'A'.toNat + 10))
-  else
-    none
-
-private def decodeHex : List Char → ByteArray → Option ByteArray
-  | [], output => some output
-  | [_], _ => none
-  | high :: low :: rest, output =>
-    match hexDigitValue? high, hexDigitValue? low with
-    | some high, some low =>
-      decodeHex rest (output.push (high * 16 + low))
-    | _, _ => none
-
 private def h (hex : String) : ByteArray :=
-  match decodeHex hex.toList ByteArray.empty with
+  match HaclStar.Hex.decode? hex with
   | some bytes => bytes
   | none => panic! s!"malformed test hex: {hex}"
 

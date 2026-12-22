@@ -1,5 +1,6 @@
 module
 public import TLS13.X509.Certificate
+import CommonUtils.Codecs.Hex
 set_option backward.do.legacy true
 public section
 /- Receiving verification behavior adapted from Go 1.24.8 crypto/x509.
@@ -7,9 +8,8 @@ Copyright The Go Authors; BSD-3-Clause. See GO-LICENSE. -/
 namespace TLS13.X509.NameConstraints
 
 private def hex (n : Nat) : String :=
-  let digits := "0123456789abcdef".toUTF8
   let raw := String.ofList ((List.range 4).reverse.map fun i =>
-    Char.ofNat ((digits.get! ((n / 16^i) % 16)).toNat))
+    CommonUtils.Codecs.Hex.digitLower ((n / 16^i) % 16))
   let trimmed := (raw.dropWhile (· == '0')).toString
   if trimmed.isEmpty then "0" else trimmed
 

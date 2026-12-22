@@ -1,5 +1,6 @@
 module
 
+public import HaclStar.Hex
 public import TLS13.X509
 
 public section
@@ -15,35 +16,10 @@ private def resolveFixture (path : String) : IO String := do
   if ← System.FilePath.pathExists path then pure path
   else pure ("../tls13-lean+/" ++ path)
 
-private def hexDigitValue? (char : Char) : Option UInt8 :=
-  if '0' ≤ char ∧ char ≤ '9' then some (UInt8.ofNat (char.toNat - '0'.toNat))
-  else if 'a' ≤ char ∧ char ≤ 'f' then some (UInt8.ofNat (char.toNat - 'a'.toNat + 10))
-  else if 'A' ≤ char ∧ char ≤ 'F' then some (UInt8.ofNat (char.toNat - 'A'.toNat + 10))
-  else none
-
-private def decodeHex : List Char → ByteArray → Option ByteArray
-  | [], out => some out
-  | [_], _ => none
-  | high :: low :: rest, out =>
-    match hexDigitValue? high, hexDigitValue? low with
-    | some high, some low => decodeHex rest (out.push (high * 16 + low))
-    | _, _ => none
-
 private def h (hex : String) : ByteArray :=
-  match decodeHex hex.toList ByteArray.empty with
+  match HaclStar.Hex.decode? hex with
   | some bytes => bytes
   | none => panic! s!"malformed test hex: {hex}"
-
-private def hexNibble (value : UInt8) : Char :=
-  let value := value.toNat
-  if value < 10 then
-    Char.ofNat ('0'.toNat + value)
-  else
-    Char.ofNat ('a'.toNat + value - 10)
-
-private def hexEncode (bytes : ByteArray) : String :=
-  bytes.foldl (fun out octet =>
-    out.push (hexNibble (octet / 16)) |>.push (hexNibble (octet % 16))) ""
 
 private def expectOk (label : String) (result : Except String α) : IO α :=
   match result with
@@ -62,7 +38,7 @@ private def check (label : String) (condition : Bool) : IO Unit := do
 private def checkBytes (label : String) (got want : ByteArray) : IO Unit := do
   unless got == want do
     throw (IO.userError
-      s!"{label}:\n  got  {hexEncode got}\n  want {hexEncode want}")
+      s!"{label}:\n  got  {HaclStar.Hex.encode got}\n  want {HaclStar.Hex.encode want}")
 
 private def repeated (count : Nat) (octet : UInt8 := 0) : ByteArray :=
   ByteArray.mk (Array.replicate count octet)
@@ -151,7 +127,7 @@ private def testDER : IO Unit := do
     h "3000", h "3100", h "030100", h "0400", h "0c00", h "a000"
   ]
   for encoded in canonicalForms do
-    discard <| expectOk ("canonical DER form " ++ hexEncode encoded) (DER.decode encoded)
+    discard <| expectOk ("canonical DER form " ++ HaclStar.Hex.encode encoded) (DER.decode encoded)
 
 private def testOID : IO Unit := do
   let cases : Array (String × ByteArray × Array Nat × String) := #[
@@ -202,7 +178,7 @@ private def testPEM : IO Unit := do
   let whitespaceBody :=
     "explanatory text before\n" ++
     "-----BEGIN CERTIFICATE-----\n" ++
-    "M A M C\tA Q E =\n" ++
+    "M A\x0bM C\tA Q\x0cE =\n" ++
     "-----END CERTIFICATE-----\n" ++
     "explanatory text after"
   let whitespaceCerts ← expectOk "PEM body whitespace/explanatory text"
@@ -243,6 +219,27 @@ private def testPEM : IO Unit := do
   expectError "empty PEM certificate body"
     (PEM.decodeCertificates (armor "CERTIFICATE" "" "\n"))
 
+  let badBodies := #[
+    ("AAA", "PEM Base64 length 3 is not a multiple of four"),
+    ("$é", "PEM Base64 length 3 is not a multiple of four"),
+    ("M A M C\n\t$QE=", "invalid PEM Base64 character at offset 4"),
+    ("AAé", "invalid PEM Base64 character at offset 2"),
+    ("AA-A", "invalid PEM Base64 character at offset 2"),
+    ("AA=A", "invalid PEM Base64 character at offset 2"),
+    ("A===", "invalid PEM Base64 character at offset 1"),
+    ("AA==AAAA", "invalid PEM Base64 character at offset 2"),
+    ("AB==", "non-canonical PEM Base64: nonzero padding bits"),
+    ("AAB=", "non-canonical PEM Base64: nonzero padding bits")
+  ]
+  for (body, expected) in badBodies do
+    let bundle := armor "CERTIFICATE" body "\n" ++ "\n" ++ armor "CERTIFICATE" tinyBase64 "\n"
+    let .error actual := PEM.decodeBlocks bundle
+      | throw (IO.userError s!"invalid Base64 accepted: {repr body}")
+    check s!"{repr body}: expected {expected}, got {actual}" (actual == expected)
+    let #[.error message, .ok der] := PEM.certificateBlocks bundle
+      | throw (IO.userError s!"PEM recovery failed for {repr body}")
+    check s!"PEM recovery for {repr body}" (message == expected && der == tinyDER)
+
   let malformed : Array (String × String) := #[
     ("unclosed PEM block",
       "-----BEGIN CERTIFICATE-----\nMAMCAQE="),
@@ -260,12 +257,6 @@ private def testPEM : IO Unit := do
       armor "-CERTIFICATE" tinyBase64 "\n"),
     ("malformed PEM label doubled separator",
       armor "X509--CERTIFICATE" tinyBase64 "\n"),
-    ("invalid PEM Base64 alphabet", armor "CERTIFICATE" "MAMC$QE=" "\n"),
-    ("invalid PEM Base64 length", armor "CERTIFICATE" "AAA" "\n"),
-    ("internal PEM Base64 padding", armor "CERTIFICATE" "AA=A" "\n"),
-    ("excess PEM Base64 padding", armor "CERTIFICATE" "A===" "\n"),
-    ("nonzero two-pad bits", armor "CERTIFICATE" "AB==" "\n"),
-    ("nonzero one-pad bits", armor "CERTIFICATE" "AAB=" "\n"),
     ("legacy PEM header",
       "-----BEGIN CERTIFICATE-----\nProc-Type: 4,ENCRYPTED\nMAMCAQE=\n" ++
         "-----END CERTIFICATE-----"),

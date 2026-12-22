@@ -5,6 +5,9 @@ package «tls13-lean» where
   leanOptions := #[⟨`experimental.module, true⟩]
   moreLinkArgs := if System.Platform.isOSX then #[] else #["-pthread"]
 
+require «lean-common-utils» from git
+  "https://github.com/pb64-lean/lean-common-utils.git" @ "1127e3438dcabe2920224714008a75466d5ea123"
+
 -- Lake links an extern_lib into executables in this package and its dependents.
 @[default_target]
 extern_lib tls13_native pkg := do
