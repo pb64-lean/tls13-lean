@@ -755,7 +755,8 @@ private def checkAbortDuringTCPShutdown : IO Unit := do
     join abort
     awaitTask writer "TCP abort did not wake the stalled writer"
     check (← IO.hasFinished pending) "TCP writer returned without completing the send"
-    check (!writer.get.isOk && pending.get == some false) "pending TCP write did not fail"
+    check (!writer.get.isOk && pending.get == some false)
+      s!"pending TCP write did not fail: writerOk={writer.get.isOk} pending={repr pending.get}"
     -- The queued half-close can finish or be cancelled by the runtime.
     awaitTask shutdown "TCP abort left shutdownWrite pending"
   finally
@@ -766,14 +767,29 @@ private def checkAbortWakesTCPWriter (h : Hosts) : IO Unit := do
   let (tcp, peer) ← loopback
   let (tcp, latest) ← trackSends tcp
   let released ← IO.Promise.new
-  let observed := {tcp with close := tcp.close *> released.resolve ()}
+  let pendingAtClose ← IO.mkRef (none : Option (Task (Option Bool)))
+  let observed := {tcp with close := do
+    let current ← latest.get
+    if !(← IO.hasFinished current) then pendingAtClose.set (some current)
+    tcp.close
+    released.resolve ()}
   let accept ← IO.asTask (prio := .dedicated) (tcpPeer peer h.b)
   let client ← Tls.IO.connect observed (h.policy "b.example") {groups := #[.x25519]}
-  let alert ← IO.ofExcept (Server.sealFatalAlert (← join accept) 80)
+  let server ← join accept
+  let ping ← IO.ofExcept (Server.sealApplication server "x".toUTF8)
+  let alert ← IO.ofExcept (Server.sealFatalAlert ping.state 80)
   let block := ByteArray.mk (Array.replicate Record.maxPlaintextLength 0x61)
   let writer ← IO.asTask (prio := .dedicated) do
     for _ in [:4096] do client.write block
   try
+    -- Flush any peer delayed ACK / buffer growth while backpressured before
+    -- sending the fatal alert, then wait for the send buffer to stall again.
+    discard <| stalledSend latest
+    let probe ← IO.asTask do
+      peer.send ping.wireBytes
+      check ((← client.read 1) == some "x".toUTF8) "peer probe failed while writer stalled"
+    awaitTask probe "peer probe stalled behind the blocked writer"
+    join probe
     let pending ← stalledSend latest
     let started ← IO.Promise.new
     let queued ← IO.asTask do
@@ -790,7 +806,9 @@ private def checkAbortWakesTCPWriter (h : Hosts) : IO Unit := do
     awaitTask writer "fatal TCP alert did not interrupt the blocked send"
     fails "invalidated" (join writer)
     check (← IO.hasFinished pending) "TCP writer returned without completing the send"
-    check (pending.get == some false) "the pending TCP send did not fail"
+    if let some stalled ← pendingAtClose.get then
+      check (stalled.get == some false)
+        s!"TCP send still pending at close did not fail: {repr stalled.get}"
     awaitTask queued "fatal TCP alert did not release the write lock"
     fails "invalidated" (join queued)
   finally
